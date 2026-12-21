@@ -20,6 +20,7 @@ from chassis.bench.matrix import (
 )
 from chassis.cli.worker_cmds import register_worker_commands
 from chassis.core.config_store import ConfigStore
+from chassis.core.recovery import RecoveryJournalManager
 from chassis.core.workspace import Workspace
 from chassis.daemon.app import create_app
 from chassis.db.engine import Database
@@ -29,6 +30,8 @@ from chassis.hardware.probe import probe_hardware
 from chassis.library.artifacts import ArtifactRegistry
 from chassis.library.loras import LoraRegistry
 from chassis.library.templates import ChatTemplateRegistry, validate_template_dialect
+from chassis.router.lifecycle import RouterLifecycleManager
+from chassis.updates.manager import UpdateManager
 
 app = typer.Typer(
     name="chassis",
@@ -40,12 +43,14 @@ lora_app = typer.Typer(help="Manage typed GGUF/PEFT LoRA adapters.", no_args_is_
 role_app = typer.Typer(help="Inspect and switch RoleAliases & Rig Operating Modes.", no_args_is_help=True)
 bench_app = typer.Typer(help="Run pause-isolated benchmarks and export Performance Matrix sheets.", no_args_is_help=True)
 power_app = typer.Typer(help="Inspect GPU power bounds and opt-in Linux power helper.", no_args_is_help=True)
+update_app = typer.Typer(help="Stage, assess, promote, and roll back upstream engines and llama-swap.", no_args_is_help=True)
 
 app.add_typer(template_app, name="template")
 app.add_typer(lora_app, name="lora")
 app.add_typer(role_app, name="role")
 app.add_typer(bench_app, name="bench")
 app.add_typer(power_app, name="power")
+app.add_typer(update_app, name="update")
 
 
 @app.callback()
@@ -230,6 +235,123 @@ def power_sudoers(
 ) -> None:
     """Print the minimal opt-in `/etc/sudoers.d/chassis` snippet for clamped power limiting."""
     typer.echo(render_sudoers_snippet(user=user), nl=False)
+
+
+# ---------------------------------------------------------------------------
+# `chassis update` subcommands
+# ---------------------------------------------------------------------------
+
+
+@update_app.command("status")
+def update_status(
+    chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
+) -> None:
+    """Show active and previous versions pinned in config/upstream.lock.json."""
+    lock = ConfigStore(Workspace(chassis_home)).load_upstream_lock()
+    typer.echo(json.dumps(lock.model_dump(mode="json"), indent=2))
+
+
+@update_app.command("assess")
+def update_assess(
+    component: Annotated[str, typer.Argument(help="Component ID (e.g., llama-swap, llama.cpp:llamAmpere, strata:basalt)")],
+    version: Annotated[str, typer.Option("--version", "-v")],
+    source: Annotated[str, typer.Option("--source", help="Local archive/binary path or release URL")],
+    binary_relpath: Annotated[str, typer.Option("--binary-relpath")],
+    expected_sha256: Annotated[str | None, typer.Option("--sha256")] = None,
+    slot_id: Annotated[str | None, typer.Option("--slot", help="Optional slot for engine canary")] = None,
+    chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
+) -> None:
+    """Stage a candidate binary and run contract diffs + ephemeral canaries without touching live state."""
+    from dataclasses import asdict
+
+    ws = Workspace(chassis_home)
+    ws.ensure_layout()
+    store = ConfigStore(ws)
+    hw = store.load_hardware() or probe_hardware(store.load_settings())
+    reg = build_default_registry()
+
+    async def _run() -> dict:
+        async with Database(ws.db_path) as db:
+            await db.migrate()
+            mgr = UpdateManager(
+                workspace=ws,
+                config_store=store,
+                db=db,
+                recovery=RecoveryJournalManager(ws),
+                registry=reg,
+                router_lifecycle=RouterLifecycleManager(ws, store.load_settings()),
+            )
+            slot = store.load_slot(slot_id) if slot_id else None
+            art = ArtifactRegistry(ws, store).get_artifact(slot.artifact_id) if slot else None
+            report = await mgr.assess(
+                component=component,
+                candidate_version=version,
+                source=source,
+                binary_relpath=binary_relpath,
+                hw=hw,
+                expected_sha256=expected_sha256,
+                canary_slot=slot,
+                canary_artifact=art,
+            )
+            return asdict(report)
+
+    res = asyncio.run(_run())
+    typer.echo(json.dumps(res, indent=2))
+    if res["verdict"] == "fail":
+        raise typer.Exit(code=1)
+
+
+@update_app.command("promote")
+def update_promote(
+    component: Annotated[str, typer.Argument(help="Component ID to promote")],
+    version: Annotated[str, typer.Option("--version", "-v")],
+    chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
+) -> None:
+    """Atomically promote a staged version in upstream.lock.json (restarts llama-swap only if promoting llama-swap)."""
+    ws = Workspace(chassis_home)
+    store = ConfigStore(ws)
+    hw = store.load_hardware() or probe_hardware(store.load_settings())
+
+    async def _run() -> dict:
+        async with Database(ws.db_path) as db:
+            await db.migrate()
+            mgr = UpdateManager(
+                workspace=ws,
+                config_store=store,
+                db=db,
+                recovery=RecoveryJournalManager(ws),
+                registry=build_default_registry(),
+                router_lifecycle=RouterLifecycleManager(ws, store.load_settings()),
+            )
+            return await mgr.promote(component=component, version=version, hw=hw)
+
+    typer.echo(json.dumps(asyncio.run(_run()), indent=2))
+
+
+@update_app.command("rollback")
+def update_rollback(
+    component: Annotated[str, typer.Argument(help="Component ID to roll back to previous_version")],
+    chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
+) -> None:
+    """Atomically revert a component to its pinned previous_version."""
+    ws = Workspace(chassis_home)
+    store = ConfigStore(ws)
+    hw = store.load_hardware() or probe_hardware(store.load_settings())
+
+    async def _run() -> dict:
+        async with Database(ws.db_path) as db:
+            await db.migrate()
+            mgr = UpdateManager(
+                workspace=ws,
+                config_store=store,
+                db=db,
+                recovery=RecoveryJournalManager(ws),
+                registry=build_default_registry(),
+                router_lifecycle=RouterLifecycleManager(ws, store.load_settings()),
+            )
+            return await mgr.rollback(component=component, hw=hw)
+
+    typer.echo(json.dumps(asyncio.run(_run()), indent=2))
 
 
 register_worker_commands(app)

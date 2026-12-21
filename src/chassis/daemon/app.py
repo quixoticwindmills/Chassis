@@ -24,6 +24,7 @@ from chassis.daemon.routes import library as library_routes
 from chassis.daemon.routes import roles as roles_routes
 from chassis.daemon.routes import router as router_routes
 from chassis.daemon.routes import slots as slots_routes
+from chassis.daemon.routes import updates as updates_routes
 from chassis.daemon.routes import ws as ws_routes
 from chassis.daemon.security import ControlPlaneSecurityMiddleware
 from chassis.db.engine import Database
@@ -54,6 +55,7 @@ from chassis.router.compiler import (
     stage_and_promote_router_config,
 )
 from chassis.router.lifecycle import RouterLifecycleManager
+from chassis.updates.manager import UpdateManager
 
 
 class StreamHub:
@@ -151,6 +153,16 @@ class DaemonState:
             recovery=self.recovery,
             router_client=self.router_client,
             power_controller=self.power_controller,
+            nvml_backend=nvml_backend,
+        )
+        self.update_manager = UpdateManager(
+            workspace=workspace,
+            config_store=self.config_store,
+            db=self.db,
+            recovery=self.recovery,
+            registry=self.registry,
+            router_client=self.router_client,
+            router_lifecycle=self.router_lifecycle,
             nvml_backend=nvml_backend,
         )
 
@@ -280,6 +292,7 @@ class DaemonState:
         # 3. Start EgressWatchdog proxy, background telemetry & persistent llama-swap /api/events SSE
         proxy_url = await self.egress_watchdog.start()
         self.hf_client.proxy_url = proxy_url
+        self.update_manager.proxy_url = proxy_url
         if start_telemetry:
             self.telemetry.start()
         if start_router_sse:
@@ -354,6 +367,7 @@ def create_app(
     app.include_router(router_routes.router)
     app.include_router(library_routes.router)
     app.include_router(bench_routes.router)
+    app.include_router(updates_routes.router)
     app.include_router(ws_routes.router)
 
     return app

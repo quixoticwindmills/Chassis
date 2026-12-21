@@ -1,0 +1,83 @@
+# Chassis Upstream Update & Assessment Playbook (`UPDATE_GUIDE.md`)
+
+This guide is structured for both **human maintainers** and **coding agents** updating Chassis's pinned router (`llama-swap`) or inference engine binaries (`llama.cpp`, `llamAmpere`, `Strata`, `Basalt`, `NInfer`, `ExLlamaV3 / TabbyAPI`).
+
+---
+
+## Core Invariants (Never Violate)
+
+1. **Zero OS Symlinks:** All versioned binaries live under `$CHASSIS_HOME/data/bin/pkg/<component>/<version>/` and are resolved directly from `config/upstream.lock.json` (`active_version` + `install_dir` + `binary_relpath`).
+2. **Never Mutate Live State During Assessment:** `chassis update assess` stages candidate downloads into `data/bin/pkg/<component>/<candidate_version>/` without editing `upstream.lock.json` or live `llama-swap.yaml`.
+3. **Router Restart Boundary:** Promoting an inference engine **never** restarts the sibling `llama-swap` process. Only `chassis update promote llama-swap` (or `rollback llama-swap`) restarts `llama-swap`.
+4. **Always Verify SHA-256:** Every staged archive or binary must pass SHA-256 verification before extraction.
+
+---
+
+## Tracked Upstream Repositories
+
+| Component ID | Upstream Repo | Launch Model | Native Doctor / Validate |
+| --- | --- | --- | --- |
+| `llama-swap` | `mostlygeek/llama-swap` | Decoupled sibling (`-watch-config`) | `llama-swap -config <tmp> -validate` + ephemeral contract canary |
+| `llama.cpp:baseline` | `ggml-org/llama.cpp` | CLI flags (`llama-server`) | `--help` flag diff + OpenAI/Anthropic SSE + sanity canary |
+| `llama.cpp:llamAmpere` | `JakeATX/llamAmpere` | CLI flags (`llama-server`, `sm_86`) | `--help` flag diff (`--preset`, `--moe-ram-mib`, `--sjkvarn-body-type`) + canary |
+| `strata:baseline` | `niko1221/strata` | Synthesized `engine_config.json` | `serve --help` + JSON schema + canary |
+| `strata:basalt` | `jesdga95/basalt` | Synthesized `engine_config.json` (`sm_120`) | `basalt doctor` + CUDA 13 `cuBLAS` check + canary |
+| `ninfer:official` / `community` | NInfer (`ninfer-serve`) | Synthesized `engine_config.toml` | `--help` + TOML schema + canary |
+| `exllamav3:tabbyapi` | ExLlamaV3 / TabbyAPI | Confined `uv` venv + `config.yml` | Venv health + `/v1/models` + `useModelName` check |
+
+---
+
+## Step-by-Step Procedure (Human or Coding Agent)
+
+### 1. Stage & Assess Candidate Release
+
+```bash
+chassis update assess <component> \
+  --version <candidate_version> \
+  --source <release_url_or_local_archive> \
+  --binary-relpath <relpath_inside_pkg> \
+  --sha256 <expected_sha256> \
+  --slot <optional_canary_slot_id>
+```
+
+Inspect the emitted JSON and Markdown reports under `$CHASSIS_HOME/data/logs/updates/<component>_<version>.assessment.{json,md}`:
+
+- **`verdict: "pass"`** — All `doctor`, CLI flag diff, schema validation, SSE streaming, sanity gate, and baseline throughput checks succeeded. Proceed to Step 3.
+- **`verdict: "warn"`** — Non-breaking flags were removed or decode throughput regressed >10% vs SQLite baseline. Review warnings before promoting.
+- **`verdict: "fail"`** — One or more breaking contracts failed. Proceed to Step 2.
+
+### 2. Adapting Breaking Upstream Flag / Schema Diffs (Coding-Agent Loop)
+
+When `assess` reports `verdict: "fail"`:
+
+1. Read `flag_diff.breaking_removed_flags` and `flag_diff.added_flags` in the assessment JSON report.
+2. Locate the corresponding adapter under `src/chassis/engines/`:
+   - `llama.cpp` / `llamAmpere` → `src/chassis/engines/llama_cpp.py`
+   - `Strata` / `Basalt` → `src/chassis/engines/strata.py`
+   - `NInfer` → `src/chassis/engines/ninfer.py`
+   - `ExLlamaV3` → `src/chassis/engines/exllamav3.py`
+   - `llama-swap` compiler → `src/chassis/router/compiler.py`
+3. Update flag names or synthesized JSON/TOML/YAML keys in the adapter/compiler.
+4. Run the unified adapter contract suite and router compiler tests:
+   ```bash
+   pytest tests/contract/test_all_adapters.py tests/unit/test_router_compiler.py tests/integration/test_update_canary.py
+   ```
+5. Re-run `chassis update assess` until `verdict` is `"pass"`.
+
+### 3. Atomic Promotion
+
+```bash
+chassis update promote <component> --version <candidate_version>
+```
+
+This atomically updates `config/upstream.lock.json` (`previous_version` ← old `active_version`, `active_version` ← `<candidate_version>`), recompiles and validates `llama-swap.yaml`, and restarts `llama-swap` **only** if `<component> == "llama-swap"`.
+
+### 4. Instant 1-Command Rollback
+
+If an issue is discovered after promotion:
+
+```bash
+chassis update rollback <component>
+```
+
+Reverts `active_version` to `previous_version` atomically with zero re-download required.
