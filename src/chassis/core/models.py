@@ -1,0 +1,375 @@
+"""Canonical Pydantic v2 domain models and configuration schemas for Chassis."""
+
+from __future__ import annotations
+
+import re
+from datetime import UTC, datetime
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+_PCI_FULL_RE = re.compile(r"^(?:[0-9a-fA-F]{4,8}:)?([0-9a-fA-F]{2}):([0-9a-fA-F]{2})\.([0-9a-fA-F])$")
+
+
+def utc_now_iso() -> str:
+    """Return an ISO-8601 UTC timestamp string."""
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def normalize_pci_bus_id(value: str | bytes) -> str:
+    """Normalize an NVIDIA/PCI bus ID to lowercase `0000:bb:dd.f` form."""
+    raw = value.decode("utf-8", errors="ignore") if isinstance(value, bytes) else str(value)
+    raw = raw.strip().lower()
+    if ":" in raw:
+        parts = raw.split(":")
+        if len(parts) == 3:
+            domain, bus, dev_fn = parts
+            domain_norm = domain[-4:].zfill(4)
+            return f"{domain_norm}:{bus.zfill(2)}:{dev_fn}"
+        if len(parts) == 2:
+            bus, dev_fn = parts
+            return f"0000:{bus.zfill(2)}:{dev_fn}"
+    match = _PCI_FULL_RE.match(raw)
+    if match:
+        bus, dev, fn = match.groups()
+        return f"0000:{bus.lower()}:{dev.lower()}.{fn.lower()}"
+    return raw
+
+
+# ---------------------------------------------------------------------------
+# Hardware & Topology
+# ---------------------------------------------------------------------------
+
+
+class P2PLink(BaseModel):
+    src_gpu_uuid: str
+    dst_gpu_uuid: str
+    src_pci_bus_id: str
+    dst_pci_bus_id: str
+    p2p_read_supported: bool = False
+    p2p_write_supported: bool = False
+    p2p_atomic_supported: bool = False
+    status: Literal["ok", "unsupported", "error"] = "unsupported"
+
+    @field_validator("src_pci_bus_id", "dst_pci_bus_id", mode="before")
+    @classmethod
+    def _norm_pci(cls, v: Any) -> str:
+        return normalize_pci_bus_id(v)
+
+
+class GpuInfo(BaseModel):
+    index: int
+    pool: str
+    name: str
+    gpu_uuid: str
+    pci_bus_id: str
+    sm_major: int
+    sm_minor: int
+    sm_arch: str
+    vram_total_mib: int
+    vram_usable_mib: int
+    display_attached: bool = False
+    reserved_headroom_mib: int = 256
+    pcie_gen: int | None = None
+    pcie_width: int | None = None
+    power_min_w: float | None = None
+    power_max_w: float | None = None
+    power_default_w: float | None = None
+    bar1_total_mib: int | None = None
+
+    @field_validator("pci_bus_id", mode="before")
+    @classmethod
+    def _norm_pci(cls, v: Any) -> str:
+        return normalize_pci_bus_id(v)
+
+
+class HostMemoryInfo(BaseModel):
+    ram_total_mib: int
+    ram_usable_mib: int
+    ram_available_mib: int
+    swap_total_mib: int = 0
+    zram_total_mib: int = 0
+
+
+class HardwareProfile(BaseModel):
+    schema_version: int = 1
+    probed_at: str = Field(default_factory=utc_now_iso)
+    os_name: str
+    os_release: str = ""
+    driver_version: str | None = None
+    cuda_version: str | None = None
+    gpus: list[GpuInfo] = Field(default_factory=list)
+    p2p_links: list[P2PLink] = Field(default_factory=list)
+    p2p_ready: bool = False
+    host_memory: HostMemoryInfo
+
+    def gpu_by_uuid(self, uuid: str) -> GpuInfo | None:
+        for gpu in self.gpus:
+            if gpu.gpu_uuid == uuid:
+                return gpu
+        return None
+
+    def gpu_by_pci(self, pci_bus_id: str) -> GpuInfo | None:
+        norm = normalize_pci_bus_id(pci_bus_id)
+        for gpu in self.gpus:
+            if gpu.pci_bus_id == norm:
+                return gpu
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Model Artifacts, Slots, VirtualAliases, Roles
+# ---------------------------------------------------------------------------
+
+
+ArtifactFormat = Literal["gguf", "basalt", "ninfer", "strata", "exl3", "safetensors"]
+ProtocolType = Literal["openai", "anthropic"]
+SlotStatus = Literal["ready", "uncalibrated", "needs_recalibration", "disabled"]
+SandboxProfile = Literal["direct", "linux_bwrap_offline"]
+OffloadStrategy = Literal["vram_only", "moe_ram_offload", "tiered_ssd_offload"]
+
+
+class ModelArtifact(BaseModel):
+    schema_version: int = 1
+    artifact_id: str
+    name: str
+    path: str
+    root_id: str | None = None
+    format: ArtifactFormat
+    size_bytes: int
+    sha256: str
+    arch: str | None = None
+    quant: str | None = None
+    n_layer: int | None = None
+    n_head_kv: int | None = None
+    head_dim: int | None = None
+    n_ctx_train: int | None = None
+    n_expert: int | None = None
+    n_expert_used: int | None = None
+    mmproj_path: str | None = None
+    drafter_path: str | None = None
+    ple_table_path: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class SlotScheduling(BaseModel):
+    evict_cost: int = 10
+    ttl_seconds: int = 900
+    preload: bool = False
+
+
+class SlotGpuBinding(BaseModel):
+    pool: str
+    pci_bus_id: str
+    gpu_uuid: str
+
+    @field_validator("pci_bus_id", mode="before")
+    @classmethod
+    def _norm_pci(cls, v: Any) -> str:
+        return normalize_pci_bus_id(v)
+
+
+class SlotPlacement(BaseModel):
+    gpus: list[SlotGpuBinding] = Field(default_factory=list)
+    offload_strategy: OffloadStrategy = "vram_only"
+    calibration_margin_pct: int = Field(default=12, ge=0, le=100)
+    observed_peak_mib: dict[str, int] = Field(default_factory=dict)
+    calibrated_capacities_mib: dict[str, int] = Field(default_factory=dict)
+
+
+class KvQuant(BaseModel):
+    k: str = "q8_0"
+    v: str = "q8_0"
+
+
+class LoadedLora(BaseModel):
+    id: int = Field(ge=0)
+    lora_id: str
+    default_scale: float = 0.0
+
+
+class SlotRuntime(BaseModel):
+    n_ctx: int = Field(default=8192, gt=0)
+    parallel: int = Field(default=1, ge=1)
+    kv_quant: KvQuant = Field(default_factory=KvQuant)
+    chat_template_id: str | None = None
+    quality_shortcuts: list[str] = Field(default_factory=list)
+    strip_params: list[str] = Field(default_factory=list)
+    loaded_loras: list[LoadedLora] = Field(default_factory=list)
+    extra_args: list[str] = Field(default_factory=list)
+    engine_config_overrides: dict[str, Any] = Field(default_factory=dict)
+    extra_env: dict[str, str] = Field(default_factory=dict)
+
+
+class VirtualAlias(BaseModel):
+    alias_id: str
+    strip_params: list[str] = Field(default_factory=list)
+    set_params: dict[str, Any] = Field(default_factory=dict)
+
+    @property
+    def is_parameterized(self) -> bool:
+        return bool(self.set_params)
+
+
+class SlotConfig(BaseModel):
+    schema_version: int = 1
+    slot_id: str
+    enabled: bool = True
+    status: SlotStatus = "uncalibrated"
+    artifact_id: str
+    engine_component: str
+    protocols: list[ProtocolType] = Field(default_factory=lambda: ["openai"])
+    sandbox_profile: SandboxProfile = "direct"
+    scheduling: SlotScheduling = Field(default_factory=SlotScheduling)
+    placement: SlotPlacement = Field(default_factory=SlotPlacement)
+    runtime: SlotRuntime = Field(default_factory=SlotRuntime)
+    virtual_aliases: list[VirtualAlias] = Field(default_factory=list)
+    drift_reasons: list[str] = Field(default_factory=list)
+    tight_headroom_warning: bool = False
+
+
+class RigMode(BaseModel):
+    label: str
+    power_profile: str | None = None
+    disable_ttl_eviction: bool = False
+    roles: dict[str, str] = Field(default_factory=dict)
+
+
+class RolesConfig(BaseModel):
+    schema_version: int = 1
+    active_mode: str = "daily_driver"
+    modes: dict[str, RigMode] = Field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Upstream Lockfile
+# ---------------------------------------------------------------------------
+
+
+class ComponentVersion(BaseModel):
+    platform: str
+    asset: str
+    url: str
+    sha256: str
+    install_dir: str
+    binary_relpath: str
+
+
+class ComponentLock(BaseModel):
+    repo: str | None = None
+    family: str | None = None
+    requires: dict[str, Any] = Field(default_factory=dict)
+    active_version: str | None = None
+    previous_version: str | None = None
+    versions: dict[str, ComponentVersion] = Field(default_factory=dict)
+
+
+class UpstreamLock(BaseModel):
+    schema_version: int = 1
+    components: dict[str, ComponentLock] = Field(default_factory=dict)
+
+
+# ---------------------------------------------------------------------------
+# Global Settings
+# ---------------------------------------------------------------------------
+
+
+class SettingsConfig(BaseModel):
+    schema_version: int = 1
+    daemon_host: str = "127.0.0.1"
+    daemon_port: int = 8420
+    router_host: str = "127.0.0.1"
+    router_port: int = 8080
+    lan_enabled: bool = False
+    tailscale_enabled: bool = False
+    display_gpu_headroom_mib: int = Field(default=1024, ge=0)
+    headless_gpu_headroom_mib: int = Field(default=256, ge=0)
+    host_ram_reserve_mib: int = Field(default=4096, ge=0)
+    external_model_roots: list[str] = Field(default_factory=list)
+    egress_allowlist: list[str] = Field(
+        default_factory=lambda: [
+            "huggingface.co",
+            "*.hf.co",
+            "cdn-lfs.huggingface.co",
+            "cdn-lfs-us-1.huggingface.co",
+            "xethub.hf.co",
+            "cas-bridge.xethub.hf.co",
+            "github.com",
+            "api.github.com",
+            "objects.githubusercontent.com",
+            "releases.githubusercontent.com",
+        ]
+    )
+    power_enabled: bool = False
+    power_psu_cap_w: int | None = None
+    sandbox_default: SandboxProfile = "direct"
+    ui_theme: str = "dark"
+    vram_drift_threshold_pct: float = Field(default=10.0, gt=0.0)
+
+
+# ---------------------------------------------------------------------------
+# Ecosystem: Plugins, Leases, Recovery Journal
+# ---------------------------------------------------------------------------
+
+
+class PluginUiConfig(BaseModel):
+    tab_label: str
+    icon: str = "puzzle"
+    route: str
+    mount_mode: Literal["proxy_first_party", "sandboxed_iframe"] = "sandboxed_iframe"
+
+
+class PluginRuntimeConfig(BaseModel):
+    upstream_url: str | None = None
+    managed_cmd: list[str] | None = None
+
+
+class PluginManifest(BaseModel):
+    schema_version: int = 1
+    id: str
+    name: str
+    version: str
+    chassis_api_range: str = ">=1.0.0 <2.0.0"
+    ui: PluginUiConfig
+    runtime: PluginRuntimeConfig = Field(default_factory=PluginRuntimeConfig)
+    permissions: list[str] = Field(default_factory=list)
+
+
+class LeaseRecord(BaseModel):
+    lease_id: str
+    mode: Literal["router_exclusive", "ephemeral_worker"]
+    owner: str
+    target_slot_id: str | None = None
+    target_pools: list[str] = Field(default_factory=list)
+    created_at: str = Field(default_factory=utc_now_iso)
+    expires_at: str
+    worker_port: int | None = None
+    worker_pid: int | None = None
+    scoped_auth_active: bool = False
+    power_profile: str | None = None
+
+
+class RecoveryJournal(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    schema_version: int = 1
+    updated_at: str | None = None
+    baseline_power_limits_w: dict[str, int] = Field(default_factory=dict)
+    paused_slots: list[str] = Field(default_factory=list)
+    auth_yaml_backup_path: str | None = None
+    active_leases: dict[str, LeaseRecord] = Field(default_factory=dict)
+
+    @field_validator("baseline_power_limits_w", mode="before")
+    @classmethod
+    def _norm_pci_keys(cls, v: Any) -> dict[str, int]:
+        if not isinstance(v, dict):
+            return {}
+        return {normalize_pci_bus_id(k): int(val) for k, val in v.items()}
+
+    def is_dirty(self) -> bool:
+        return bool(
+            self.baseline_power_limits_w
+            or self.paused_slots
+            or self.auth_yaml_backup_path
+            or self.active_leases
+        )

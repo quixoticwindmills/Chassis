@@ -1,0 +1,291 @@
+"""1 Hz async telemetry collector, 1m rollup scheduler, and Dynamic VRAM Drift detector."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+import psutil
+
+from chassis.core.config_store import ConfigStore
+from chassis.core.models import SettingsConfig, SlotConfig, normalize_pci_bus_id
+from chassis.db.engine import Database
+from chassis.db.repos.telemetry_repo import (
+    GpuTelemetrySample,
+    HostTelemetrySample,
+    RollupResult,
+    TelemetryRepository,
+)
+from chassis.hardware.probe import MIB, _decode_str, _load_default_nvml, _safe_nvml_call
+
+
+@dataclass
+class VramDriftAlert:
+    slot_id: str
+    pool: str
+    gpu_uuid: str
+    observed_peak_mib: int
+    live_vram_mib: int
+    excess_pct: float
+
+
+@dataclass
+class TelemetrySnapshot:
+    host: HostTelemetrySample
+    gpus: list[GpuTelemetrySample]
+    vram_drift_alerts: list[VramDriftAlert] = field(default_factory=list)
+
+
+TickCallback = Callable[[TelemetrySnapshot], Awaitable[None]]
+
+
+def detect_vram_drift(
+    slot: SlotConfig,
+    gpu_samples: list[GpuTelemetrySample],
+    *,
+    threshold_pct: float = 10.0,
+) -> list[VramDriftAlert]:
+    """Compare live GPU VRAM usage against a calibrated slot's observed_peak_mib."""
+    if slot.status != "ready" or not slot.placement.observed_peak_mib:
+        return []
+
+    sample_by_uuid = {g.gpu_uuid: g for g in gpu_samples}
+    alerts: list[VramDriftAlert] = []
+    for binding in slot.placement.gpus:
+        sample = sample_by_uuid.get(binding.gpu_uuid)
+        baseline = slot.placement.observed_peak_mib.get(binding.pool)
+        if sample is None or not baseline or baseline <= 0:
+            continue
+        limit = baseline * (1.0 + threshold_pct / 100.0)
+        if sample.vram_used_mib > limit:
+            excess_pct = round(((sample.vram_used_mib - baseline) / baseline) * 100.0, 2)
+            alerts.append(
+                VramDriftAlert(
+                    slot_id=slot.slot_id,
+                    pool=binding.pool,
+                    gpu_uuid=binding.gpu_uuid,
+                    observed_peak_mib=baseline,
+                    live_vram_mib=sample.vram_used_mib,
+                    excess_pct=excess_pct,
+                )
+            )
+    return alerts
+
+
+class TelemetryCollector:
+    """Polls host + N-GPU telemetry at 1 Hz, persists to SQLite WAL, and runs 48h rollups."""
+
+    def __init__(
+        self,
+        db: Database,
+        settings: SettingsConfig | None = None,
+        *,
+        nvml_backend: Any | None = None,
+        config_store: ConfigStore | None = None,
+        active_slot_ids_provider: Callable[[], set[str]] | None = None,
+        on_tick: TickCallback | None = None,
+        interval_s: float = 1.0,
+        rollup_interval_s: float = 900.0,
+        retention_hours: int = 48,
+    ) -> None:
+        self.db = db
+        self.repo = TelemetryRepository(db)
+        self.settings = settings or SettingsConfig()
+        self._nvml_override = nvml_backend
+        self._nvml: Any | None = None
+        self._nvml_initialized = False
+        self.config_store = config_store
+        self.active_slot_ids_provider = active_slot_ids_provider
+        self.on_tick = on_tick
+        self.interval_s = interval_s
+        self.rollup_interval_s = rollup_interval_s
+        self.retention_hours = retention_hours
+
+        self._stop_event = asyncio.Event()
+        self._sample_task: asyncio.Task[None] | None = None
+        self._rollup_task: asyncio.Task[None] | None = None
+        self.latest_snapshot: TelemetrySnapshot | None = None
+
+    def _ensure_nvml(self) -> Any | None:
+        if self._nvml_initialized:
+            return self._nvml
+        nvml = self._nvml_override if self._nvml_override is not None else _load_default_nvml()
+        if nvml is None:
+            return None
+        try:
+            nvml.nvmlInit()
+            self._nvml = nvml
+            self._nvml_initialized = True
+            return nvml
+        except Exception:
+            return None
+
+    def shutdown_nvml(self) -> None:
+        if self._nvml_initialized and self._nvml is not None:
+            _safe_nvml_call(self._nvml.nvmlShutdown)
+            self._nvml_initialized = False
+
+    def _poll_host(self, ts: int) -> HostTelemetrySample:
+        vm = psutil.virtual_memory()
+        swap = psutil.swap_memory()
+        cpu_pct = float(psutil.cpu_percent(interval=None))
+        return HostTelemetrySample(
+            ts=ts,
+            ram_total_mib=int(vm.total // MIB),
+            ram_used_mib=int(vm.used // MIB),
+            ram_available_mib=int(vm.available // MIB),
+            swap_used_mib=int(swap.used // MIB),
+            cpu_pct=cpu_pct,
+        )
+
+    def _poll_gpus(self, ts: int) -> list[GpuTelemetrySample]:
+        nvml = self._ensure_nvml()
+        if nvml is None:
+            return []
+
+        samples: list[GpuTelemetrySample] = []
+        count = int(_safe_nvml_call(nvml.nvmlDeviceGetCount, default=0) or 0)
+        temp_gpu = getattr(nvml, "NVML_TEMPERATURE_GPU", 0)
+        clock_sm = getattr(nvml, "NVML_CLOCK_SM", 1)
+        clock_mem = getattr(nvml, "NVML_CLOCK_MEM", 2)
+
+        for idx in range(count):
+            handle = _safe_nvml_call(nvml.nvmlDeviceGetHandleByIndex, idx)
+            if handle is None:
+                continue
+
+            uuid = _decode_str(
+                _safe_nvml_call(nvml.nvmlDeviceGetUUID, handle, default=f"GPU-unknown-{idx}")
+            )
+            pci_info = _safe_nvml_call(nvml.nvmlDeviceGetPciInfo, handle)
+            raw_pci = (
+                getattr(pci_info, "busId", f"0000:{idx:02x}:00.0")
+                if pci_info is not None
+                else f"0000:{idx:02x}:00.0"
+            )
+            pci_bus_id = normalize_pci_bus_id(raw_pci)
+
+            mem = _safe_nvml_call(nvml.nvmlDeviceGetMemoryInfo, handle)
+            vram_used_mib = int(mem.used // MIB) if mem is not None else 0
+            vram_total_mib = int(mem.total // MIB) if mem is not None else 0
+
+            bar1 = _safe_nvml_call(nvml.nvmlDeviceGetBAR1MemoryInfo, handle)
+            bar1_used_mib = (
+                int(bar1.bar1Used // MIB)
+                if bar1 is not None and getattr(bar1, "bar1Used", None) is not None
+                else None
+            )
+
+            temp_c = _safe_nvml_call(nvml.nvmlDeviceGetTemperature, handle, temp_gpu)
+            fan_pct = _safe_nvml_call(nvml.nvmlDeviceGetFanSpeed, handle)
+            power_mw = _safe_nvml_call(nvml.nvmlDeviceGetPowerUsage, handle)
+            power_lim_mw = _safe_nvml_call(nvml.nvmlDeviceGetEnforcedPowerLimit, handle)
+            sm_clock = _safe_nvml_call(nvml.nvmlDeviceGetClockInfo, handle, clock_sm)
+            mem_clock = _safe_nvml_call(nvml.nvmlDeviceGetClockInfo, handle, clock_mem)
+            pcie_gen = _safe_nvml_call(nvml.nvmlDeviceGetCurrPcieLinkGeneration, handle)
+            pcie_width = _safe_nvml_call(nvml.nvmlDeviceGetCurrPcieLinkWidth, handle)
+            throttle_mask = _safe_nvml_call(
+                nvml.nvmlDeviceGetCurrentClocksThrottleReasons, handle, default=0
+            )
+
+            samples.append(
+                GpuTelemetrySample(
+                    ts=ts,
+                    gpu_uuid=uuid,
+                    pci_bus_id=pci_bus_id,
+                    vram_used_mib=vram_used_mib,
+                    vram_total_mib=vram_total_mib,
+                    bar1_used_mib=bar1_used_mib,
+                    temp_c=int(temp_c) if temp_c is not None else None,
+                    fan_pct=int(fan_pct) if fan_pct is not None else None,
+                    power_w=round(float(power_mw) / 1000.0, 2) if power_mw is not None else None,
+                    power_limit_w=(
+                        round(float(power_lim_mw) / 1000.0, 2)
+                        if power_lim_mw is not None
+                        else None
+                    ),
+                    sm_clock_mhz=int(sm_clock) if sm_clock is not None else None,
+                    mem_clock_mhz=int(mem_clock) if mem_clock is not None else None,
+                    pcie_gen=int(pcie_gen) if pcie_gen is not None else None,
+                    pcie_width=int(pcie_width) if pcie_width is not None else None,
+                    throttle_mask=int(throttle_mask or 0),
+                )
+            )
+        return samples
+
+    async def sample_once(self, *, now_ts: int | None = None) -> TelemetrySnapshot:
+        """Collect one host + N-GPU sample, persist to SQLite WAL, and evaluate VRAM drift."""
+        ts = int(time.time()) if now_ts is None else int(now_ts)
+        host = self._poll_host(ts)
+        gpus = self._poll_gpus(ts)
+        await self.repo.insert_tick(host, gpus)
+
+        alerts: list[VramDriftAlert] = []
+        if self.config_store is not None and self.active_slot_ids_provider is not None:
+            active_ids = self.active_slot_ids_provider()
+            if active_ids:
+                for slot in self.config_store.list_slots():
+                    if slot.slot_id in active_ids:
+                        alerts.extend(
+                            detect_vram_drift(
+                                slot,
+                                gpus,
+                                threshold_pct=self.settings.vram_drift_threshold_pct,
+                            )
+                        )
+
+        snapshot = TelemetrySnapshot(host=host, gpus=gpus, vram_drift_alerts=alerts)
+        self.latest_snapshot = snapshot
+        if self.on_tick is not None:
+            await self.on_tick(snapshot)
+        return snapshot
+
+    async def run_rollup_once(self, *, now_ts: int | None = None) -> RollupResult:
+        return await self.repo.rollup_and_prune(
+            now_ts=now_ts,
+            retention_hours=self.retention_hours,
+        )
+
+    async def _sample_loop(self) -> None:
+        while not self._stop_event.is_set():
+            started = time.monotonic()
+            with contextlib.suppress(Exception):
+                await self.sample_once()
+            elapsed = time.monotonic() - started
+            wait_s = max(0.05, self.interval_s - elapsed)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop_event.wait(), timeout=wait_s)
+
+    async def _rollup_loop(self) -> None:
+        while not self._stop_event.is_set():
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=self.rollup_interval_s)
+            except TimeoutError:
+                with contextlib.suppress(Exception):
+                    await self.run_rollup_once()
+
+    def start(self) -> None:
+        """Start background 1 Hz sampling and periodic rollup tasks."""
+        self._stop_event.clear()
+        if self._sample_task is None or self._sample_task.done():
+            self._sample_task = asyncio.create_task(self._sample_loop(), name="chassis-telemetry")
+        if self._rollup_task is None or self._rollup_task.done():
+            self._rollup_task = asyncio.create_task(
+                self._rollup_loop(), name="chassis-telemetry-rollup"
+            )
+
+    async def stop(self) -> None:
+        """Stop background tasks and release NVML."""
+        self._stop_event.set()
+        tasks = [t for t in (self._sample_task, self._rollup_task) if t is not None]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._sample_task = None
+        self._rollup_task = None
+        self.shutdown_nvml()

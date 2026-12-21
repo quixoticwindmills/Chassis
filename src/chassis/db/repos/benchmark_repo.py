@@ -1,0 +1,224 @@
+"""Repository for checkpointed benchmark runs, trials, and per-GPU metrics."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from chassis.core.models import normalize_pci_bus_id, utc_now_iso
+from chassis.db.engine import Database
+
+
+class BenchmarkRepository:
+    """CRUD and checkpoint/resume queries for benchmark tables."""
+
+    def __init__(self, db: Database) -> None:
+        self.db = db
+
+    async def create_run(
+        self,
+        *,
+        run_id: str,
+        mode: str,
+        profile_name: str,
+        artifact_sha256: str,
+        config: dict[str, Any],
+        slot_id: str | None = None,
+        status: str = "queued",
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        async with self.db.transaction() as conn:
+            await conn.execute(
+                """
+                INSERT INTO benchmark_runs (
+                    run_id, created_at, updated_at, status, mode,
+                    profile_name, slot_id, artifact_sha256, config_json, summary_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                """,
+                (
+                    run_id,
+                    now,
+                    now,
+                    status,
+                    mode,
+                    profile_name,
+                    slot_id,
+                    artifact_sha256,
+                    json.dumps(config),
+                ),
+            )
+        run = await self.get_run(run_id)
+        assert run is not None
+        return run
+
+    async def update_run_status(
+        self,
+        run_id: str,
+        status: str,
+        summary: dict[str, Any] | None = None,
+    ) -> None:
+        now = utc_now_iso()
+        summary_json = json.dumps(summary) if summary is not None else None
+        async with self.db.transaction() as conn:
+            if summary_json is not None:
+                await conn.execute(
+                    "UPDATE benchmark_runs SET status = ?, updated_at = ?, summary_json = ? WHERE run_id = ?",
+                    (status, now, summary_json, run_id),
+                )
+            else:
+                await conn.execute(
+                    "UPDATE benchmark_runs SET status = ?, updated_at = ? WHERE run_id = ?",
+                    (status, now, run_id),
+                )
+
+    async def get_run(self, run_id: str) -> dict[str, Any] | None:
+        cur = await self.db.conn.execute(
+            "SELECT * FROM benchmark_runs WHERE run_id = ?",
+            (run_id,),
+        )
+        row = await cur.fetchone()
+        await cur.close()
+        return dict(row) if row is not None else None
+
+    async def list_runs(self, limit: int = 50) -> list[dict[str, Any]]:
+        cur = await self.db.conn.execute(
+            "SELECT * FROM benchmark_runs ORDER BY created_at DESC LIMIT ?",
+            (int(limit),),
+        )
+        rows = await cur.fetchall()
+        await cur.close()
+        return [dict(r) for r in rows]
+
+    async def create_trial(
+        self,
+        *,
+        trial_id: str,
+        run_id: str,
+        seq: int,
+        engine_component: str,
+        engine_version: str,
+        offload_strategy: str,
+        quality_shortcuts: list[str],
+        n_ctx: int,
+        parallel: int,
+        prompt_fill_tokens: int,
+        kv_quant_k: str,
+        kv_quant_v: str,
+        concurrency: int = 1,
+        power_cap_w: float | None = None,
+        flags: dict[str, Any] | None = None,
+        status: str = "pending",
+    ) -> None:
+        async with self.db.transaction() as conn:
+            await conn.execute(
+                """
+                INSERT INTO benchmark_trials (
+                    trial_id, run_id, seq, status, engine_component, engine_version,
+                    offload_strategy, quality_shortcuts_json, n_ctx, parallel,
+                    prompt_fill_tokens, kv_quant_k, kv_quant_v, concurrency,
+                    power_cap_w, flags_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    trial_id,
+                    run_id,
+                    int(seq),
+                    status,
+                    engine_component,
+                    engine_version,
+                    offload_strategy,
+                    json.dumps(quality_shortcuts),
+                    int(n_ctx),
+                    int(parallel),
+                    int(prompt_fill_tokens),
+                    kv_quant_k,
+                    kv_quant_v,
+                    int(concurrency),
+                    power_cap_w,
+                    json.dumps(flags or {}),
+                ),
+            )
+
+    async def update_trial(self, trial_id: str, **fields: Any) -> None:
+        allowed = {
+            "status",
+            "client_ttft_ms",
+            "client_effective_prefill_tps",
+            "client_decode_tps",
+            "client_wall_tps",
+            "engine_prefill_tps",
+            "engine_decode_tps",
+            "engine_prompt_eval_ms",
+            "prefix_restore_ttft_ms",
+            "host_startup_rss_mib",
+            "host_peak_rss_mib",
+            "host_peak_rss_delta_mib",
+            "toks_per_watt",
+            "sanity_passed",
+            "sanity_details_json",
+            "error_reason",
+            "started_at",
+            "finished_at",
+        }
+        updates = {k: v for k, v in fields.items() if k in allowed}
+        if not updates:
+            return
+        set_clause = ", ".join(f"{col} = ?" for col in updates)
+        params = [*updates.values(), trial_id]
+        async with self.db.transaction() as conn:
+            await conn.execute(
+                f"UPDATE benchmark_trials SET {set_clause} WHERE trial_id = ?",
+                params,
+            )
+
+    async def list_trials(self, run_id: str) -> list[dict[str, Any]]:
+        cur = await self.db.conn.execute(
+            "SELECT * FROM benchmark_trials WHERE run_id = ? ORDER BY seq ASC",
+            (run_id,),
+        )
+        rows = await cur.fetchall()
+        await cur.close()
+        return [dict(r) for r in rows]
+
+    async def upsert_trial_gpu_metrics(
+        self,
+        trial_id: str,
+        metrics: list[dict[str, Any]],
+    ) -> None:
+        if not metrics:
+            return
+        async with self.db.transaction() as conn:
+            await conn.executemany(
+                """
+                INSERT OR REPLACE INTO benchmark_gpu_metrics (
+                    trial_id, gpu_uuid, pci_bus_id, gpu_name, vram_total_mib,
+                    peak_vram_mib, start_temp_c, peak_temp_c, avg_power_w,
+                    power_limit_w, throttle_mask
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        trial_id,
+                        m["gpu_uuid"],
+                        normalize_pci_bus_id(m["pci_bus_id"]),
+                        m["gpu_name"],
+                        int(m["vram_total_mib"]),
+                        int(m["peak_vram_mib"]),
+                        m.get("start_temp_c"),
+                        m.get("peak_temp_c"),
+                        m.get("avg_power_w"),
+                        m.get("power_limit_w"),
+                        int(m.get("throttle_mask", 0)),
+                    )
+                    for m in metrics
+                ],
+            )
+
+    async def get_trial_gpu_metrics(self, trial_id: str) -> list[dict[str, Any]]:
+        cur = await self.db.conn.execute(
+            "SELECT * FROM benchmark_gpu_metrics WHERE trial_id = ? ORDER BY pci_bus_id ASC",
+            (trial_id,),
+        )
+        rows = await cur.fetchall()
+        await cur.close()
+        return [dict(r) for r in rows]
