@@ -49,6 +49,10 @@ class Workspace:
         return self.config_dir / "roles.yaml"
 
     @property
+    def model_families_json(self) -> Path:
+        return self.config_dir / "model_families.json"
+
+    @property
     def upstream_lock_json(self) -> Path:
         return self.config_dir / "upstream.lock.json"
 

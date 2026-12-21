@@ -14,6 +14,7 @@ import yaml
 
 from chassis.core.models import (
     HardwareProfile,
+    ModelFamiliesConfig,
     RolesConfig,
     SettingsConfig,
     SlotConfig,
@@ -168,3 +169,13 @@ class ConfigStore:
 
     def save_upstream_lock(self, lock: UpstreamLock) -> None:
         atomic_write_json(self.workspace.upstream_lock_json, lock.model_dump(mode="json"))
+
+    # Model Families (lightweight zero-copy grouping metadata)
+    def load_model_families(self) -> ModelFamiliesConfig:
+        path = self.workspace.model_families_json
+        if not path.exists():
+            return ModelFamiliesConfig()
+        return ModelFamiliesConfig.model_validate(read_json(path))
+
+    def save_model_families(self, families: ModelFamiliesConfig) -> None:
+        atomic_write_json(self.workspace.model_families_json, families.model_dump(mode="json"))

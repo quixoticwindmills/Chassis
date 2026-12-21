@@ -12,7 +12,9 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, WebSocket
+from fastapi import FastAPI, HTTPException, WebSocket
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from chassis import __version__
 from chassis.bench.runner import BenchmarkRunner
@@ -30,6 +32,7 @@ from chassis.daemon.routes import provenance as provenance_routes
 from chassis.daemon.routes import roles as roles_routes
 from chassis.daemon.routes import router as router_routes
 from chassis.daemon.routes import slots as slots_routes
+from chassis.daemon.routes import system as system_routes
 from chassis.daemon.routes import updates as updates_routes
 from chassis.daemon.routes import ws as ws_routes
 from chassis.daemon.security import ControlPlaneSecurityMiddleware
@@ -451,6 +454,30 @@ def create_app(
     app.include_router(leases_routes.router)
     app.include_router(provenance_routes.router)
     app.include_router(plugins_routes.router)
+    app.include_router(system_routes.router)
     app.include_router(ws_routes.router)
+
+    # Mount compiled React 19 SPA static bundle (`src/chassis/web/dist/`) when present
+    web_dist = Path(__file__).resolve().parents[1] / "web" / "dist"
+    if web_dist.is_dir():
+        assets_dir = web_dist / "assets"
+        if assets_dir.is_dir():
+            app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="spa-assets")
+
+        @app.get("/{full_path:path}", include_in_schema=False)
+        async def serve_spa(full_path: str) -> FileResponse:
+            if full_path.startswith("api/") or full_path.startswith("plugins/"):
+                raise HTTPException(status_code=404, detail="Not Found")
+            candidate = (web_dist / full_path).resolve()
+            if (
+                full_path
+                and candidate.is_file()
+                and web_dist.resolve() in candidate.parents
+            ):
+                return FileResponse(candidate)
+            index_file = web_dist / "index.html"
+            if not index_file.is_file():
+                raise HTTPException(status_code=404, detail="Web UI bundle not built")
+            return FileResponse(index_file)
 
     return app

@@ -206,10 +206,26 @@ class VirtualAlias(BaseModel):
         return bool(self.set_params)
 
 
+class SamplerSettings(BaseModel):
+    temperature: float | None = Field(default=None, ge=0.0, le=5.0)
+    top_p: float | None = Field(default=None, ge=0.0, le=1.0)
+    top_k: int | None = Field(default=None, ge=0)
+    min_p: float | None = Field(default=None, ge=0.0, le=1.0)
+    repeat_penalty: float | None = Field(default=None, ge=0.0, le=5.0)
+    presence_penalty: float | None = Field(default=None, ge=-2.0, le=2.0)
+    frequency_penalty: float | None = Field(default=None, ge=-2.0, le=2.0)
+    seed: int | None = None
+
+
 class SlotConfig(BaseModel):
     schema_version: int = 1
     slot_id: str
+    display_name: str | None = None
     enabled: bool = True
+    starred: bool = False
+    role_id: str | None = None
+    reasoning_mode: str = "off"
+    sampler: SamplerSettings = Field(default_factory=SamplerSettings)
 
     @field_validator("slot_id")
     @classmethod
@@ -280,6 +296,84 @@ class UpstreamLock(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+class RoleDefinition(BaseModel):
+    id: str
+    label: str
+    color: str = "#60a5fa"
+    api_exposed: bool = True
+    desc: str = ""
+
+
+class PowerProfile(BaseModel):
+    id: str
+    label: str
+    limits_w: dict[str, int] = Field(default_factory=dict)
+
+
+class ModelFamilyRecord(BaseModel):
+    family_id: str
+    name: str
+    origin: str = ""
+    hf_repo: str | None = None
+    arch: str | None = None
+    params: str = ""
+    default_template_id: str | None = None
+    artifact_ids: list[str] = Field(default_factory=list)
+
+
+class ModelFamiliesConfig(BaseModel):
+    schema_version: int = 1
+    families: list[ModelFamilyRecord] = Field(default_factory=list)
+
+
+def _default_role_definitions() -> list[RoleDefinition]:
+    return [
+        RoleDefinition(
+            id="coding",
+            label="Coding",
+            color="#60a5fa",
+            api_exposed=True,
+            desc="Code generation, tool calling & agentic harnesses",
+        ),
+        RoleDefinition(
+            id="creative",
+            label="Creative",
+            color="#f59e0b",
+            api_exposed=True,
+            desc="Long-form prose, editing & storytelling",
+        ),
+        RoleDefinition(
+            id="planning",
+            label="Planning",
+            color="#a78bfa",
+            api_exposed=True,
+            desc="Deep reasoning, architecture & multi-step analysis",
+        ),
+        RoleDefinition(
+            id="fast",
+            label="Fast",
+            color="#2dd4bf",
+            api_exposed=True,
+            desc="Low-latency utility, routing & quick lookups",
+        ),
+        RoleDefinition(
+            id="experimental",
+            label="Experimental",
+            color="#94a3b8",
+            api_exposed=False,
+            desc="Organization-only sandbox for A/B configs",
+        ),
+    ]
+
+
+def _default_power_profiles() -> list[PowerProfile]:
+    return [
+        PowerProfile(id="silent", label="Silent", limits_w={}),
+        PowerProfile(id="balanced", label="Balanced", limits_w={}),
+        PowerProfile(id="max_perf", label="Max Perf", limits_w={}),
+    ]
+
+
 class SettingsConfig(BaseModel):
     schema_version: int = 1
     daemon_host: str = "127.0.0.1"
@@ -307,8 +401,13 @@ class SettingsConfig(BaseModel):
     )
     power_enabled: bool = False
     power_psu_cap_w: int | None = None
+    power_profiles: list[PowerProfile] = Field(default_factory=_default_power_profiles)
+    active_power_profile: str | None = None
     sandbox_default: SandboxProfile = "direct"
     ui_theme: str = "dark"
+    temp_warn_c: int = Field(default=65, ge=30, le=95)
+    temp_crit_c: int = Field(default=80, ge=40, le=105)
+    role_definitions: list[RoleDefinition] = Field(default_factory=_default_role_definitions)
     vram_drift_threshold_pct: float = Field(default=10.0, gt=0.0)
 
 

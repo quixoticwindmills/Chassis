@@ -1,0 +1,356 @@
+export type ThemeId = "dark" | "light" | "catppuccin" | "tokyo-night" | "nord";
+
+export interface GpuInfo {
+  index: number;
+  pool: string;
+  name: string;
+  gpu_uuid: string;
+  pci_bus_id: string;
+  sm_major: number;
+  sm_minor: number;
+  sm_arch: string;
+  vram_total_mib: number;
+  vram_usable_mib: number;
+  display_attached: boolean;
+  reserved_headroom_mib: number;
+  pcie_gen: number | null;
+  pcie_width: number | null;
+  power_min_w: number | null;
+  power_max_w: number | null;
+  power_default_w: number | null;
+}
+
+export interface P2PLink {
+  src_gpu_uuid: string;
+  dst_gpu_uuid: string;
+  src_pci_bus_id: string;
+  dst_pci_bus_id: string;
+  p2p_read_supported: boolean;
+  p2p_write_supported: boolean;
+  status: "ok" | "unsupported" | "error";
+}
+
+export interface HardwareProfile {
+  os_name: string;
+  os_release: string;
+  driver_version: string | null;
+  cuda_version: string | null;
+  gpus: GpuInfo[];
+  p2p_links: P2PLink[];
+  p2p_ready: boolean;
+  host_memory: {
+    ram_total_mib: number;
+    ram_usable_mib: number;
+    ram_available_mib: number;
+    swap_total_mib: number;
+  };
+}
+
+export interface LiveGpuTelemetry {
+  gpu_uuid: string;
+  pci_bus_id: string;
+  vram_used_mib: number;
+  vram_total_mib: number;
+  temp_c: number | null;
+  fan_pct: number | null;
+  power_w: number | null;
+  power_limit_w: number | null;
+  throttle_mask: number;
+}
+
+export interface LiveHostTelemetry {
+  ram_total_mib: number;
+  ram_used_mib: number;
+  ram_available_mib: number;
+  swap_used_mib: number;
+  cpu_pct: number;
+}
+
+export interface RoleDefinition {
+  id: string;
+  label: string;
+  color: string;
+  api_exposed: boolean;
+  desc: string;
+}
+
+export interface PowerProfile {
+  id: string;
+  label: string;
+  limits_w: Record<string, number>;
+}
+
+export interface SettingsConfig {
+  schema_version: number;
+  daemon_host: string;
+  daemon_port: number;
+  router_host: string;
+  router_port: number;
+  lan_enabled: boolean;
+  allowed_lan_hosts: string[];
+  tailscale_enabled: boolean;
+  tailscale_hostname: string | null;
+  display_gpu_headroom_mib: number;
+  headless_gpu_headroom_mib: number;
+  host_ram_reserve_mib: number;
+  external_model_roots: string[];
+  egress_allowlist: string[];
+  power_enabled: boolean;
+  power_psu_cap_w: number | null;
+  power_profiles: PowerProfile[];
+  active_power_profile: string | null;
+  sandbox_default: "direct" | "linux_bwrap_offline";
+  ui_theme: string;
+  temp_warn_c: number;
+  temp_crit_c: number;
+  role_definitions: RoleDefinition[];
+  vram_drift_threshold_pct: number;
+}
+
+export interface ModelArtifact {
+  artifact_id: string;
+  name: string;
+  path: string;
+  root_id: string | null;
+  format: "gguf" | "basalt" | "ninfer" | "strata" | "exl3" | "safetensors";
+  size_bytes: number;
+  sha256: string;
+  arch: string | null;
+  quant: string | null;
+  n_layer: number | null;
+  n_head_kv: number | null;
+  head_dim: number | null;
+  n_ctx_train: number | null;
+  mmproj_path: string | null;
+  drafter_path: string | null;
+  metadata: Record<string, unknown>;
+}
+
+export interface ModelFamily {
+  family_id: string;
+  name: string;
+  origin: string;
+  hf_repo: string | null;
+  arch: string | null;
+  params: string;
+  default_template_id: string | null;
+  artifact_ids: string[];
+  variants: ModelArtifact[];
+}
+
+export interface SamplerSettings {
+  temperature: number | null;
+  top_p: number | null;
+  top_k: number | null;
+  min_p: number | null;
+  repeat_penalty: number | null;
+  presence_penalty: number | null;
+  frequency_penalty: number | null;
+  seed: number | null;
+}
+
+export interface SlotConfig {
+  schema_version: number;
+  slot_id: string;
+  display_name: string | null;
+  enabled: boolean;
+  starred: boolean;
+  role_id: string | null;
+  reasoning_mode: string;
+  sampler: SamplerSettings;
+  status: "ready" | "uncalibrated" | "needs_recalibration" | "disabled";
+  artifact_id: string;
+  engine_component: string;
+  protocols: ("openai" | "anthropic")[];
+  sandbox_profile: "direct" | "linux_bwrap_offline";
+  scheduling: {
+    evict_cost: number;
+    ttl_seconds: number;
+    preload: boolean;
+  };
+  placement: {
+    gpus: { pool: string; pci_bus_id: string; gpu_uuid: string }[];
+    offload_strategy: "vram_only" | "moe_ram_offload" | "tiered_ssd_offload";
+    calibration_margin_pct: number;
+    observed_peak_mib: Record<string, number>;
+    calibrated_capacities_mib: Record<string, number>;
+  };
+  runtime: {
+    n_ctx: number;
+    parallel: number;
+    kv_quant: { k: string; v: string };
+    chat_template_id: string | null;
+    quality_shortcuts: string[];
+    strip_params: string[];
+    loaded_loras: { id: number; lora_id: string; default_scale: number }[];
+    extra_args: string[];
+    engine_config_overrides: Record<string, unknown>;
+    extra_env: Record<string, string>;
+  };
+  drift_reasons: string[];
+  tight_headroom_warning: boolean;
+}
+
+export interface RigMode {
+  label: string;
+  power_profile: string | null;
+  disable_ttl_eviction: boolean;
+  roles: Record<string, string>;
+}
+
+export interface RolesConfig {
+  schema_version: number;
+  active_mode: string;
+  modes: Record<string, RigMode>;
+}
+
+export interface RouterStatus {
+  process: {
+    running: boolean;
+    pid: number | null;
+    mode: string;
+    listen_addr: string;
+    config_path: string;
+  };
+  live: {
+    connected: boolean;
+    in_flight_requests: number;
+    model_states: Record<string, string>;
+    last_stats?: Record<string, unknown> | null;
+  };
+  pending_staged: boolean;
+}
+
+export interface AdapterMeta {
+  component: string;
+  family: string;
+  variant: string;
+  protocols: string[];
+  lora_capability: string;
+  matches_hardware: boolean;
+  repo?: string;
+  github_url?: string;
+  releases_url?: string;
+}
+
+export interface ComponentLock {
+  repo?: string | null;
+  active_version?: string | null;
+  previous_version?: string | null;
+  local_binary?: string | null;
+  versions?: Record<string, { asset: string; url: string; sha256: string }>;
+}
+
+export interface UpdatesPayload {
+  upstream_lock: {
+    components: Record<string, ComponentLock>;
+  };
+  router_meta?: { repo: string; github_url: string; releases_url: string };
+  adapters: AdapterMeta[];
+}
+
+export interface MatrixRow {
+  [key: string]: string | number | boolean | null | undefined;
+  model?: string;
+  quant?: string;
+  engine?: string;
+  engine_version?: string;
+  gpu?: string;
+  offload_mode?: string;
+  n_ctx?: number;
+  parallel?: number;
+  prompt_fill?: number;
+  kv_quant?: string;
+  power_cap_w?: number | null;
+  cold_ttft_ms?: number | null;
+  prefill_tps?: number | null;
+  decode_tps?: number | null;
+  peak_vram_mib?: number | null;
+  peak_ram_mib?: number | null;
+  toks_per_watt?: number | null;
+  sanity_pass?: boolean | number | null;
+  quality_shortcuts?: string;
+  source?: "local" | "community";
+  artifact_sha256?: string;
+}
+
+export interface ChatTemplateRecord {
+  template_id: string;
+  name: string;
+  path: string;
+  sha256: string;
+  minja_ok?: boolean;
+  jinja2_ok?: boolean;
+}
+
+export interface LoraRecord {
+  lora_id: string;
+  name: string;
+  path: string;
+  format: string;
+  base_arch: string | null;
+  rank: number | null;
+  sha256: string;
+}
+
+export interface PluginDescriptor {
+  id: string;
+  name: string;
+  version: string;
+  tab_label: string;
+  icon: string;
+  route: string;
+  mount_mode: "proxy_first_party" | "sandboxed_iframe";
+  permissions: string[];
+}
+
+export interface MemorySimulation {
+  weights_mib: number;
+  kv_cache_mib: number;
+  compute_overhead_mib: number;
+  estimated_vram_mib: number;
+  estimated_ram_mib: number;
+  target_vram_mib: number;
+  target_ram_mib: number;
+  fits_vram: boolean;
+  fits_ram: boolean;
+}
+
+export interface AuditEvent {
+  id: number;
+  ts: string;
+  category: string;
+  actor: string;
+  action: string;
+  target: string | null;
+  details: Record<string, unknown>;
+}
+
+export interface SystemStatus {
+  power_enabled: boolean;
+  power_setting_enabled: boolean;
+  active_power_profile: string | null;
+  boot_drift: {
+    drifted: boolean;
+    driver_changed?: boolean;
+    gpus_added?: string[];
+    gpus_removed?: string[];
+    affected_slots?: string[];
+  } | null;
+  boot_recovery: {
+    was_dirty: boolean;
+    restored_power?: string[];
+    resumed_slots?: string[];
+    cleaned_leases?: string[];
+  } | null;
+  egress_proxy_url: string | null;
+}
+
+export type CoreTab =
+  | "launchpad"
+  | "models"
+  | "engines"
+  | "benchmarks"
+  | "rig"
+  | "settings"
+  | `plugin:${string}`;

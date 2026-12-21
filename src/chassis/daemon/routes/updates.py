@@ -10,6 +10,54 @@ from pydantic import BaseModel
 
 router = APIRouter(prefix="/api/v1/updates", tags=["updates"])
 
+_UPSTREAM_REPOS: dict[str, dict[str, str]] = {
+    "llama-swap": {
+        "repo": "mostlygeek/llama-swap",
+        "github_url": "https://github.com/mostlygeek/llama-swap",
+        "releases_url": "https://github.com/mostlygeek/llama-swap/releases",
+    },
+    "llama.cpp:baseline": {
+        "repo": "ggml-org/llama.cpp",
+        "github_url": "https://github.com/ggml-org/llama.cpp",
+        "releases_url": "https://github.com/ggml-org/llama.cpp/releases",
+    },
+    "llama.cpp:llamAmpere": {
+        "repo": "JakeATX/llamAmpere",
+        "github_url": "https://github.com/JakeATX/llamAmpere",
+        "releases_url": "https://github.com/JakeATX/llamAmpere/releases",
+    },
+    "llama.cpp:custom": {
+        "repo": "ggml-org/llama.cpp",
+        "github_url": "https://github.com/ggml-org/llama.cpp",
+        "releases_url": "https://github.com/ggml-org/llama.cpp/releases",
+    },
+    "strata:baseline": {
+        "repo": "niko1221/strata",
+        "github_url": "https://github.com/niko1221/strata",
+        "releases_url": "https://github.com/niko1221/strata/releases",
+    },
+    "strata:basalt": {
+        "repo": "jesdga95/basalt",
+        "github_url": "https://github.com/jesdga95/basalt",
+        "releases_url": "https://github.com/jesdga95/basalt/releases",
+    },
+    "ninfer:official": {
+        "repo": "n-infer/ninfer",
+        "github_url": "https://github.com/n-infer/ninfer",
+        "releases_url": "https://github.com/n-infer/ninfer/releases",
+    },
+    "ninfer:community": {
+        "repo": "n-infer/ninfer",
+        "github_url": "https://github.com/n-infer/ninfer",
+        "releases_url": "https://github.com/n-infer/ninfer/releases",
+    },
+    "exllamav3:tabbyapi": {
+        "repo": "theroyallab/tabbyAPI",
+        "github_url": "https://github.com/theroyallab/tabbyAPI",
+        "releases_url": "https://github.com/theroyallab/tabbyAPI/releases",
+    },
+}
+
 
 class UpdateAssessRequest(BaseModel):
     candidate_version: str
@@ -31,6 +79,7 @@ async def list_updates(request: Request) -> dict[str, Any]:
     lock = state.config_store.load_upstream_lock()
     return {
         "upstream_lock": lock.model_dump(mode="json"),
+        "router_meta": _UPSTREAM_REPOS["llama-swap"],
         "adapters": [
             {
                 "component": f"{a.family}:{a.variant}",
@@ -39,9 +88,38 @@ async def list_updates(request: Request) -> dict[str, Any]:
                 "protocols": list(a.protocols),
                 "lora_capability": a.lora_capability,
                 "matches_hardware": a.matches_hardware(state.hardware),
+                **_UPSTREAM_REPOS.get(
+                    f"{a.family}:{a.variant}",
+                    _UPSTREAM_REPOS.get(f"{a.family}:baseline", {}),
+                ),
             }
             for a in state.registry.list_all()
         ],
+    }
+
+
+@router.post("/{component}/doctor")
+async def run_engine_doctor(component: str, request: Request) -> dict[str, Any]:
+    state = request.app.state.chassis
+    lock = state.config_store.load_upstream_lock()
+    try:
+        adapter = state.registry.get(component)
+        binary_path = state.workspace.resolve_component_binary(lock, component)
+    except Exception as exc:
+        return {
+            "component": component,
+            "ok": False,
+            "summary": f"Binary not installed: {exc}",
+            "checks": [],
+            "remediation": f"Install or pin {component} via chassis init or chassis update assess.",
+        }
+    res = await adapter.doctor(binary_path, state.hardware)
+    return {
+        "component": component,
+        "ok": res.ok,
+        "summary": res.summary,
+        "checks": res.checks,
+        "remediation": res.remediation,
     }
 
 

@@ -34,6 +34,22 @@ def _is_pid_alive(pid: int) -> bool:
     if pid <= 0:
         return False
     if os.name == "posix":
+        # Reap direct children (e.g. Popen spawned by this process) so exited zombies
+        # are not reported as still alive by os.kill(pid, 0).
+        with contextlib.suppress(ChildProcessError, OSError):
+            waited_pid, _ = os.waitpid(pid, os.WNOHANG)
+            if waited_pid == pid:
+                return False
+        # Also detect unreaped zombies on Linux via /proc/<pid>/stat
+        stat_path = Path(f"/proc/{pid}/stat")
+        if stat_path.exists():
+            with contextlib.suppress(OSError):
+                stat_text = stat_path.read_text(encoding="utf-8", errors="ignore")
+                rparen = stat_text.rfind(")")
+                if rparen != -1:
+                    fields = stat_text[rparen + 2 :].split()
+                    if fields and fields[0] == "Z":
+                        return False
         try:
             os.kill(pid, 0)
             return True
@@ -44,7 +60,8 @@ def _is_pid_alive(pid: int) -> bool:
     try:
         import psutil
 
-        return psutil.pid_exists(pid)
+        proc = psutil.Process(pid)
+        return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
     except Exception:
         return False
 

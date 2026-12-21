@@ -1,0 +1,938 @@
+import { useState } from "react";
+import {
+  ChevronRight,
+  Download,
+  ExternalLink,
+  FolderPlus,
+  Plus,
+  RefreshCw,
+  Search,
+  X,
+} from "lucide-react";
+import { api } from "../api/client";
+import type {
+  ChatTemplateRecord,
+  HardwareProfile,
+  LoraRecord,
+  MatrixRow,
+  ModelArtifact,
+  ModelFamily,
+  RolesConfig,
+  RouterStatus,
+  SettingsConfig,
+  SlotConfig,
+} from "../types/chassis";
+import {
+  compatibleEnginesForFormat,
+  estimateClientMemory,
+  findRole,
+  fmtBytesGiB,
+  fmtCtx,
+  fmtGiB,
+  hfFileUrl,
+  hfRepoUrl,
+} from "../utils/format";
+import { SlotCard } from "../components/SlotCard";
+
+interface ModelsPageProps {
+  families: ModelFamily[];
+  slots: SlotConfig[];
+  templates: ChatTemplateRecord[];
+  loras: LoraRecord[];
+  matrixRows: MatrixRow[];
+  hardware: HardwareProfile | null;
+  settings: SettingsConfig;
+  roles: RolesConfig | null;
+  routerStatus: RouterStatus | null;
+  selectedFamilyId: string | null;
+  selectedVariantId: string | null;
+  engineFilter: string;
+  onSelectFamily: (familyId: string | null) => void;
+  onSelectVariant: (variantId: string | null) => void;
+  onClearEngineFilter: () => void;
+  onRefreshAll: () => Promise<void>;
+  onCreateConfigForVariant: (family: ModelFamily, variant: ModelArtifact) => Promise<void>;
+  onInspectSlot: (slotId: string, tab: "overview" | "modify") => void;
+  onToggleStar: (slot: SlotConfig) => void;
+  onDuplicateSlot: (slot: SlotConfig) => void;
+  onToggleLaunch: (slot: SlotConfig, currentlyLoaded: boolean) => void;
+  onOpenBenchmarksForFamily: (familyName: string) => void;
+  onToast: (msg: string) => void;
+}
+
+export function ModelsPage({
+  families,
+  slots,
+  templates,
+  loras,
+  matrixRows,
+  hardware,
+  settings,
+  roles,
+  routerStatus,
+  selectedFamilyId,
+  selectedVariantId,
+  engineFilter,
+  onSelectFamily,
+  onSelectVariant,
+  onClearEngineFilter,
+  onRefreshAll,
+  onCreateConfigForVariant,
+  onInspectSlot,
+  onToggleStar,
+  onDuplicateSlot,
+  onToggleLaunch,
+  onOpenBenchmarksForFamily,
+  onToast,
+}: ModelsPageProps) {
+  const [addModalOpen, setAddModalOpen] = useState(false);
+  const [hfQuery, setHfQuery] = useState("");
+  const [hfResults, setHfResults] = useState<{ id: string; downloads?: number }[]>([]);
+  const [hfSelectedRepo, setHfSelectedRepo] = useState<string>("");
+  const [hfFiles, setHfFiles] = useState<{ path: string; size?: number }[]>([]);
+  const [localRootInput, setLocalRootInput] = useState("");
+  const [targetFamilyChoice, setTargetFamilyChoice] = useState<string>("auto");
+  const [newFamilyName, setNewFamilyName] = useState("");
+  const [scanning, setScanning] = useState(false);
+  const [busyHf, setBusyHf] = useState(false);
+
+  const gpus = hardware?.gpus ?? [];
+  const targetRam = hardware?.host_memory.ram_usable_mib ?? 65536;
+  const activeMode = roles?.active_mode ?? "daily_driver";
+  const activePins = roles?.modes[activeMode]?.roles ?? {};
+  const modelStates = routerStatus?.live.model_states ?? {};
+
+  const handleScan = async () => {
+    setScanning(true);
+    try {
+      const res = await api.scanArtifacts();
+      await onRefreshAll();
+      onToast(`Scanned ${res.count} local & zero-copy artifacts`);
+    } catch (err) {
+      onToast(`Scan failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setScanning(false);
+    }
+  };
+
+  const handleAddExternalRoot = async () => {
+    if (!localRootInput.trim()) return;
+    try {
+      await api.addExternalRoot(localRootInput.trim());
+      await api.scanArtifacts();
+      await onRefreshAll();
+      setLocalRootInput("");
+      onToast("Registered zero-copy external model root");
+    } catch (err) {
+      onToast(`Failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleHfSearch = async () => {
+    if (!hfQuery.trim()) return;
+    setBusyHf(true);
+    try {
+      const res = await api.searchHf(hfQuery.trim());
+      setHfResults(res.results);
+      if (hfQuery.includes("/")) {
+        const [owner, repo] = hfQuery.trim().split("/", 2);
+        setHfSelectedRepo(hfQuery.trim());
+        const filesRes = await api.getHfFiles(owner, repo);
+        setHfFiles(filesRes.files);
+      }
+    } catch (err) {
+      onToast(`HF search failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusyHf(false);
+    }
+  };
+
+  const handleInspectHfRepo = async (repoId: string) => {
+    setHfSelectedRepo(repoId);
+    const [owner, repo] = repoId.split("/", 2);
+    if (!owner || !repo) return;
+    setBusyHf(true);
+    try {
+      const res = await api.getHfFiles(owner, repo);
+      setHfFiles(res.files);
+    } catch (err) {
+      onToast(`Could not list repo files: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusyHf(false);
+    }
+  };
+
+  const handleDownloadHfFile = async (filename: string) => {
+    if (!hfSelectedRepo) return;
+    try {
+      await api.downloadHf(hfSelectedRepo, filename);
+      await onRefreshAll();
+      setAddModalOpen(false);
+      onToast(`Downloaded ${filename} via EgressWatchdog`);
+    } catch (err) {
+      onToast(`Download error: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  // Helper to get best local benchmark decode speed for an artifact or family
+  const bestPerfForArtifact = (art: ModelArtifact) => {
+    const hits = matrixRows.filter(
+      (r) => r.source !== "community" && r.artifact_sha256 === art.sha256 && Number(r.decode_tps ?? 0) > 0,
+    );
+    if (!hits.length) return null;
+    return hits.reduce((a, b) => (Number(b.decode_tps ?? 0) > Number(a.decode_tps ?? 0) ? b : a), hits[0]);
+  };
+
+  const activeFamily = selectedFamilyId
+    ? families.find((f) => f.family_id === selectedFamilyId) ?? null
+    : null;
+  const activeVariant =
+    activeFamily && selectedVariantId
+      ? activeFamily.variants.find((v) => v.artifact_id === selectedVariantId) ?? null
+      : null;
+
+  // ==================== LEVEL 3: VARIANT DETAIL PAGE ====================
+  if (activeFamily && activeVariant) {
+    const varSlots = slots.filter((s) => s.artifact_id === activeVariant.artifact_id);
+    const varBench = matrixRows.filter(
+      (r) => r.artifact_sha256 === activeVariant.sha256 || r.model === activeVariant.name,
+    );
+    const compatLoras = loras.filter(
+      (l) => !activeVariant.arch || !l.base_arch || l.base_arch.toLowerCase() === activeVariant.arch.toLowerCase(),
+    );
+    const repoUrl = hfRepoUrl(activeFamily.hf_repo);
+    const fileUrl = hfFileUrl(activeFamily.hf_repo, activeVariant.name);
+    const engines = compatibleEnginesForFormat(activeVariant.format);
+
+    return (
+      <div className="space-y-6">
+        {/* Breadcrumb Header */}
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center gap-1.5 text-xs text-[var(--ch-muted)] flex-wrap">
+              <button
+                type="button"
+                onClick={() => {
+                  onSelectVariant(null);
+                  onSelectFamily(null);
+                }}
+                className="underline hover:text-[var(--ch-fg)]"
+              >
+                Models
+              </button>
+              <ChevronRight className="w-3.5 h-3.5" />
+              <button
+                type="button"
+                onClick={() => onSelectVariant(null)}
+                className="underline hover:text-[var(--ch-fg)]"
+              >
+                {activeFamily.name}
+              </button>
+              <ChevronRight className="w-3.5 h-3.5" />
+              <span className="text-[var(--ch-fg)] font-medium">
+                {activeVariant.quant || activeVariant.name}
+              </span>
+            </div>
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <h1 className="text-xl font-semibold tracking-tight">
+                {activeFamily.name} · {activeVariant.quant || activeVariant.format.toUpperCase()}
+              </h1>
+              {fileUrl && (
+                <a
+                  href={fileUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs ch-btn"
+                >
+                  Hugging Face File
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              )}
+              {!fileUrl && repoUrl && (
+                <a
+                  href={repoUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs ch-btn"
+                >
+                  Hugging Face Repo
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              )}
+            </div>
+            <p className="text-xs font-mono text-[var(--ch-muted)]">{activeVariant.name}</p>
+          </div>
+
+          <button
+            type="button"
+            onClick={() => onCreateConfigForVariant(activeFamily, activeVariant)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium ch-btn-primary"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Create Launch Config
+          </button>
+        </div>
+
+        {/* Variant Specs & Attached Add-ons */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 text-xs">
+          <div className="ch-card rounded-xl p-4 space-y-2">
+            <div className="flex items-center justify-between">
+              <span className="font-semibold">Artifact File</span>
+              <span className="font-mono text-[var(--ch-muted)]">
+                {fmtBytesGiB(activeVariant.size_bytes)} GB
+              </span>
+            </div>
+            <div className="font-mono break-all text-[var(--ch-muted)]">{activeVariant.path}</div>
+            <div className="font-mono text-[var(--ch-muted)]">
+              SHA-256: {activeVariant.sha256 ? `${activeVariant.sha256.slice(0, 14)}…` : "unhashed"}
+            </div>
+            <div className="text-[var(--ch-muted)]">
+              Format: <code>{activeVariant.format}</code>
+              {activeVariant.n_layer ? ` · ${activeVariant.n_layer} layers` : ""}
+              {activeVariant.n_ctx_train ? ` · train ${fmtCtx(activeVariant.n_ctx_train)}` : ""}
+            </div>
+          </div>
+
+          <div className="ch-card rounded-xl p-4 space-y-2">
+            <div className="font-semibold">Compatible Engines &amp; Template</div>
+            <div className="flex flex-wrap gap-1.5">
+              {engines.map((e) => (
+                <span key={e} className="px-2 py-0.5 rounded font-mono ch-surface">
+                  {e}
+                </span>
+              ))}
+            </div>
+            <div className="pt-1 text-[var(--ch-muted)]">
+              Family Template:{" "}
+              <span className="font-mono">
+                {templates.find((t) => t.template_id === activeFamily.default_template_id)?.name ??
+                  "Native / Embedded"}
+              </span>
+            </div>
+          </div>
+
+          <div className="ch-card rounded-xl p-4 space-y-2">
+            <div className="font-semibold">LoRAs &amp; Companion Files</div>
+            {compatLoras.length === 0 && !activeVariant.mmproj_path && !activeVariant.drafter_path ? (
+              <div className="text-[var(--ch-muted)]">
+                No compatible LoRAs, mmproj, or drafter files linked yet.
+              </div>
+            ) : (
+              <div className="space-y-1.5 font-mono">
+                {compatLoras.map((l) => (
+                  <div key={l.lora_id} className="flex items-center justify-between gap-2">
+                    <span className="truncate">{l.name}</span>
+                    <span className="text-[var(--ch-muted)] shrink-0">
+                      {l.rank ? `r=${l.rank}` : l.format}
+                    </span>
+                  </div>
+                ))}
+                {activeVariant.mmproj_path && (
+                  <div className="flex justify-between gap-2">
+                    <span className="truncate">{activeVariant.mmproj_path.split("/").pop()}</span>
+                    <span className="px-1.5 rounded ch-surface font-sans">mmproj</span>
+                  </div>
+                )}
+                {activeVariant.drafter_path && (
+                  <div className="flex justify-between gap-2">
+                    <span className="truncate">{activeVariant.drafter_path.split("/").pop()}</span>
+                    <span className="px-1.5 rounded ch-surface font-sans">drafter</span>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Saved Launch Configs for this exact Variant */}
+        <section className="space-y-3">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-semibold">Saved Launch Configs ({varSlots.length})</h2>
+            <button
+              type="button"
+              onClick={() => onCreateConfigForVariant(activeFamily, activeVariant)}
+              className="text-xs underline"
+              style={{ color: "var(--ch-accent)" }}
+            >
+              + Create Config
+            </button>
+          </div>
+          {varSlots.length === 0 ? (
+            <div className="ch-surface rounded-xl p-6 text-center text-xs text-[var(--ch-muted)]">
+              No saved Launch Configs for this quant yet.
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
+              {varSlots.map((slot) => {
+                const role = findRole(settings.role_definitions, slot.role_id);
+                const poolVram =
+                  slot.placement.gpus.reduce((acc, b) => {
+                    const g = gpus.find((x) => x.pool === b.pool || x.gpu_uuid === b.gpu_uuid);
+                    return acc + (g?.vram_usable_mib ?? 24576);
+                  }, 0) ||
+                  gpus[0]?.vram_usable_mib ||
+                  24576;
+                const st = modelStates[slot.slot_id];
+                const isLoaded = st === "ready" || st === "running" || st === "starting";
+                return (
+                  <SlotCard
+                    key={slot.slot_id}
+                    slot={slot}
+                    role={role}
+                    artifact={activeVariant}
+                    memorySim={estimateClientMemory(activeVariant, slot, poolVram, targetRam)}
+                    isLoaded={isLoaded}
+                    isPinnedRole={Boolean(role.api_exposed && activePins[role.id] === slot.slot_id)}
+                    onInspect={onInspectSlot}
+                    onToggleStar={onToggleStar}
+                    onDuplicate={onDuplicateSlot}
+                    onToggleLaunch={onToggleLaunch}
+                  />
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* Variant-Scoped Benchmarks */}
+        {varBench.length > 0 && (
+          <section className="space-y-2.5">
+            <h2 className="text-sm font-semibold">Benchmarks for This Quant ({varBench.length})</h2>
+            <div className="ch-card rounded-xl overflow-hidden">
+              <table className="w-full text-left border-collapse text-xs tnum">
+                <thead>
+                  <tr
+                    className="border-b ch-divider text-[var(--ch-muted)]"
+                    style={{ backgroundColor: "var(--ch-surface)" }}
+                  >
+                    <th className="px-4 py-2.5">Engine</th>
+                    <th className="px-3 py-2.5">GPU &amp; Ctx</th>
+                    <th className="px-3 py-2.5 text-right">Decode</th>
+                    <th className="px-3 py-2.5 text-right">Prefill</th>
+                    <th className="px-4 py-2.5 text-right">Peak VRAM</th>
+                  </tr>
+                </thead>
+                <tbody className="font-mono">
+                  {varBench.map((b, i) => (
+                    <tr key={i} className="matrix-row">
+                      <td className="px-4 py-2.5 font-sans font-medium">{String(b.engine ?? "—")}</td>
+                      <td className="px-3 py-2.5 font-sans text-[var(--ch-muted)]">
+                        {String(b.gpu ?? "—")} · {fmtCtx(Number(b.n_ctx ?? 0))}
+                      </td>
+                      <td className="px-3 py-2.5 text-right font-semibold">
+                        {b.decode_tps ? `${Number(b.decode_tps).toFixed(1)} t/s` : "—"}
+                      </td>
+                      <td className="px-3 py-2.5 text-right">
+                        {b.prefill_tps ? `${Math.round(Number(b.prefill_tps))} t/s` : "—"}
+                      </td>
+                      <td className="px-4 py-2.5 text-right">
+                        {b.peak_vram_mib ? `${fmtGiB(Number(b.peak_vram_mib))} GB` : "—"}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        )}
+      </div>
+    );
+  }
+
+  // ==================== LEVEL 2: MODEL FAMILY PAGE (Quant/Version Table) ====================
+  if (activeFamily) {
+    const repoUrl = hfRepoUrl(activeFamily.hf_repo);
+    return (
+      <div className="space-y-6">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="space-y-1">
+            <div className="flex items-center gap-1.5 text-xs text-[var(--ch-muted)]">
+              <button
+                type="button"
+                onClick={() => onSelectFamily(null)}
+                className="underline hover:text-[var(--ch-fg)]"
+              >
+                Models
+              </button>
+              <ChevronRight className="w-3.5 h-3.5" />
+              <span className="text-[var(--ch-fg)] font-medium">{activeFamily.name}</span>
+            </div>
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <h1 className="text-xl font-semibold tracking-tight">{activeFamily.name}</h1>
+              {repoUrl && (
+                <a
+                  href={repoUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs ch-btn"
+                >
+                  Hugging Face
+                  <ExternalLink className="w-3 h-3" />
+                </a>
+              )}
+            </div>
+            <p className="text-xs text-[var(--ch-muted)]">
+              {activeFamily.origin || "Model Family"}
+              {activeFamily.arch ? ` · arch: ${activeFamily.arch}` : ""}
+              {activeFamily.params ? ` · ${activeFamily.params}` : ""}
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onOpenBenchmarksForFamily(activeFamily.name)}
+              className="px-3 py-1.5 rounded-lg text-xs ch-btn"
+            >
+              View in Benchmarks
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setTargetFamilyChoice(activeFamily.family_id);
+                setAddModalOpen(true);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium ch-btn-primary"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Add Quant / File
+            </button>
+          </div>
+        </div>
+
+        {/* Clean Table of Quants / Versions */}
+        <div className="ch-card rounded-xl overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead>
+                <tr
+                  className="border-b ch-divider text-[var(--ch-muted)]"
+                  style={{ backgroundColor: "var(--ch-surface)" }}
+                >
+                  <th className="px-4 py-3 font-medium">Quant / Version</th>
+                  <th className="px-3 py-3 font-medium">Format &amp; Size</th>
+                  <th className="px-3 py-3 font-medium">Compatible Engine(s)</th>
+                  <th className="px-3 py-3 font-medium text-right">Rig Performance</th>
+                  <th className="px-3 py-3 font-medium text-right">Saved Configs</th>
+                  <th className="px-4 py-3 font-medium text-right">Links</th>
+                </tr>
+              </thead>
+              <tbody>
+                {activeFamily.variants.map((v) => {
+                  const engines = compatibleEnginesForFormat(v.format);
+                  const best = bestPerfForArtifact(v);
+                  const cfgCount = slots.filter((s) => s.artifact_id === v.artifact_id).length;
+                  const fUrl = hfFileUrl(activeFamily.hf_repo, v.name);
+                  return (
+                    <tr
+                      key={v.artifact_id}
+                      onClick={() => onSelectVariant(v.artifact_id)}
+                      className="matrix-row cursor-pointer"
+                    >
+                      <td className="px-4 py-3">
+                        <div className="font-semibold text-sm">{v.quant || v.name}</div>
+                        <div className="font-mono text-[11px] text-[var(--ch-muted)] truncate max-w-xs">
+                          {v.name}
+                        </div>
+                      </td>
+                      <td className="px-3 py-3 font-mono tnum">
+                        <div>{v.format.toUpperCase()}</div>
+                        <div className="text-[var(--ch-muted)]">{fmtBytesGiB(v.size_bytes)} GB</div>
+                      </td>
+                      <td className="px-3 py-3">
+                        <div className="flex flex-wrap gap-1">
+                          {engines.slice(0, 3).map((e) => (
+                            <span key={e} className="px-2 py-0.5 rounded font-mono ch-surface">
+                              {e}
+                            </span>
+                          ))}
+                        </div>
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono tnum">
+                        {best ? (
+                          <div>
+                            <div className="font-semibold">
+                              {Number(best.decode_tps).toFixed(1)} t/s
+                            </div>
+                            <div className="text-[var(--ch-muted)]">{String(best.engine ?? "")}</div>
+                          </div>
+                        ) : (
+                          <span className="text-[var(--ch-muted)] font-sans">Not benchmarked</span>
+                        )}
+                      </td>
+                      <td className="px-3 py-3 text-right font-mono tnum">
+                        {cfgCount} config{cfgCount === 1 ? "" : "s"}
+                      </td>
+                      <td
+                        className="px-4 py-3 text-right"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div className="inline-flex items-center gap-2">
+                          {fUrl && (
+                            <a
+                              href={fUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex items-center gap-1 px-2 py-1 rounded ch-btn"
+                              title="Open file on Hugging Face"
+                            >
+                              HF <ExternalLink className="w-3 h-3" />
+                            </a>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => onSelectVariant(v.artifact_id)}
+                            className="inline-flex items-center gap-0.5 text-[var(--ch-accent)] font-medium"
+                          >
+                            Details <ChevronRight className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // ==================== LEVEL 1: MODEL FAMILIES OVERVIEW ====================
+  const visibleFamilies = families.filter(
+    (f) =>
+      engineFilter === "all" ||
+      f.variants.some((v) => compatibleEnginesForFormat(v.format).includes(engineFilter)),
+  );
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl font-semibold tracking-tight">Models</h1>
+          <p className="text-xs text-[var(--ch-muted)] mt-0.5">
+            Model Families grouped via <code>config/model_families.json</code> — click a family to
+            inspect quants, engines, and saved configs.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            disabled={scanning}
+            onClick={handleScan}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs ch-btn"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${scanning ? "animate-spin" : ""}`} />
+            {scanning ? "Scanning..." : "Rescan"}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setTargetFamilyChoice("auto");
+              setAddModalOpen(true);
+            }}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium ch-btn-primary"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Add / Download
+          </button>
+        </div>
+      </div>
+
+      {engineFilter !== "all" && (
+        <div className="flex items-center justify-between px-3.5 py-2 rounded-lg ch-surface text-xs">
+          <span>
+            Showing models compatible with <strong>{engineFilter}</strong>
+          </span>
+          <button
+            type="button"
+            onClick={onClearEngineFilter}
+            className="underline"
+            style={{ color: "var(--ch-accent)" }}
+          >
+            Clear filter
+          </button>
+        </div>
+      )}
+
+      {visibleFamilies.length === 0 ? (
+        <div className="ch-card rounded-xl p-10 text-center space-y-3">
+          <div className="text-sm font-semibold">No Model Families Indexed</div>
+          <p className="text-xs text-[var(--ch-muted)] max-w-md mx-auto">
+            Download a model from Hugging Face (with Xet acceleration through EgressWatchdog) or
+            register an existing local model folder zero-copy.
+          </p>
+          <button
+            type="button"
+            onClick={() => setAddModalOpen(true)}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-medium ch-btn-primary"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            Add / Download Model
+          </button>
+        </div>
+      ) : (
+        <div className="space-y-2.5">
+          {visibleFamilies.map((fam) => {
+            const cfgCount = slots.filter((s) =>
+              fam.variants.some((v) => v.artifact_id === s.artifact_id),
+            ).length;
+            const famPerfs = fam.variants
+              .map(bestPerfForArtifact)
+              .filter((x): x is MatrixRow => x !== null);
+            const bestTps = famPerfs.length
+              ? Math.max(...famPerfs.map((r) => Number(r.decode_tps ?? 0)))
+              : null;
+            const repoUrl = hfRepoUrl(fam.hf_repo);
+
+            return (
+              <div
+                key={fam.family_id}
+                role="button"
+                tabIndex={0}
+                onClick={() => {
+                  onSelectVariant(null);
+                  onSelectFamily(fam.family_id);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    onSelectVariant(null);
+                    onSelectFamily(fam.family_id);
+                  }
+                }}
+                className="ch-card ch-card-interactive rounded-xl p-4 cursor-pointer flex flex-wrap items-center justify-between gap-4"
+              >
+                <div className="min-w-0 space-y-1">
+                  <div className="flex items-center gap-2.5 flex-wrap">
+                    <span className="font-semibold text-sm">{fam.name}</span>
+                    {fam.arch && (
+                      <span className="px-2 py-0.5 rounded-full text-xs ch-surface text-[var(--ch-muted)]">
+                        {fam.arch}
+                      </span>
+                    )}
+                    {fam.variants.slice(0, 4).map((v) => (
+                      <span
+                        key={v.artifact_id}
+                        className="px-2 py-0.5 rounded text-xs font-mono ch-surface"
+                      >
+                        {v.quant || v.format.toUpperCase()}
+                      </span>
+                    ))}
+                    {repoUrl && (
+                      <a
+                        href={repoUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        onClick={(e) => e.stopPropagation()}
+                        className="inline-flex items-center gap-1 text-xs text-[var(--ch-muted)] hover:text-[var(--ch-accent)]"
+                        title="Open Hugging Face repository"
+                      >
+                        HF <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )}
+                  </div>
+                  <div className="text-xs text-[var(--ch-muted)]">{fam.origin}</div>
+                </div>
+
+                <div className="flex items-center gap-4 text-xs tnum shrink-0">
+                  <div className="text-right">
+                    <div className="font-semibold font-mono">
+                      {fam.variants.length} quant{fam.variants.length === 1 ? "" : "s"} · {cfgCount}{" "}
+                      config{cfgCount === 1 ? "" : "s"}
+                    </div>
+                    <div className="text-[var(--ch-muted)]">
+                      {bestTps != null ? `Best ${bestTps.toFixed(1)} t/s` : "Not benchmarked"}
+                    </div>
+                  </div>
+                  <ChevronRight className="w-4 h-4 text-[var(--ch-muted)]" />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Add / Download Model Modal */}
+      {addModalOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-4"
+          style={{ backgroundColor: "rgba(0,0,0,0.52)" }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setAddModalOpen(false);
+          }}
+        >
+          <div
+            className="w-full max-w-2xl max-h-[85vh] overflow-y-auto rounded-xl border ch-divider p-5 space-y-4 text-xs"
+            style={{ backgroundColor: "var(--ch-bg)" }}
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-semibold">Add / Download Model</h2>
+              <button
+                type="button"
+                onClick={() => setAddModalOpen(false)}
+                className="p-1.5 rounded-lg ch-btn"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Hugging Face Search & Xet Downloader */}
+            <div className="ch-card rounded-xl p-4 space-y-3">
+              <div className="font-semibold text-sm">Hugging Face (EgressWatchdog + Xet)</div>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={hfQuery}
+                  onChange={(e) => setHfQuery(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") handleHfSearch();
+                  }}
+                  placeholder="Search models or paste owner/repo (e.g. bartowski/Qwen3-27B-GGUF)"
+                  className="flex-1 px-3 py-1.5 rounded-lg ch-btn font-mono"
+                />
+                <button
+                  type="button"
+                  disabled={busyHf}
+                  onClick={handleHfSearch}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium ch-btn-primary"
+                >
+                  <Search className="w-3.5 h-3.5" />
+                  {busyHf ? "Searching..." : "Search"}
+                </button>
+              </div>
+
+              {hfResults.length > 0 && (
+                <div className="max-h-36 overflow-y-auto space-y-1">
+                  {hfResults.slice(0, 8).map((r) => (
+                    <div
+                      key={r.id}
+                      className="flex items-center justify-between px-2.5 py-1.5 rounded-lg ch-surface"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleInspectHfRepo(r.id)}
+                        className="font-mono text-left hover:underline"
+                      >
+                        {r.id}
+                      </button>
+                      <div className="flex items-center gap-2">
+                        <a
+                          href={`https://huggingface.co/${r.id}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-[var(--ch-muted)] hover:text-[var(--ch-accent)]"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => handleInspectHfRepo(r.id)}
+                          className="text-[var(--ch-accent)] underline"
+                        >
+                          Files
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {hfFiles.length > 0 && (
+                <div className="space-y-1.5 pt-2 border-t ch-divider">
+                  <div className="font-medium text-[var(--ch-muted)]">
+                    Files in <code>{hfSelectedRepo}</code>
+                  </div>
+                  <div className="max-h-40 overflow-y-auto space-y-1">
+                    {hfFiles.map((f) => (
+                      <div
+                        key={f.path}
+                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg ch-surface"
+                      >
+                        <span className="font-mono truncate">{f.path}</span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {f.size != null && (
+                            <span className="font-mono text-[var(--ch-muted)]">
+                              {fmtBytesGiB(f.size)} GB
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleDownloadHfFile(f.path)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded ch-btn-primary"
+                          >
+                            <Download className="w-3 h-3" />
+                            Download
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Zero-Copy External Folder */}
+            <div className="ch-card rounded-xl p-4 space-y-2.5">
+              <div className="font-semibold text-sm">Zero-Copy External Model Folder</div>
+              <p className="text-[var(--ch-muted)]">
+                Register an existing read-only directory of GGUF / .basalt / .ninfer / EXL3 weights
+                without copying or moving files.
+              </p>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={localRootInput}
+                  onChange={(e) => setLocalRootInput(e.target.value)}
+                  placeholder="/mnt/models/gguf"
+                  className="flex-1 px-3 py-1.5 rounded-lg ch-btn font-mono"
+                />
+                <button
+                  type="button"
+                  onClick={handleAddExternalRoot}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg ch-btn"
+                >
+                  <FolderPlus className="w-3.5 h-3.5" />
+                  Register Root
+                </button>
+              </div>
+            </div>
+
+            {/* Family Lineage Hint */}
+            <div className="ch-surface rounded-xl p-3.5 space-y-2">
+              <div className="font-semibold">Model Family Grouping</div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <label className="space-y-1">
+                  <span className="text-[var(--ch-muted)]">Existing Family</span>
+                  <select
+                    value={targetFamilyChoice}
+                    onChange={(e) => setTargetFamilyChoice(e.target.value)}
+                    className="w-full px-2.5 py-1.5 rounded-lg ch-btn"
+                  >
+                    <option value="auto">Auto-infer from headers / HF base_model</option>
+                    {families.map((f) => (
+                      <option key={f.family_id} value={f.family_id}>
+                        {f.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="space-y-1">
+                  <span className="text-[var(--ch-muted)]">Or New Family Name</span>
+                  <input
+                    type="text"
+                    value={newFamilyName}
+                    onChange={(e) => setNewFamilyName(e.target.value)}
+                    placeholder="e.g. Qwen3 27B"
+                    className="w-full px-2.5 py-1.5 rounded-lg ch-btn"
+                  />
+                </label>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

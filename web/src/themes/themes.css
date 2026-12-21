@@ -1,0 +1,226 @@
+@import "tailwindcss";
+
+:root,
+[data-theme="dark"] {
+  --ch-bg: #0b0d11;
+  --ch-surface: #11141b;
+  --ch-card: #151922;
+  --ch-sidebar: #0e1117;
+  --ch-border: #222834;
+  --ch-card-border: #262e3d;
+  --ch-fg: #e7ecf3;
+  --ch-muted: #8b96a9;
+  --ch-accent: #5e9eff;
+  --ch-accent-fg: #09101d;
+  --ch-success: #34d399;
+  --ch-warn: #f59e0b;
+  --ch-err: #f87171;
+  --bar-weights: #60a5fa;
+  --bar-kv: #c084fc;
+  --bar-overhead: #64748b;
+  --bar-ram: #2dd4bf;
+}
+
+[data-theme="light"] {
+  --ch-bg: #f6f7f9;
+  --ch-surface: #eef0f4;
+  --ch-card: #ffffff;
+  --ch-sidebar: #fbfcfd;
+  --ch-border: #dfe4ec;
+  --ch-card-border: #dce2ec;
+  --ch-fg: #141a24;
+  --ch-muted: #5c687c;
+  --ch-accent: #2563eb;
+  --ch-accent-fg: #ffffff;
+  --ch-success: #059669;
+  --ch-warn: #d97706;
+  --ch-err: #dc2626;
+  --bar-weights: #2563eb;
+  --bar-kv: #9333ea;
+  --bar-overhead: #94a3b8;
+  --bar-ram: #0d9488;
+}
+
+[data-theme="catppuccin"] {
+  --ch-bg: #1e1e2e;
+  --ch-surface: #181825;
+  --ch-card: #24273a;
+  --ch-sidebar: #181825;
+  --ch-border: #363a4f;
+  --ch-card-border: #3d425c;
+  --ch-fg: #cdd6f4;
+  --ch-muted: #9399b2;
+  --ch-accent: #89b4fa;
+  --ch-accent-fg: #11111b;
+  --ch-success: #a6e3a1;
+  --ch-warn: #f9e2af;
+  --ch-err: #f38ba8;
+  --bar-weights: #89b4fa;
+  --bar-kv: #cba6f7;
+  --bar-overhead: #6c7086;
+  --bar-ram: #94e2d5;
+}
+
+[data-theme="tokyo-night"] {
+  --ch-bg: #1a1b26;
+  --ch-surface: #16161e;
+  --ch-card: #1f2335;
+  --ch-sidebar: #16161e;
+  --ch-border: #2c3248;
+  --ch-card-border: #333a54;
+  --ch-fg: #c0caf5;
+  --ch-muted: #787c99;
+  --ch-accent: #7aa2f7;
+  --ch-accent-fg: #15161e;
+  --ch-success: #9ece6a;
+  --ch-warn: #e0af68;
+  --ch-err: #f7768e;
+  --bar-weights: #7aa2f7;
+  --bar-kv: #bb9af7;
+  --bar-overhead: #565f89;
+  --bar-ram: #73daca;
+}
+
+[data-theme="nord"] {
+  --ch-bg: #2e3440;
+  --ch-surface: #272c36;
+  --ch-card: #3b4252;
+  --ch-sidebar: #292e39;
+  --ch-border: #475063;
+  --ch-card-border: #4f596e;
+  --ch-fg: #eceff4;
+  --ch-muted: #a5b1c2;
+  --ch-accent: #88c0d0;
+  --ch-accent-fg: #2e3440;
+  --ch-success: #a3be8c;
+  --ch-warn: #ebcb8b;
+  --ch-err: #bf616a;
+  --bar-weights: #88c0d0;
+  --bar-kv: #b48ead;
+  --bar-overhead: #6c7a96;
+  --bar-ram: #a3be8c;
+}
+
+body {
+  background-color: var(--ch-bg);
+  color: var(--ch-fg);
+  font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+.tnum {
+  font-variant-numeric: tabular-nums;
+}
+
+.ch-card {
+  background-color: var(--ch-card);
+  border: 1px solid var(--ch-card-border);
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.ch-card-interactive:hover {
+  border-color: color-mix(in srgb, var(--ch-accent) 50%, var(--ch-card-border));
+}
+
+/* Role-tinted Launchpad / Config cards: distinct color-washed surface + 4px accent strip + border tint */
+.ch-role-card {
+  background-color: color-mix(in srgb, var(--role-color, var(--ch-accent)) 8%, var(--ch-card));
+  border: 1px solid color-mix(in srgb, var(--role-color, var(--ch-accent)) 28%, var(--ch-card-border));
+  border-left: 4px solid var(--role-color, var(--ch-accent));
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.ch-role-card:hover {
+  background-color: color-mix(in srgb, var(--role-color, var(--ch-accent)) 12%, var(--ch-card));
+  border-color: color-mix(in srgb, var(--role-color, var(--ch-accent)) 55%, var(--ch-card-border));
+  border-left-color: var(--role-color, var(--ch-accent));
+}
+
+.ch-surface {
+  background-color: var(--ch-surface);
+  border: 1px solid var(--ch-border);
+}
+
+.ch-divider {
+  border-color: var(--ch-border);
+}
+
+.ch-btn {
+  background-color: var(--ch-surface);
+  border: 1px solid var(--ch-border);
+  color: var(--ch-fg);
+  transition: border-color 120ms ease, background-color 120ms ease;
+}
+.ch-btn:hover {
+  border-color: color-mix(in srgb, var(--ch-accent) 60%, var(--ch-border));
+}
+
+.ch-btn-ghost {
+  background-color: transparent;
+  border: 1px solid transparent;
+  color: var(--ch-muted);
+  transition: color 120ms ease, background-color 120ms ease;
+}
+.ch-btn-ghost:hover {
+  color: var(--ch-fg);
+  background-color: color-mix(in srgb, var(--ch-surface) 80%, transparent);
+}
+
+.ch-btn-primary {
+  background-color: var(--ch-accent);
+  border: 1px solid var(--ch-accent);
+  color: var(--ch-accent-fg);
+  transition: opacity 120ms ease;
+}
+.ch-btn-primary:hover {
+  opacity: 0.9;
+}
+
+.ch-btn-running {
+  background-color: color-mix(in srgb, var(--ch-success) 15%, transparent);
+  border: 1px solid color-mix(in srgb, var(--ch-success) 40%, transparent);
+  color: var(--ch-success);
+}
+.ch-btn-running:hover {
+  background-color: color-mix(in srgb, var(--ch-err) 15%, transparent);
+  border-color: color-mix(in srgb, var(--ch-err) 42%, transparent);
+  color: var(--ch-err);
+}
+
+.ch-nav-active {
+  background-color: color-mix(in srgb, var(--ch-accent) 13%, transparent);
+  color: var(--ch-fg);
+  font-weight: 600;
+}
+.ch-nav-active svg {
+  color: var(--ch-accent);
+}
+
+.ch-pill-ok {
+  background-color: color-mix(in srgb, var(--ch-success) 14%, transparent);
+  color: var(--ch-success);
+}
+.ch-pill-warn {
+  background-color: color-mix(in srgb, var(--ch-warn) 15%, transparent);
+  color: var(--ch-warn);
+}
+.ch-pill-err {
+  background-color: color-mix(in srgb, var(--ch-err) 15%, transparent);
+  color: var(--ch-err);
+}
+
+.matrix-row {
+  border-bottom: 1px solid color-mix(in srgb, var(--ch-border) 55%, transparent);
+  transition: background-color 100ms ease;
+}
+.matrix-row:hover {
+  background-color: color-mix(in srgb, var(--ch-accent) 6%, var(--ch-card));
+}
+
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--ch-muted) 32%, transparent);
+  border-radius: 9999px;
+}

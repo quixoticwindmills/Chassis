@@ -1,0 +1,17 @@
+{
+  "name": "Chassis Control Plane",
+  "short_name": "Chassis",
+  "description": "Hardware-adaptive local LLM serving and optimization control plane",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b0d11",
+  "theme_color": "#5e9eff",
+  "icons": [
+    {
+      "src": "/chassis-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
