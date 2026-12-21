@@ -1,0 +1,183 @@
+"""Pre-kill PID snapshotting and lazy-imported NVML VRAM-release barrier."""
+
+from __future__ import annotations
+
+import contextlib
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+
+@dataclass
+class NvmlBarrierResult:
+    released: bool
+    snapshotted_pids: set[int] = field(default_factory=set)
+    remaining_pids: set[int] = field(default_factory=set)
+    elapsed_s: float = 0.0
+    timed_out: bool = False
+    nvml_available: bool = True
+
+
+def read_cgroup_pids(cgroup_procs_path: Path) -> set[int]:
+    """Read host PIDs from a Linux cgroup.procs file if readable."""
+    pids: set[int] = set()
+    if not cgroup_procs_path.is_file():
+        return pids
+    with contextlib.suppress(OSError, ValueError):
+        for line in cgroup_procs_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line.isdigit():
+                pids.add(int(line))
+    return pids
+
+
+def find_linux_cgroup_procs_path(pid: int) -> Path | None:
+    """Resolve the cgroup v2 `cgroup.procs` path for a Linux PID if present."""
+    cgroup_file = Path(f"/proc/{pid}/cgroup")
+    if not cgroup_file.is_file():
+        return None
+    try:
+        for line in cgroup_file.read_text(encoding="utf-8").splitlines():
+            # cgroup v2 unified hierarchy line looks like `0::/user.slice/...`
+            parts = line.split(":", 2)
+            if len(parts) == 3 and parts[0] == "0":
+                rel = parts[2].lstrip("/")
+                candidate = Path("/sys/fs/cgroup") / rel / "cgroup.procs"
+                if candidate.is_file():
+                    return candidate
+    except OSError:
+        return None
+    return None
+
+
+def collect_linux_descendant_pids(root_pid: int, proc_root: Path = Path("/proc")) -> set[int]:
+    """Walk `/proc` to collect `root_pid` and all recursive descendant PIDs."""
+    children_by_ppid: dict[int, list[int]] = {}
+    if proc_root.is_dir():
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            stat_path = entry / "stat"
+            try:
+                raw = stat_path.read_text(encoding="utf-8")
+                # Format: `<pid> (<comm>) <state> <ppid> ...`; comm may contain spaces/parens
+                rparen = raw.rfind(")")
+                if rparen == -1:
+                    continue
+                fields = raw[rparen + 2 :].split()
+                if len(fields) >= 2:
+                    ppid = int(fields[1])
+                    children_by_ppid.setdefault(ppid, []).append(pid)
+            except (OSError, ValueError):
+                continue
+
+    result: set[int] = {root_pid}
+    stack = [root_pid]
+    while stack:
+        current = stack.pop()
+        for child in children_by_ppid.get(current, ()):
+            if child not in result:
+                result.add(child)
+                stack.append(child)
+    return result
+
+
+def wait_for_nvml_vram_release(
+    snapshotted_pids: set[int],
+    target_gpu_uuids: list[str] | None = None,
+    *,
+    timeout_s: float = 7.0,
+    poll_interval_s: float = 0.05,
+    nvml_backend: Any | None = None,
+) -> NvmlBarrierResult:
+    """Lazy-import pynvml during teardown and wait until all snapshotted PIDs leave target GPUs."""
+    started = time.monotonic()
+    pids = {int(p) for p in snapshotted_pids if int(p) > 0}
+    if not pids:
+        return NvmlBarrierResult(released=True, snapshotted_pids=set(), elapsed_s=0.0)
+
+    nvml = nvml_backend
+    if nvml is None:
+        try:
+            # Strict lazy import only during shutdown so shim startup/resident overhead stays tiny
+            import pynvml as _pynvml  # type: ignore[import-untyped]
+
+            nvml = _pynvml
+        except Exception:
+            return NvmlBarrierResult(
+                released=True,
+                snapshotted_pids=pids,
+                elapsed_s=round(time.monotonic() - started, 4),
+                nvml_available=False,
+            )
+
+    initialized = False
+    try:
+        nvml.nvmlInit()
+        initialized = True
+
+        handles: list[Any] = []
+        if target_gpu_uuids:
+            for uuid in target_gpu_uuids:
+                with contextlib.suppress(Exception):
+                    handles.append(nvml.nvmlDeviceGetHandleByUUID(uuid))
+        if not handles:
+            count = int(nvml.nvmlDeviceGetCount())
+            for idx in range(count):
+                with contextlib.suppress(Exception):
+                    handles.append(nvml.nvmlDeviceGetHandleByIndex(idx))
+
+        deadline = started + max(0.05, timeout_s)
+        remaining: set[int] = set(pids)
+
+        while True:
+            active_on_gpus: set[int] = set()
+            for handle in handles:
+                for fn_name in (
+                    "nvmlDeviceGetComputeRunningProcesses",
+                    "nvmlDeviceGetGraphicsRunningProcesses",
+                ):
+                    fn = getattr(nvml, fn_name, None)
+                    if fn is None:
+                        continue
+                    with contextlib.suppress(Exception):
+                        for proc in fn(handle) or ():
+                            proc_pid = getattr(proc, "pid", None)
+                            if proc_pid is not None:
+                                active_on_gpus.add(int(proc_pid))
+
+            remaining = pids.intersection(active_on_gpus)
+            if not remaining:
+                return NvmlBarrierResult(
+                    released=True,
+                    snapshotted_pids=pids,
+                    remaining_pids=set(),
+                    elapsed_s=round(time.monotonic() - started, 4),
+                    timed_out=False,
+                    nvml_available=True,
+                )
+
+            now = time.monotonic()
+            if now >= deadline:
+                return NvmlBarrierResult(
+                    released=False,
+                    snapshotted_pids=pids,
+                    remaining_pids=remaining,
+                    elapsed_s=round(now - started, 4),
+                    timed_out=True,
+                    nvml_available=True,
+                )
+            time.sleep(min(poll_interval_s, max(0.005, deadline - now)))
+    except Exception:
+        return NvmlBarrierResult(
+            released=True,
+            snapshotted_pids=pids,
+            elapsed_s=round(time.monotonic() - started, 4),
+            nvml_available=False,
+        )
+    finally:
+        if initialized:
+            with contextlib.suppress(Exception):
+                nvml.nvmlShutdown()

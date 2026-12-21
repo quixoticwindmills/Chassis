@@ -5,6 +5,7 @@ from __future__ import annotations
 import typer
 
 from chassis import __version__
+from chassis.cli.worker_cmds import register_worker_commands
 
 app = typer.Typer(
     name="chassis",
@@ -22,6 +23,9 @@ def main() -> None:
 def version() -> None:
     """Print the Chassis version."""
     typer.echo(f"chassis {__version__}")
+
+
+register_worker_commands(app)
 
 
 if __name__ == "__main__":
