@@ -5,18 +5,21 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException, Request
 
 from chassis.core.models import RolesConfig
+from chassis.daemon.security import require_scope
 
 router = APIRouter(prefix="/api/v1", tags=["roles"])
 
 
 @router.get("/roles")
 async def get_roles(request: Request) -> dict:
+    require_scope(request, "roles:read")
     state = request.app.state.chassis
     return state.config_store.load_roles().model_dump(mode="json")
 
 
 @router.put("/roles")
 async def update_roles(roles: RolesConfig, request: Request) -> dict:
+    require_scope(request, "roles:write")
     state = request.app.state.chassis
     state.config_store.save_roles(roles)
     await state.audit_repo.record(
@@ -30,6 +33,7 @@ async def update_roles(roles: RolesConfig, request: Request) -> dict:
 
 @router.post("/modes/{mode_id}/activate")
 async def activate_mode(mode_id: str, request: Request) -> dict:
+    require_scope(request, "roles:write")
     state = request.app.state.chassis
     roles = state.config_store.load_roles()
     if mode_id not in roles.modes:

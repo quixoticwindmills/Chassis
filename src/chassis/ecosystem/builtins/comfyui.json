@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "id": "comfyui",
+  "name": "ComfyUI",
+  "version": "1.0.0",
+  "chassis_api_range": ">=1.0.0 <2.0.0",
+  "ui": {
+    "tab_label": "ComfyUI",
+    "icon": "image",
+    "route": "/plugins/comfyui/",
+    "mount_mode": "proxy_first_party"
+  },
+  "runtime": {
+    "upstream_url": "http://127.0.0.1:8188",
+    "managed_cmd": null
+  },
+  "permissions": [
+    "slots:read",
+    "telemetry:stream"
+  ]
+}

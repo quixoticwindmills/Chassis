@@ -24,6 +24,11 @@ from chassis.core.recovery import RecoveryJournalManager
 from chassis.core.workspace import Workspace
 from chassis.daemon.app import create_app
 from chassis.db.engine import Database
+from chassis.ecosystem.plugins import (
+    PluginManager,
+    build_comfyui_router_model_config,
+    load_builtin_manifest,
+)
 from chassis.engines.registry import build_default_registry
 from chassis.hardware.power import render_sudoers_snippet
 from chassis.hardware.probe import probe_hardware
@@ -44,6 +49,7 @@ role_app = typer.Typer(help="Inspect and switch RoleAliases & Rig Operating Mode
 bench_app = typer.Typer(help="Run pause-isolated benchmarks and export Performance Matrix sheets.", no_args_is_help=True)
 power_app = typer.Typer(help="Inspect GPU power bounds and opt-in Linux power helper.", no_args_is_help=True)
 update_app = typer.Typer(help="Stage, assess, promote, and roll back upstream engines and llama-swap.", no_args_is_help=True)
+plugin_app = typer.Typer(help="Manage tab-based plugins (Chariot, Canary, ComfyUI, third-party).", no_args_is_help=True)
 
 app.add_typer(template_app, name="template")
 app.add_typer(lora_app, name="lora")
@@ -51,6 +57,7 @@ app.add_typer(role_app, name="role")
 app.add_typer(bench_app, name="bench")
 app.add_typer(power_app, name="power")
 app.add_typer(update_app, name="update")
+app.add_typer(plugin_app, name="plugin")
 
 
 @app.callback()
@@ -352,6 +359,44 @@ def update_rollback(
             return await mgr.rollback(component=component, hw=hw)
 
     typer.echo(json.dumps(asyncio.run(_run()), indent=2))
+
+
+# ---------------------------------------------------------------------------
+# `chassis plugin` subcommands
+# ---------------------------------------------------------------------------
+
+
+@plugin_app.command("list")
+def plugin_list(
+    chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
+) -> None:
+    """List installed plugin manifests."""
+    mgr = PluginManager(Workspace(chassis_home), {})
+    loaded = mgr.load_all()
+    typer.echo(json.dumps([p.ui_descriptor() for p in loaded], indent=2))
+
+
+@plugin_app.command("enable-builtin")
+def plugin_enable_builtin(
+    plugin_id: Annotated[str, typer.Argument(help="Built-in plugin ID: chariot | canary | comfyui")],
+    chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
+) -> None:
+    """Install a built-in reference plugin manifest into CHASSIS_HOME/config/plugins/."""
+    manifest = load_builtin_manifest(plugin_id)
+    mgr = PluginManager(Workspace(chassis_home), {})
+    loaded = mgr.register_manifest(manifest, persist=True)
+    typer.echo(json.dumps(loaded.ui_descriptor(), indent=2))
+
+
+@plugin_app.command("comfyui-config")
+def plugin_comfyui_config(
+    cmd: Annotated[str, typer.Option("--cmd")] = "python main.py --listen 127.0.0.1 --port ${PORT}",
+    gpu_pool: Annotated[str, typer.Option("--gpu-pool")] = "gpu0",
+    vram_mib: Annotated[int, typer.Option("--vram-mib")] = 12288,
+) -> None:
+    """Print the llama-swap comfyui_auto pool registration snippet."""
+    cfg = build_comfyui_router_model_config(comfyui_cmd=cmd, gpu_pool=gpu_pool, vram_mib=vram_mib)
+    typer.echo(json.dumps(cfg, indent=2))
 
 
 register_worker_commands(app)

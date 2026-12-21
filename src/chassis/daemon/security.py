@@ -6,6 +6,7 @@ import hmac
 from collections.abc import Callable
 from urllib.parse import urlparse
 
+from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -14,6 +15,16 @@ from chassis.core.secrets import SecretsStore
 
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
 _MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def require_scope(request: Request, required_scope: str) -> None:
+    """Enforce scoped plugin Bearer permissions; local/admin callers (`scopes=None`) are unrestricted."""
+    scopes = request.scope.get("chassis_auth_scopes")
+    if scopes is not None and required_scope not in scopes:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Plugin token lacks required permission scope: {required_scope!r}",
+        )
 
 
 def _extract_hostname(host_header: str) -> str:

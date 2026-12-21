@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "id": "chariot",
+  "name": "Chariot",
+  "version": "1.0.0",
+  "chassis_api_range": ">=1.0.0 <2.0.0",
+  "ui": {
+    "tab_label": "Chariot",
+    "icon": "trophy",
+    "route": "/plugins/chariot/",
+    "mount_mode": "proxy_first_party"
+  },
+  "runtime": {
+    "upstream_url": "http://127.0.0.1:8431",
+    "managed_cmd": null
+  },
+  "permissions": [
+    "slots:read",
+    "roles:read",
+    "leases:read",
+    "leases:write",
+    "provenance:read",
+    "telemetry:stream"
+  ]
+}

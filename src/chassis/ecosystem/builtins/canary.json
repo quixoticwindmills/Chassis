@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "id": "canary",
+  "name": "Canary",
+  "version": "1.0.0",
+  "chassis_api_range": ">=1.0.0 <2.0.0",
+  "ui": {
+    "tab_label": "Canary",
+    "icon": "message-square",
+    "route": "/plugins/canary/",
+    "mount_mode": "proxy_first_party"
+  },
+  "runtime": {
+    "upstream_url": "http://127.0.0.1:8432",
+    "managed_cmd": null
+  },
+  "permissions": [
+    "slots:read",
+    "roles:read",
+    "roles:write",
+    "provenance:read",
+    "telemetry:stream"
+  ]
+}

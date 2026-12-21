@@ -1,0 +1,31 @@
+"""Immutable SHA-256 Provenance Snapshot endpoint (`GET /api/v1/provenance/{target_id}`)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, HTTPException, Request
+
+from chassis.daemon.security import require_scope
+from chassis.ecosystem.provenance import resolve_provenance_snapshot
+
+router = APIRouter(prefix="/api/v1/provenance", tags=["provenance"])
+
+
+@router.get("/{target_id:path}")
+async def get_provenance(target_id: str, request: Request) -> dict[str, Any]:
+    require_scope(request, "provenance:read")
+    state = request.app.state.chassis
+    try:
+        return resolve_provenance_snapshot(
+            target_id,
+            workspace=state.workspace,
+            config_store=state.config_store,
+            artifact_registry=state.artifact_registry,
+            template_registry=state.template_registry,
+            lora_registry=state.lora_registry,
+            registry=state.registry,
+            hw=state.hardware,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc

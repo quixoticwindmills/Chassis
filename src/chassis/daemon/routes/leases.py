@@ -1,0 +1,76 @@
+"""Exclusive evaluation lease routes (`POST/GET/DELETE /api/v1/leases`)."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel
+
+from chassis.daemon.security import require_scope
+from chassis.ecosystem.leases import LeaseConflictError
+
+router = APIRouter(prefix="/api/v1/leases", tags=["leases"])
+
+
+class CreateLeaseRequest(BaseModel):
+    mode: Literal["router_exclusive", "ephemeral_worker"] = "router_exclusive"
+    target_slot_id: str
+    ttl_seconds: int = 300
+    restrict_router_auth: bool = False
+    power_limits_w: dict[str, int] | None = None
+
+
+class RenewLeaseRequest(BaseModel):
+    extend_seconds: int = 300
+
+
+@router.get("")
+async def list_leases(request: Request) -> dict[str, Any]:
+    require_scope(request, "leases:read")
+    state = request.app.state.chassis
+    return {"leases": state.lease_manager.list_leases()}
+
+
+@router.post("", status_code=201)
+async def acquire_lease(body: CreateLeaseRequest, request: Request) -> dict[str, Any]:
+    require_scope(request, "leases:write")
+    if body.power_limits_w:
+        require_scope(request, "power:write")
+    state = request.app.state.chassis
+    actor = str(request.scope.get("chassis_auth_actor", "user"))
+    try:
+        return await state.lease_manager.acquire(
+            mode=body.mode,
+            owner=actor,
+            target_slot_id=body.target_slot_id,
+            ttl_seconds=body.ttl_seconds,
+            restrict_router_auth=body.restrict_router_auth,
+            power_limits_w=body.power_limits_w,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except LeaseConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except (FileNotFoundError, RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/{lease_id}/renew")
+async def renew_lease(lease_id: str, body: RenewLeaseRequest, request: Request) -> dict[str, Any]:
+    require_scope(request, "leases:write")
+    state = request.app.state.chassis
+    try:
+        return await state.lease_manager.renew(lease_id, extend_seconds=body.extend_seconds)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.delete("/{lease_id}")
+async def release_lease(lease_id: str, request: Request) -> dict[str, Any]:
+    require_scope(request, "leases:write")
+    state = request.app.state.chassis
+    released = await state.lease_manager.release(lease_id)
+    if not released:
+        raise HTTPException(status_code=404, detail=f"Lease {lease_id!r} not found")
+    return {"released": True, "lease_id": lease_id}

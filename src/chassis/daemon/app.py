@@ -20,7 +20,10 @@ from chassis.core.secrets import SecretsStore
 from chassis.core.workspace import Workspace
 from chassis.daemon.routes import bench as bench_routes
 from chassis.daemon.routes import hardware as hardware_routes
+from chassis.daemon.routes import leases as leases_routes
 from chassis.daemon.routes import library as library_routes
+from chassis.daemon.routes import plugins as plugins_routes
+from chassis.daemon.routes import provenance as provenance_routes
 from chassis.daemon.routes import roles as roles_routes
 from chassis.daemon.routes import router as router_routes
 from chassis.daemon.routes import slots as slots_routes
@@ -31,6 +34,8 @@ from chassis.db.engine import Database
 from chassis.db.repos.audit_repo import AuditRepository
 from chassis.db.repos.benchmark_repo import BenchmarkRepository
 from chassis.db.repos.telemetry_repo import TelemetryRepository
+from chassis.ecosystem.leases import LeaseManager
+from chassis.ecosystem.plugins import PluginManager
 from chassis.engines.registry import EngineRegistry, build_default_registry
 from chassis.hardware.drift import HardwareDriftReport, reconcile_hardware_drift
 from chassis.hardware.power import (
@@ -165,6 +170,20 @@ class DaemonState:
             router_lifecycle=self.router_lifecycle,
             nvml_backend=nvml_backend,
         )
+        self.plugin_manager = PluginManager(workspace, self.plugin_tokens)
+        self.lease_manager = LeaseManager(
+            workspace=workspace,
+            config_store=self.config_store,
+            secrets=self.secrets,
+            recovery=self.recovery,
+            audit_repo=self.audit_repo,
+            router_client=self.router_client,
+            registry=self.registry,
+            artifact_registry=self.artifact_registry,
+            hw_provider=lambda: self.hardware,
+            power_controller=self.power_controller,
+            nvml_backend=nvml_backend,
+        )
 
         self.telemetry = TelemetryCollector(
             self.db,
@@ -289,7 +308,9 @@ class DaemonState:
             auth_restorer=_restore_auth,
         )
 
-        # 3. Start EgressWatchdog proxy, background telemetry & persistent llama-swap /api/events SSE
+        # 3. Load plugins, start lease reaper, EgressWatchdog, telemetry & router SSE
+        self.plugin_manager.load_all()
+        self.lease_manager.start()
         proxy_url = await self.egress_watchdog.start()
         self.hf_client.proxy_url = proxy_url
         self.update_manager.proxy_url = proxy_url
@@ -303,6 +324,7 @@ class DaemonState:
 
     async def shutdown(self) -> None:
         """Stop control-plane background loops cleanly WITHOUT stopping sibling llama-swap."""
+        await self.lease_manager.stop()
         await self.telemetry.stop()
         await self.router_client.stop_event_stream()
         await self.egress_watchdog.stop()
@@ -368,6 +390,9 @@ def create_app(
     app.include_router(library_routes.router)
     app.include_router(bench_routes.router)
     app.include_router(updates_routes.router)
+    app.include_router(leases_routes.router)
+    app.include_router(provenance_routes.router)
+    app.include_router(plugins_routes.router)
     app.include_router(ws_routes.router)
 
     return app
