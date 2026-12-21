@@ -18,6 +18,7 @@ from chassis.core.recovery import RecoveryJournalManager, RecoveryReport
 from chassis.core.secrets import SecretsStore
 from chassis.core.workspace import Workspace
 from chassis.daemon.routes import hardware as hardware_routes
+from chassis.daemon.routes import library as library_routes
 from chassis.daemon.routes import roles as roles_routes
 from chassis.daemon.routes import router as router_routes
 from chassis.daemon.routes import slots as slots_routes
@@ -31,6 +32,11 @@ from chassis.engines.registry import EngineRegistry, build_default_registry
 from chassis.hardware.drift import HardwareDriftReport, reconcile_hardware_drift
 from chassis.hardware.probe import probe_hardware
 from chassis.hardware.telemetry import TelemetryCollector, TelemetrySnapshot
+from chassis.library.artifacts import ArtifactRegistry
+from chassis.library.egress_watchdog import EgressWatchdog
+from chassis.library.hf_downloader import HuggingFaceClient
+from chassis.library.loras import LoraRegistry
+from chassis.library.templates import ChatTemplateRegistry
 from chassis.router.client import RouterClient, RouterEvent
 from chassis.router.compiler import (
     ConfigValidator,
@@ -104,6 +110,20 @@ class DaemonState:
         self.boot_recovery_report: RecoveryReport | None = None
         self.extra_router_models: dict[str, dict[str, Any]] = {}
         self.plugin_tokens: dict[str, set[str]] = {}
+
+        # Library registries & EgressWatchdog
+        self.artifact_registry = ArtifactRegistry(workspace, self.config_store)
+        self.template_registry = ChatTemplateRegistry(workspace)
+        self.lora_registry = LoraRegistry(workspace)
+        self.egress_watchdog = EgressWatchdog(
+            allowlist=settings.egress_allowlist,
+            audit_repo=self.audit_repo,
+        )
+        self.hf_client = HuggingFaceClient(
+            workspace,
+            self.secrets,
+            on_progress=self.stream_hub.broadcast,
+        )
 
         self.telemetry = TelemetryCollector(
             self.db,
@@ -223,7 +243,9 @@ class DaemonState:
             auth_restorer=_restore_auth,
         )
 
-        # 3. Start background telemetry & persistent llama-swap /api/events SSE subscriber
+        # 3. Start EgressWatchdog proxy, background telemetry & persistent llama-swap /api/events SSE
+        proxy_url = await self.egress_watchdog.start()
+        self.hf_client.proxy_url = proxy_url
         if start_telemetry:
             self.telemetry.start()
         if start_router_sse:
@@ -236,6 +258,7 @@ class DaemonState:
         """Stop control-plane background loops cleanly WITHOUT stopping sibling llama-swap."""
         await self.telemetry.stop()
         await self.router_client.stop_event_stream()
+        await self.egress_watchdog.stop()
         await self.db.close()
 
 
@@ -295,6 +318,7 @@ def create_app(
     app.include_router(slots_routes.router)
     app.include_router(roles_routes.router)
     app.include_router(router_routes.router)
+    app.include_router(library_routes.router)
     app.include_router(ws_routes.router)
 
     return app

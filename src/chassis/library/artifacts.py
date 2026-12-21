@@ -1,15 +1,18 @@
-"""Model artifact header parsing (GGUF v2/v3) and SHA-256 indexing."""
+"""Model artifact header parsing (GGUF, Basalt, NInfer, Strata, EXL3, safetensors) and zero-copy root scanner."""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from chassis.core.models import ModelArtifact
+from chassis.core.config_store import ConfigStore, atomic_write_json, read_json
+from chassis.core.models import ArtifactFormat, ModelArtifact
+from chassis.core.workspace import Workspace
 
 GGUF_MAGIC = b"GGUF"
 
@@ -42,7 +45,6 @@ _SCALAR_STRUCTS: dict[int, str] = {
     GGUF_TYPE_FLOAT64: "<d",
 }
 
-# Common llama.cpp general.file_type enum mappings
 _GGUF_FILE_TYPES: dict[int, str] = {
     0: "F32",
     1: "F16",
@@ -79,7 +81,7 @@ _GGUF_FILE_TYPES: dict[int, str] = {
 }
 
 _QUANT_FILENAME_RE = re.compile(
-    r"(?:^|[-_.])((?:I?Q[1-8]_[01KMNSX_]+|BF16|F16|F32|FP8|NVFP4|MXFP4|TQ[12]_0))(?:[-_.]|$)",
+    r"(?:^|[-_.])((?:I?Q[1-8]_[01KMNSX_]+|BF16|F16|F32|FP8|NVFP4|MXFP4|EXL3|TQ[12]_0))(?:[-_.]|$)",
     re.IGNORECASE,
 )
 _SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
@@ -105,6 +107,7 @@ class GgufHeaderInfo:
     n_expert: int | None = None
     n_expert_used: int | None = None
     has_chat_template: bool = False
+    general_type: str | None = None
     raw_kv: dict[str, Any] = field(default_factory=dict)
 
 
@@ -118,7 +121,6 @@ def _read_exact(fh: BinaryIO, n: int) -> bytes:
 def _read_string(fh: BinaryIO, max_len: int = 1_048_576) -> str:
     (length,) = struct.unpack("<Q", _read_exact(fh, 8))
     if length > max_len:
-        # Skip huge strings (e.g. giant vocab payloads) without loading into memory
         fh.seek(length, 1)
         return f"<skipped:{length}B>"
     raw = _read_exact(fh, length)
@@ -149,7 +151,6 @@ def _read_value(fh: BinaryIO, val_type: int, *, capture_arrays: bool = False) ->
                     fh.seek(slen, 1)
                 return f"<string_array:{count}>"
             return [_read_string(fh) for _ in range(count)]
-        # Nested arrays (rare)
         items = [_read_value(fh, elem_type, capture_arrays=False) for _ in range(count)]
         return items if capture_arrays else f"<array:{count}>"
     raise GgufParseError(f"Unknown GGUF metadata value type: {val_type}")
@@ -169,7 +170,6 @@ def parse_gguf_header(path: Path) -> GgufHeaderInfo:
         for _ in range(kv_count):
             key = _read_string(fh, max_len=4096)
             (val_type,) = struct.unpack("<I", _read_exact(fh, 4))
-            # Skip large tokenizer arrays quickly while keeping small useful keys
             capture = not key.startswith("tokenizer.ggml.")
             value = _read_value(fh, val_type, capture_arrays=capture)
             if capture or key == "tokenizer.chat_template":
@@ -177,6 +177,7 @@ def parse_gguf_header(path: Path) -> GgufHeaderInfo:
 
     arch = str(kv["general.architecture"]) if "general.architecture" in kv else None
     name = str(kv["general.name"]) if "general.name" in kv else path.stem
+    general_type = str(kv["general.type"]) if "general.type" in kv else None
 
     file_type = kv.get("general.file_type")
     quant: str | None = None
@@ -231,6 +232,7 @@ def parse_gguf_header(path: Path) -> GgufHeaderInfo:
         n_expert=n_expert,
         n_expert_used=n_expert_used,
         has_chat_template="tokenizer.chat_template" in kv,
+        general_type=general_type,
         raw_kv=kv,
     )
 
@@ -259,6 +261,53 @@ def find_gguf_shards(path: Path) -> list[Path]:
     return shards or [path]
 
 
+def _find_companion_file(directory: Path, patterns: tuple[str, ...]) -> str | None:
+    for pat in patterns:
+        matches = sorted(directory.glob(pat))
+        if matches:
+            return str(matches[0].resolve())
+    return None
+
+
+def _parse_hf_config_json(config_path: Path) -> dict[str, Any]:
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _extract_hf_model_dims(cfg: dict[str, Any]) -> dict[str, Any]:
+    text_cfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    n_layer = text_cfg.get("num_hidden_layers")
+    n_head = text_cfg.get("num_attention_heads")
+    n_head_kv = text_cfg.get("num_key_value_heads") or n_head
+    head_dim = text_cfg.get("head_dim")
+    if head_dim is None and text_cfg.get("hidden_size") and n_head:
+        head_dim = int(text_cfg["hidden_size"]) // int(n_head)
+    return {
+        "arch": cfg.get("model_type") or text_cfg.get("model_type"),
+        "n_layer": int(n_layer) if isinstance(n_layer, int) else None,
+        "n_head_kv": int(n_head_kv) if isinstance(n_head_kv, int) else None,
+        "head_dim": int(head_dim) if isinstance(head_dim, int) else None,
+        "n_ctx_train": (
+            int(text_cfg["max_position_embeddings"])
+            if isinstance(text_cfg.get("max_position_embeddings"), int)
+            else None
+        ),
+        "n_expert": (
+            int(text_cfg["num_local_experts"])
+            if isinstance(text_cfg.get("num_local_experts"), int)
+            else None
+        ),
+        "n_expert_used": (
+            int(text_cfg["num_experts_per_tok"])
+            if isinstance(text_cfg.get("num_experts_per_tok"), int)
+            else None
+        ),
+    }
+
+
 def inspect_gguf_artifact(
     path: Path,
     *,
@@ -274,8 +323,10 @@ def inspect_gguf_artifact(
     if compute_sha256:
         sha256 = compute_file_sha256(resolved)
     else:
-        # Fast deterministic fingerprint when caller defers full hashing
         sha256 = hashlib.sha256(f"{resolved}:{total_size}".encode()).hexdigest()
+
+    mmproj = _find_companion_file(resolved.parent, ("*mmproj*.gguf",))
+    drafter = _find_companion_file(resolved.parent, ("*draft*.gguf", "*dflash*.gguf"))
 
     return ModelArtifact(
         artifact_id=f"sha256:{sha256[:16]}",
@@ -293,6 +344,8 @@ def inspect_gguf_artifact(
         n_ctx_train=header.n_ctx_train,
         n_expert=header.n_expert,
         n_expert_used=header.n_expert_used,
+        mmproj_path=mmproj,
+        drafter_path=drafter,
         metadata={
             "gguf_version": header.version,
             "tensor_count": header.tensor_count,
@@ -301,3 +354,235 @@ def inspect_gguf_artifact(
             "shards": [str(p) for p in shards],
         },
     )
+
+
+def inspect_single_container_artifact(
+    path: Path,
+    fmt: ArtifactFormat,
+    *,
+    root_id: str | None = None,
+    compute_sha256: bool = True,
+) -> ModelArtifact:
+    """Inspect a `.basalt`, `.ninfer`, or `.strata` single-file pack."""
+    resolved = path.resolve()
+    size_bytes = resolved.stat().st_size
+    sha256 = (
+        compute_file_sha256(resolved)
+        if compute_sha256
+        else hashlib.sha256(f"{resolved}:{size_bytes}".encode()).hexdigest()
+    )
+    sibling_cfg = resolved.parent / "config.json"
+    dims = _extract_hf_model_dims(_parse_hf_config_json(sibling_cfg)) if sibling_cfg.is_file() else {}
+    quant_match = _QUANT_FILENAME_RE.search(resolved.name)
+    default_quant = "NVFP4" if fmt == "basalt" else (quant_match.group(1).upper() if quant_match else None)
+    return ModelArtifact(
+        artifact_id=f"sha256:{sha256[:16]}",
+        name=resolved.stem,
+        path=str(resolved),
+        root_id=root_id,
+        format=fmt,
+        size_bytes=size_bytes,
+        sha256=sha256,
+        arch=dims.get("arch"),
+        quant=default_quant,
+        n_layer=dims.get("n_layer"),
+        n_head_kv=dims.get("n_head_kv"),
+        head_dim=dims.get("head_dim"),
+        n_ctx_train=dims.get("n_ctx_train"),
+        n_expert=dims.get("n_expert"),
+        n_expert_used=dims.get("n_expert_used"),
+    )
+
+
+def inspect_directory_artifact(
+    directory: Path,
+    *,
+    root_id: str | None = None,
+    compute_sha256: bool = True,
+) -> ModelArtifact | None:
+    """Inspect a model directory (EXL3, Strata pack, Basalt dir, NInfer dir, or safetensors)."""
+    resolved = directory.resolve()
+    config_json = resolved / "config.json"
+    quant_json = resolved / "quant_config.json"
+    strata_manifest = resolved / "strata_manifest.json"
+    safetensors = sorted(resolved.glob("*.safetensors"))
+
+    fmt: ArtifactFormat | None = None
+    quant: str | None = None
+
+    if strata_manifest.is_file():
+        fmt = "strata"
+    elif quant_json.is_file() and safetensors:
+        qcfg = _parse_hf_config_json(quant_json)
+        qmethod = str(qcfg.get("quant_method", "")).lower()
+        if "exl3" in qmethod or "exl3" in resolved.name.lower() or "bits" in qcfg:
+            fmt = "exl3"
+            bpw = qcfg.get("bits") or qcfg.get("bpw")
+            quant = f"EXL3-{bpw}bpw" if bpw is not None else "EXL3"
+    elif config_json.is_file() and safetensors:
+        cfg = _parse_hf_config_json(config_json)
+        qcfg = cfg.get("quantization_config") if isinstance(cfg.get("quantization_config"), dict) else {}
+        if "exl3" in str(qcfg.get("quant_method", "")).lower() or "exl3" in resolved.name.lower():
+            fmt = "exl3"
+            quant = "EXL3"
+        else:
+            fmt = "safetensors"
+            quant = str(qcfg.get("quant_method") or cfg.get("torch_dtype") or "BF16")
+
+    if fmt is None:
+        return None
+
+    cfg = _parse_hf_config_json(config_json) if config_json.is_file() else {}
+    dims = _extract_hf_model_dims(cfg)
+    weight_files = safetensors or sorted(resolved.glob("*.*"))
+    total_size = sum(f.stat().st_size for f in weight_files if f.is_file())
+
+    if compute_sha256 and config_json.is_file():
+        hasher = hashlib.sha256()
+        hasher.update(config_json.read_bytes())
+        for wf in weight_files[:1]:
+            if wf.is_file():
+                hasher.update(compute_file_sha256(wf).encode("ascii"))
+        sha256 = hasher.hexdigest()
+    else:
+        sha256 = hashlib.sha256(f"{resolved}:{total_size}".encode()).hexdigest()
+
+    return ModelArtifact(
+        artifact_id=f"sha256:{sha256[:16]}",
+        name=resolved.name,
+        path=str(resolved),
+        root_id=root_id,
+        format=fmt,
+        size_bytes=total_size,
+        sha256=sha256,
+        arch=dims.get("arch"),
+        quant=quant,
+        n_layer=dims.get("n_layer"),
+        n_head_kv=dims.get("n_head_kv"),
+        head_dim=dims.get("head_dim"),
+        n_ctx_train=dims.get("n_ctx_train"),
+        n_expert=dims.get("n_expert"),
+        n_expert_used=dims.get("n_expert_used"),
+        metadata={"file_count": len(weight_files)},
+    )
+
+
+class ArtifactRegistry:
+    """Indexes local `data/models/` and zero-copy external read-only model roots."""
+
+    def __init__(self, workspace: Workspace, config_store: ConfigStore) -> None:
+        self.workspace = workspace
+        self.config_store = config_store
+
+    @property
+    def index_path(self) -> Path:
+        return self.workspace.cache_dir / "artifacts_index.json"
+
+    def list_roots(self) -> list[dict[str, Any]]:
+        settings = self.config_store.load_settings()
+        roots: list[dict[str, Any]] = [
+            {"root_id": "managed", "path": str(self.workspace.models_dir.resolve()), "read_only": False}
+        ]
+        for idx, ext in enumerate(settings.external_model_roots):
+            roots.append(
+                {"root_id": f"ext-{idx}", "path": str(Path(ext).expanduser().resolve()), "read_only": True}
+            )
+        return roots
+
+    def add_external_root(self, path: str | Path) -> list[str]:
+        resolved = str(Path(path).expanduser().resolve())
+        if not Path(resolved).is_dir():
+            raise FileNotFoundError(f"External model root directory does not exist: {resolved}")
+        settings = self.config_store.load_settings()
+        if resolved not in settings.external_model_roots:
+            settings.external_model_roots.append(resolved)
+            self.config_store.save_settings(settings)
+        return list(settings.external_model_roots)
+
+    def remove_external_root(self, path: str | Path) -> list[str]:
+        resolved = str(Path(path).expanduser().resolve())
+        settings = self.config_store.load_settings()
+        settings.external_model_roots = [r for r in settings.external_model_roots if r != resolved]
+        self.config_store.save_settings(settings)
+        return list(settings.external_model_roots)
+
+    def _scan_root(self, root_dir: Path, root_id: str, *, compute_sha256: bool) -> list[ModelArtifact]:
+        if not root_dir.is_dir():
+            return []
+
+        found: list[ModelArtifact] = []
+        seen_paths: set[str] = set()
+
+        # 1. Single-file artifacts: .gguf, .basalt, .ninfer, .strata
+        for path in sorted(root_dir.rglob("*")):
+            if not path.is_file():
+                continue
+            low = path.name.lower()
+            if low.endswith(".gguf"):
+                # Skip companion mmproj/drafters and non-first GGUF shards
+                if "mmproj" in low:
+                    continue
+                shard_m = _SHARD_RE.match(path.name)
+                if shard_m and int(shard_m.group(2)) != 1:
+                    continue
+                try:
+                    header = parse_gguf_header(path)
+                    if header.general_type == "adapter":
+                        continue  # LoRA adapters belong in data/loras, not base models
+                    art = inspect_gguf_artifact(path, root_id=root_id, compute_sha256=compute_sha256)
+                    if art.path not in seen_paths:
+                        seen_paths.add(art.path)
+                        found.append(art)
+                except GgufParseError:
+                    continue
+            elif low.endswith(".basalt"):
+                art = inspect_single_container_artifact(
+                    path, "basalt", root_id=root_id, compute_sha256=compute_sha256
+                )
+                found.append(art)
+            elif low.endswith(".ninfer"):
+                art = inspect_single_container_artifact(
+                    path, "ninfer", root_id=root_id, compute_sha256=compute_sha256
+                )
+                found.append(art)
+            elif low.endswith(".strata"):
+                art = inspect_single_container_artifact(
+                    path, "strata", root_id=root_id, compute_sha256=compute_sha256
+                )
+                found.append(art)
+
+        # 2. Directory-based artifacts (EXL3, Strata packs, safetensors)
+        candidate_dirs = [root_dir, *(p for p in sorted(root_dir.rglob("*")) if p.is_dir())]
+        for cand_dir in candidate_dirs:
+            art = inspect_directory_artifact(cand_dir, root_id=root_id, compute_sha256=compute_sha256)
+            if art is not None and art.path not in seen_paths:
+                seen_paths.add(art.path)
+                found.append(art)
+
+        return found
+
+    def scan(self, *, compute_sha256: bool = False) -> list[ModelArtifact]:
+        """Scan managed models and all zero-copy external roots, caching results to disk."""
+        artifacts: list[ModelArtifact] = []
+        for root in self.list_roots():
+            artifacts.extend(
+                self._scan_root(Path(root["path"]), root["root_id"], compute_sha256=compute_sha256)
+            )
+        self.workspace.ensure_layout()
+        atomic_write_json(
+            self.index_path,
+            {"schema_version": 1, "artifacts": [a.model_dump(mode="json") for a in artifacts]},
+        )
+        return artifacts
+
+    def list_artifacts(self, *, rescan: bool = False) -> list[ModelArtifact]:
+        if rescan or not self.index_path.exists():
+            return self.scan()
+        data = read_json(self.index_path)
+        return [ModelArtifact.model_validate(item) for item in data.get("artifacts", [])]
+
+    def get_artifact(self, artifact_id: str) -> ModelArtifact | None:
+        for art in self.list_artifacts():
+            if art.artifact_id == artifact_id or art.sha256 == artifact_id:
+                return art
+        return None
