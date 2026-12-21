@@ -1,0 +1,30 @@
+"""WebSocket `/api/v1/stream` multiplexing 1 Hz telemetry and llama-swap `/api/events`."""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+
+router = APIRouter(tags=["stream"])
+
+
+@router.websocket("/api/v1/stream")
+async def stream_events(websocket: WebSocket) -> None:
+    state = websocket.app.state.chassis
+    await websocket.accept()
+    state.stream_hub.register(websocket)
+    try:
+        # Send immediate initial state frame so UI populates without waiting 1s
+        await websocket.send_json(
+            {
+                "type": "hello",
+                "router": state.router_client.state.to_dict(),
+                "pending_staged": state.workspace.llama_swap_pending_yaml.exists(),
+            }
+        )
+        while True:
+            # Keep connection alive; ignore client pings/messages
+            await websocket.receive_text()
+    except WebSocketDisconnect:
+        pass
+    finally:
+        state.stream_hub.unregister(websocket)

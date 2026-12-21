@@ -1,0 +1,300 @@
+"""FastAPI control-plane app factory, lifespan orchestration, and WS broadcast hub."""
+
+from __future__ import annotations
+
+import contextlib
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, WebSocket
+
+from chassis import __version__
+from chassis.core.config_store import ConfigStore
+from chassis.core.models import HardwareProfile, SettingsConfig
+from chassis.core.recovery import RecoveryJournalManager, RecoveryReport
+from chassis.core.secrets import SecretsStore
+from chassis.core.workspace import Workspace
+from chassis.daemon.routes import hardware as hardware_routes
+from chassis.daemon.routes import roles as roles_routes
+from chassis.daemon.routes import router as router_routes
+from chassis.daemon.routes import slots as slots_routes
+from chassis.daemon.routes import ws as ws_routes
+from chassis.daemon.security import ControlPlaneSecurityMiddleware
+from chassis.db.engine import Database
+from chassis.db.repos.audit_repo import AuditRepository
+from chassis.db.repos.benchmark_repo import BenchmarkRepository
+from chassis.db.repos.telemetry_repo import TelemetryRepository
+from chassis.engines.registry import EngineRegistry, build_default_registry
+from chassis.hardware.drift import HardwareDriftReport, reconcile_hardware_drift
+from chassis.hardware.probe import probe_hardware
+from chassis.hardware.telemetry import TelemetryCollector, TelemetrySnapshot
+from chassis.router.client import RouterClient, RouterEvent
+from chassis.router.compiler import (
+    ConfigValidator,
+    RouterApplyResult,
+    compile_llama_swap_config,
+    make_llama_swap_validator,
+    promote_staged_router_config,
+    stage_and_promote_router_config,
+)
+from chassis.router.lifecycle import RouterLifecycleManager
+
+
+class StreamHub:
+    """Broadcasts multiplexed 1 Hz telemetry and router SSE events to WebSocket subscribers."""
+
+    def __init__(self) -> None:
+        self._clients: set[WebSocket] = set()
+
+    def register(self, ws: WebSocket) -> None:
+        self._clients.add(ws)
+
+    def unregister(self, ws: WebSocket) -> None:
+        self._clients.discard(ws)
+
+    async def broadcast(self, message: dict[str, Any]) -> None:
+        if not self._clients:
+            return
+        dead: list[WebSocket] = []
+        for ws in list(self._clients):
+            try:
+                await ws.send_json(message)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self._clients.discard(ws)
+
+
+class DaemonState:
+    """Shared runtime container attached to `app.state.chassis`."""
+
+    def __init__(
+        self,
+        *,
+        workspace: Workspace,
+        nvml_backend: Any | None = None,
+        router_base_url: str | None = None,
+        config_validator: ConfigValidator | None = None,
+        registry: EngineRegistry | None = None,
+    ) -> None:
+        self.workspace = workspace
+        self.config_store = ConfigStore(workspace)
+        self.secrets = SecretsStore(workspace)
+        self.recovery = RecoveryJournalManager(workspace)
+        self.db = Database(workspace.db_path)
+        self.telemetry_repo = TelemetryRepository(self.db)
+        self.benchmark_repo = BenchmarkRepository(self.db)
+        self.audit_repo = AuditRepository(self.db)
+        self.registry = registry or build_default_registry()
+        self.nvml_backend = nvml_backend
+        self.stream_hub = StreamHub()
+        self._config_validator_override = config_validator
+
+        settings = self.config_store.load_settings()
+        self.router_lifecycle = RouterLifecycleManager(workspace, settings)
+        base_url = router_base_url or f"http://{settings.router_host}:{settings.router_port}"
+        router_api_key = self.secrets.get_secret("CHASSIS_ROUTER_API_KEY")
+        self.router_client = RouterClient(base_url=base_url, api_key=router_api_key)
+
+        self.hardware: HardwareProfile = probe_hardware(settings, nvml_backend=nvml_backend)
+        self.boot_drift_report: HardwareDriftReport | None = None
+        self.boot_recovery_report: RecoveryReport | None = None
+        self.extra_router_models: dict[str, dict[str, Any]] = {}
+        self.plugin_tokens: dict[str, set[str]] = {}
+
+        self.telemetry = TelemetryCollector(
+            self.db,
+            settings,
+            nvml_backend=nvml_backend,
+            config_store=self.config_store,
+            active_slot_ids_provider=self._running_slot_ids,
+            on_tick=self._on_telemetry_tick,
+        )
+
+    def _running_slot_ids(self) -> set[str]:
+        return {
+            slot_id
+            for slot_id, st in self.router_client.state.model_states.items()
+            if st.lower() in {"ready", "running", "starting"}
+        }
+
+    def _resolve_validator(self) -> ConfigValidator:
+        if self._config_validator_override is not None:
+            return self._config_validator_override
+        lock = self.config_store.load_upstream_lock()
+        binary = self.workspace.resolve_component_binary(lock, "llama-swap")
+        return make_llama_swap_validator(binary)
+
+    async def _on_telemetry_tick(self, snapshot: TelemetrySnapshot) -> None:
+        await self.stream_hub.broadcast(
+            {
+                "type": "telemetry",
+                "host": asdict(snapshot.host),
+                "gpus": [asdict(g) for g in snapshot.gpus],
+                "vram_drift_alerts": [asdict(a) for a in snapshot.vram_drift_alerts],
+            }
+        )
+
+    async def _on_router_event(self, event: RouterEvent) -> None:
+        await self.stream_hub.broadcast(
+            {
+                "type": "router_event",
+                "event": event.event_type,
+                "data": event.data,
+                "live": self.router_client.state.to_dict(),
+            }
+        )
+
+    async def _on_router_idle(self) -> None:
+        if not self.workspace.llama_swap_pending_yaml.exists():
+            return
+        with contextlib.suppress(Exception):
+            promoted = promote_staged_router_config(
+                workspace=self.workspace,
+                validator=self._resolve_validator(),
+            )
+            if promoted:
+                await self.audit_repo.record(
+                    category="router",
+                    actor="daemon",
+                    action="staged_config_auto_promoted",
+                )
+                await self.stream_hub.broadcast({"type": "router_promoted", "pending_staged": False})
+
+    async def apply_router_config(self, *, force: bool = False) -> RouterApplyResult:
+        settings = self.config_store.load_settings()
+        slots = self.config_store.list_slots()
+        roles = self.config_store.load_roles()
+        compiled = compile_llama_swap_config(
+            workspace=self.workspace,
+            hw=self.hardware,
+            slots=slots,
+            roles=roles,
+            settings=settings,
+            registry=self.registry,
+            extra_models=self.extra_router_models or None,
+        )
+        return stage_and_promote_router_config(
+            workspace=self.workspace,
+            compiled=compiled,
+            validator=self._resolve_validator(),
+            in_flight_requests=self.router_client.state.in_flight_requests,
+            force=force,
+        )
+
+    async def startup(
+        self,
+        *,
+        start_telemetry: bool = True,
+        start_router_sse: bool = True,
+    ) -> None:
+        self.workspace.ensure_layout()
+        await self.db.open()
+        await self.db.migrate()
+
+        # 1. Reconcile hardware drift vs saved hardware.json
+        settings = self.config_store.load_settings()
+        self.hardware = probe_hardware(settings, nvml_backend=self.nvml_backend)
+        self.boot_drift_report = reconcile_hardware_drift(self.config_store, self.hardware)
+        if self.boot_drift_report.drifted:
+            await self.audit_repo.record(
+                category="drift",
+                actor="daemon",
+                action="boot_hardware_drift",
+                details={"affected_slots": self.boot_drift_report.affected_slots},
+            )
+
+        # 2. Replay recovery_journal.json idempotently BEFORE serving API traffic
+        async def _resume_slots(slots: list[str]) -> None:
+            if "*" in slots:
+                await self.router_client.resume_all()
+            else:
+                for slot_id in slots:
+                    await self.router_client.resume_slot(slot_id)
+
+        async def _restore_auth(backup_path: Path) -> None:
+            self.secrets.restore_auth_yaml(backup_path)
+
+        self.boot_recovery_report = await self.recovery.replay(
+            router_resumer=_resume_slots,
+            auth_restorer=_restore_auth,
+        )
+
+        # 3. Start background telemetry & persistent llama-swap /api/events SSE subscriber
+        if start_telemetry:
+            self.telemetry.start()
+        if start_router_sse:
+            self.router_client.start_event_stream(
+                on_event=self._on_router_event,
+                on_idle=self._on_router_idle,
+            )
+
+    async def shutdown(self) -> None:
+        """Stop control-plane background loops cleanly WITHOUT stopping sibling llama-swap."""
+        await self.telemetry.stop()
+        await self.router_client.stop_event_stream()
+        await self.db.close()
+
+
+def create_app(
+    *,
+    workspace: Workspace | None = None,
+    nvml_backend: Any | None = None,
+    router_base_url: str | None = None,
+    config_validator: ConfigValidator | None = None,
+    start_telemetry: bool = True,
+    start_router_sse: bool = True,
+    allowed_lan_hosts: set[str] | None = None,
+) -> FastAPI:
+    """Create the hardened Chassis FastAPI control-plane application."""
+    ws = workspace or Workspace()
+    state = DaemonState(
+        workspace=ws,
+        nvml_backend=nvml_backend,
+        router_base_url=router_base_url,
+        config_validator=config_validator,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        await state.startup(
+            start_telemetry=start_telemetry,
+            start_router_sse=start_router_sse,
+        )
+        try:
+            yield
+        finally:
+            await state.shutdown()
+
+    app = FastAPI(title="Chassis Control Plane", version=__version__, lifespan=lifespan)
+    app.state.chassis = state
+
+    def _get_settings() -> SettingsConfig:
+        return state.config_store.load_settings()
+
+    app.add_middleware(
+        ControlPlaneSecurityMiddleware,
+        settings_provider=_get_settings,
+        secrets_store=state.secrets,
+        allowed_lan_hosts=allowed_lan_hosts,
+        plugin_token_lookup=lambda tok: state.plugin_tokens.get(tok),
+    )
+
+    @app.get("/api/v1/health")
+    async def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "version": __version__,
+            "router_connected": state.router_client.state.connected,
+        }
+
+    app.include_router(hardware_routes.router)
+    app.include_router(slots_routes.router)
+    app.include_router(roles_routes.router)
+    app.include_router(router_routes.router)
+    app.include_router(ws_routes.router)
+
+    return app

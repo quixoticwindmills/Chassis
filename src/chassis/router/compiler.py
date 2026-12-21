@@ -1,0 +1,403 @@
+"""Deterministic compiler from slots.d/*.yaml + roles.yaml -> validated llama-swap.yaml."""
+
+from __future__ import annotations
+
+import os
+import shlex
+import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from chassis.core.config_store import atomic_write_text
+from chassis.core.models import (
+    HardwareProfile,
+    ModelArtifact,
+    RolesConfig,
+    SettingsConfig,
+    SlotConfig,
+)
+from chassis.core.workspace import Workspace
+from chassis.engines.registry import EngineRegistry, build_default_registry
+
+
+class RouterCompileError(ValueError):
+    """Raised when slot/alias/role definitions violate router compiler invariants."""
+
+
+class RouterValidationError(RuntimeError):
+    """Raised when `llama-swap -config <pending> -validate` rejects a compiled config."""
+
+
+@dataclass
+class CompiledRouterConfig:
+    config: dict[str, Any]
+    yaml_text: str
+    warnings: list[str] = field(default_factory=list)
+
+
+@dataclass
+class RouterApplyResult:
+    status: str  # "applied" | "staged"
+    pending_path: Path
+    active_path: Path
+    validated: bool
+    warnings: list[str] = field(default_factory=list)
+    reason: str | None = None
+
+
+ConfigValidator = Callable[[Path], tuple[bool, str]]
+
+
+def _quote_cmd(parts: list[str], *, target_os: str) -> str:
+    if target_os == "nt":
+        quoted: list[str] = []
+        for p in parts:
+            if any(ch in p for ch in (" ", "\t", '"')):
+                quoted.append('"' + p.replace('"', '\\"') + '"')
+            else:
+                quoted.append(p)
+        return " ".join(quoted)
+    return " ".join(shlex.quote(p) for p in parts)
+
+
+def _validate_global_identifier_uniqueness(
+    slots: list[SlotConfig],
+    roles: RolesConfig,
+) -> None:
+    """Enforce strict global uniqueness across slot_id ∪ alias_id ∪ role_id."""
+    owners: dict[str, str] = {}
+    collisions: list[str] = []
+
+    def _claim(identifier: str, owner: str) -> None:
+        existing = owners.get(identifier)
+        if existing is not None and existing != owner:
+            collisions.append(f"{identifier!r} claimed by both {existing} and {owner}")
+        else:
+            owners[identifier] = owner
+
+    for slot in slots:
+        if not slot.enabled or slot.status == "disabled":
+            continue
+        _claim(slot.slot_id, f"slot:{slot.slot_id}")
+        for va in slot.virtual_aliases:
+            _claim(va.alias_id, f"alias:{slot.slot_id}:{va.alias_id}")
+
+    for mode_id, mode in roles.modes.items():
+        for role_id in mode.roles:
+            # The same role_id across different modes is expected (modes rebind the same roles);
+            # collisions are against slots or virtual aliases!
+            existing = owners.get(role_id)
+            if existing is not None and not existing.startswith("role:"):
+                collisions.append(
+                    f"{role_id!r} claimed by both {existing} and role:{mode_id}.{role_id}"
+                )
+            else:
+                owners[role_id] = f"role:{role_id}"
+
+    if collisions:
+        raise RouterCompileError(
+            "Global identifier collision across slot_id / alias_id / role_id: "
+            + "; ".join(collisions)
+        )
+
+
+def _compute_capacity_pools(hw: HardwareProfile) -> dict[str, int]:
+    pools: dict[str, int] = {}
+    for gpu in hw.gpus:
+        pools[gpu.pool] = max(0, int(gpu.vram_usable_mib))
+    pools["ram"] = max(0, int(hw.host_memory.ram_usable_mib))
+    return pools
+
+
+def _resolve_slot_capacities(
+    slot: SlotConfig,
+    pools: dict[str, int],
+    *,
+    fallback_estimates: dict[str, dict[str, int]] | None = None,
+    warnings: list[str],
+) -> dict[str, int]:
+    """Return integer MiB capacity map for a slot, never emitting empty `{}`."""
+    if slot.status == "ready" and slot.placement.calibrated_capacities_mib:
+        resolved: dict[str, int] = {}
+        for pool_name, mib in slot.placement.calibrated_capacities_mib.items():
+            val = max(1, int(mib))
+            if pool_name in pools and pools[pool_name] > 0:
+                val = min(val, pools[pool_name])
+            resolved[pool_name] = val
+        if resolved:
+            return resolved
+
+    # Uncalibrated or needs_recalibration: NEVER emit {}!
+    # 1. Try conservative analytical estimate + margin clamped to pool ceiling
+    if fallback_estimates and slot.slot_id in fallback_estimates:
+        est = fallback_estimates[slot.slot_id]
+        clamped: dict[str, int] = {}
+        for pool_name, mib in est.items():
+            ceiling = pools.get(pool_name)
+            val = max(1, int(mib))
+            if ceiling is not None and ceiling > 0:
+                val = min(val, ceiling)
+            clamped[pool_name] = val
+        if clamped:
+            warnings.append(
+                f"Slot {slot.slot_id!r} ({slot.status}) using conservative analytical fallback capacities."
+            )
+            return clamped
+
+    # 2. Exclusive safety lock: claim full target GPU pool ceiling(s)
+    lock_caps: dict[str, int] = {}
+    for binding in slot.placement.gpus:
+        ceiling = pools.get(binding.pool)
+        if ceiling is not None and ceiling > 0:
+            lock_caps[binding.pool] = ceiling
+        else:
+            # Unknown pool ceiling — emit conservative non-zero lock
+            lock_caps[binding.pool] = 1
+    if not lock_caps:
+        lock_caps["ram"] = max(1, pools.get("ram", 4096))
+    warnings.append(
+        f"Slot {slot.slot_id!r} ({slot.status}) using exclusive pool-ceiling fallback capacities."
+    )
+    return lock_caps
+
+
+def compile_llama_swap_config(
+    *,
+    workspace: Workspace,
+    hw: HardwareProfile,
+    slots: list[SlotConfig],
+    roles: RolesConfig,
+    settings: SettingsConfig | None = None,
+    registry: EngineRegistry | None = None,
+    artifacts_by_id: dict[str, ModelArtifact] | None = None,
+    fallback_estimates: dict[str, dict[str, int]] | None = None,
+    extra_models: dict[str, dict[str, Any]] | None = None,
+    chassis_executable: str = "chassis",
+    target_os: str | None = None,
+    auth_enabled: bool | None = None,
+) -> CompiledRouterConfig:
+    """Compile Chassis slots, VirtualAliases, and RoleAlias modes into llama-swap YAML."""
+    _ = settings or SettingsConfig()
+    reg = registry or build_default_registry()
+    os_kind = target_os or os.name
+    warnings: list[str] = []
+
+    _validate_global_identifier_uniqueness(slots, roles)
+    pools = _compute_capacity_pools(hw)
+
+    active_mode = roles.modes.get(roles.active_mode)
+    disable_ttl = bool(active_mode.disable_ttl_eviction) if active_mode else False
+
+    models_section: dict[str, dict[str, Any]] = {}
+    preload_slots: list[str] = []
+
+    for slot in sorted(slots, key=lambda s: s.slot_id):
+        if not slot.enabled or slot.status == "disabled":
+            continue
+
+        adapter = reg.get(slot.engine_component)
+        cmd_parts = [
+            chassis_executable,
+            "_worker",
+            "--slot",
+            slot.slot_id,
+            "--port",
+            "${PORT}",
+            "--chassis-home",
+            str(workspace.root),
+        ]
+        model_entry: dict[str, Any] = {
+            "cmd": _quote_cmd(cmd_parts, target_os=os_kind),
+            "proxy": "http://127.0.0.1:${PORT}",
+            "checkEndpoint": adapter.check_endpoint,
+            "ttl": 0 if disable_ttl else int(slot.scheduling.ttl_seconds),
+            "unloadTimeout": 15,
+            "evictCost": int(slot.scheduling.evict_cost),
+            "capacities": _resolve_slot_capacities(
+                slot,
+                pools,
+                fallback_estimates=fallback_estimates,
+                warnings=warnings,
+            ),
+        }
+
+        if os_kind == "nt":
+            stop_parts = [
+                chassis_executable,
+                "_worker-stop",
+                "--slot",
+                slot.slot_id,
+                "--port",
+                "${PORT}",
+            ]
+            model_entry["cmdStop"] = _quote_cmd(stop_parts, target_os=os_kind)
+
+        if artifacts_by_id and slot.artifact_id in artifacts_by_id:
+            upstream_name = adapter.upstream_model_name(slot, artifacts_by_id[slot.artifact_id])
+            if upstream_name:
+                model_entry["useModelName"] = upstream_name
+
+        # VirtualAlias compilation:
+        # - Parameterized entries compile EXCLUSIVELY into filters.setParamsByID (never duplicated in aliases:)
+        # - Parameterless entries compile into aliases:
+        plain_aliases: list[str] = []
+        set_params_by_id: dict[str, dict[str, Any]] = {}
+        strip_params: list[str] = list(slot.runtime.strip_params)
+
+        for va in slot.virtual_aliases:
+            if va.strip_params:
+                strip_params.extend(va.strip_params)
+            if va.is_parameterized:
+                set_params_by_id[va.alias_id] = dict(va.set_params)
+            else:
+                plain_aliases.append(va.alias_id)
+
+        if plain_aliases:
+            model_entry["aliases"] = list(dict.fromkeys(plain_aliases))
+
+        filters: dict[str, Any] = {}
+        if set_params_by_id:
+            filters["setParamsByID"] = set_params_by_id
+        dedup_strip = list(dict.fromkeys(p.strip() for p in strip_params if p.strip()))
+        if dedup_strip:
+            filters["stripParams"] = ", ".join(dedup_strip)
+        if filters:
+            model_entry["filters"] = filters
+
+        models_section[slot.slot_id] = model_entry
+        if slot.scheduling.preload:
+            preload_slots.append(slot.slot_id)
+
+    # Merge any extra plugin-registered models (e.g., ComfyUI sharing GPU pools)
+    if extra_models:
+        for model_id, model_cfg in extra_models.items():
+            if model_id in models_section:
+                raise RouterCompileError(f"Plugin model ID {model_id!r} collides with existing slot")
+            models_section[model_id] = dict(model_cfg)
+
+    config: dict[str, Any] = {
+        "healthCheckTimeout": 300,
+        "includeAliasesInList": True,
+        "routing": {
+            "router": {
+                "use": "capacity",
+                "settings": {
+                    "capacity": pools,
+                },
+            }
+        },
+    }
+
+    use_auth = workspace.auth_yaml.exists() if auth_enabled is None else auth_enabled
+    if use_auth:
+        config["auth"] = [
+            {
+                "use": "authFile",
+                "file": str(workspace.auth_yaml.resolve()),
+            }
+        ]
+
+    if roles.modes:
+        profiles_section: dict[str, Any] = {}
+        for mode_id, mode in roles.modes.items():
+            profiles_section[mode_id] = {
+                "pins": dict(mode.roles),
+            }
+        config["profiles"] = profiles_section
+
+    on_startup: dict[str, Any] = {}
+    if preload_slots:
+        on_startup["preload"] = preload_slots
+    if roles.active_mode and roles.active_mode in roles.modes:
+        on_startup["profile"] = roles.active_mode
+    if on_startup:
+        config["hooks"] = {"on_startup": on_startup}
+
+    config["models"] = models_section
+
+    yaml_text = yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
+    return CompiledRouterConfig(config=config, yaml_text=yaml_text, warnings=warnings)
+
+
+def make_llama_swap_validator(llama_swap_bin: Path) -> ConfigValidator:
+    """Create the mandatory pre-flight `llama-swap -config <path> -validate` validator."""
+
+    def _validate(config_path: Path) -> tuple[bool, str]:
+        if not llama_swap_bin.is_file():
+            return False, f"llama-swap binary not found at {llama_swap_bin}"
+        try:
+            proc = subprocess.run(
+                [str(llama_swap_bin), "-config", str(config_path), "-validate"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            output = (proc.stdout + "\n" + proc.stderr).strip()
+            return proc.returncode == 0, output
+        except Exception as exc:
+            return False, str(exc)
+
+    return _validate
+
+
+def stage_and_promote_router_config(
+    *,
+    workspace: Workspace,
+    compiled: CompiledRouterConfig,
+    validator: ConfigValidator,
+    in_flight_requests: int = 0,
+    force: bool = False,
+) -> RouterApplyResult:
+    """Write `llama-swap.pending.yaml`, run `-validate` gate, and promote atomically when idle."""
+    pending = workspace.llama_swap_pending_yaml
+    active = workspace.llama_swap_yaml
+
+    atomic_write_text(pending, compiled.yaml_text)
+
+    ok, message = validator(pending)
+    if not ok:
+        raise RouterValidationError(f"llama-swap -validate failed: {message}")
+
+    if in_flight_requests > 0 and not force:
+        return RouterApplyResult(
+            status="staged",
+            pending_path=pending,
+            active_path=active,
+            validated=True,
+            warnings=list(compiled.warnings),
+            reason=f"Deferred promotion while {in_flight_requests} request(s) are in flight",
+        )
+
+    atomic_write_text(active, compiled.yaml_text)
+    pending.unlink(missing_ok=True)
+    return RouterApplyResult(
+        status="applied",
+        pending_path=pending,
+        active_path=active,
+        validated=True,
+        warnings=list(compiled.warnings),
+    )
+
+
+def promote_staged_router_config(
+    *,
+    workspace: Workspace,
+    validator: ConfigValidator | None = None,
+) -> bool:
+    """Promote an already-staged `llama-swap.pending.yaml` once traffic becomes idle."""
+    pending = workspace.llama_swap_pending_yaml
+    if not pending.exists():
+        return False
+    if validator is not None:
+        ok, message = validator(pending)
+        if not ok:
+            raise RouterValidationError(f"Staged config validation failed: {message}")
+    content = pending.read_text(encoding="utf-8")
+    atomic_write_text(workspace.llama_swap_yaml, content)
+    pending.unlink(missing_ok=True)
+    return True

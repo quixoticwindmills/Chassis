@@ -1,0 +1,60 @@
+"""RoleAlias & Named Rig Operating Modes routes (`config/roles.yaml` + live profile switching)."""
+
+from __future__ import annotations
+
+from fastapi import APIRouter, HTTPException, Request
+
+from chassis.core.models import RolesConfig
+
+router = APIRouter(prefix="/api/v1", tags=["roles"])
+
+
+@router.get("/roles")
+async def get_roles(request: Request) -> dict:
+    state = request.app.state.chassis
+    return state.config_store.load_roles().model_dump(mode="json")
+
+
+@router.put("/roles")
+async def update_roles(roles: RolesConfig, request: Request) -> dict:
+    state = request.app.state.chassis
+    state.config_store.save_roles(roles)
+    await state.audit_repo.record(
+        category="router",
+        actor=request.scope.get("chassis_auth_actor", "user"),
+        action="roles_updated",
+        details={"active_mode": roles.active_mode, "modes": list(roles.modes)},
+    )
+    return roles.model_dump(mode="json")
+
+
+@router.post("/modes/{mode_id}/activate")
+async def activate_mode(mode_id: str, request: Request) -> dict:
+    state = request.app.state.chassis
+    roles = state.config_store.load_roles()
+    if mode_id not in roles.modes:
+        raise HTTPException(status_code=404, detail=f"Rig operating mode {mode_id!r} not found")
+
+    roles.active_mode = mode_id
+    state.config_store.save_roles(roles)
+
+    live_switched = False
+    router_error: str | None = None
+    try:
+        await state.router_client.set_active_profile(mode_id)
+        live_switched = True
+    except Exception as exc:
+        router_error = str(exc)
+
+    await state.audit_repo.record(
+        category="router",
+        actor=request.scope.get("chassis_auth_actor", "user"),
+        action="mode_activated",
+        target=mode_id,
+        details={"live_switched": live_switched, "router_error": router_error},
+    )
+    return {
+        "active_mode": mode_id,
+        "live_switched": live_switched,
+        "router_error": router_error,
+    }
