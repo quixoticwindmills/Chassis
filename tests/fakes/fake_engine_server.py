@@ -100,7 +100,15 @@ def _make_handler(model_name: str, extra_args: list[str]) -> type[BaseHTTPReques
             stream = bool(body.get("stream", False))
 
             if self.path == "/v1/chat/completions":
+                messages = body.get("messages") or []
+                last_prompt = str(messages[-1].get("content", "")) if messages and isinstance(messages[-1], dict) else ""
                 if not stream:
+                    if "capital city of france" in last_prompt.lower():
+                        reply = "Paris"
+                    elif "valid json" in last_prompt.lower():
+                        reply = '{"status": "ok", "sum": 12}'
+                    else:
+                        reply = "Hello from fake engine"
                     self._send_json(
                         200,
                         {
@@ -110,7 +118,7 @@ def _make_handler(model_name: str, extra_args: list[str]) -> type[BaseHTTPReques
                             "choices": [
                                 {
                                     "index": 0,
-                                    "message": {"role": "assistant", "content": "Hello from fake engine"},
+                                    "message": {"role": "assistant", "content": reply},
                                     "finish_reason": "stop",
                                 }
                             ],

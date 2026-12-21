@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+"""Root-owned, SHA-256-pinned clamped GPU power helper (`/usr/local/libexec/chassis-priv-helper`).
+
+Installed opt-in via sudoers rule allowing ONLY:
+    chassis-priv-helper set-power <0000:bb:dd.f> <watts>
+
+Strictly rejects arbitrary flags, non-PCI bus IDs, and wattage values outside NVML hardware bounds.
+"""
+
+from __future__ import annotations
+
+import re
+import subprocess
+import sys
+
+_PCI_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]$")
+
+
+def validate_args(argv: list[str]) -> tuple[str, int]:
+    """Validate strictly `[set-power, <0000:bb:dd.f>, <watts>]`."""
+    if len(argv) != 3 or argv[0] != "set-power":
+        raise ValueError("Usage: chassis-priv-helper set-power <0000:bb:dd.f> <watts>")
+    pci_id = argv[1].strip().lower()
+    if not _PCI_RE.match(pci_id):
+        raise ValueError(f"Invalid PCI Bus ID: {pci_id!r}")
+    if not re.fullmatch(r"\d{2,4}", argv[2].strip()):
+        raise ValueError(f"Invalid wattage integer: {argv[2]!r}")
+    watts = int(argv[2].strip())
+    if watts < 50 or watts > 1000:
+        raise ValueError(f"Wattage {watts}W outside hard safety bounds [50, 1000]")
+    return pci_id, watts
+
+
+def apply_power_limit(pci_id: str, watts: int) -> None:
+    """Clamp wattage to live NVML hardware constraints and apply."""
+    try:
+        import pynvml  # type: ignore[import-untyped]
+
+        pynvml.nvmlInit()
+        try:
+            handle = pynvml.nvmlDeviceGetHandleByPciBusId(pci_id.encode("ascii"))
+            min_mw, max_mw = pynvml.nvmlDeviceGetPowerManagementLimitConstraints(handle)
+            target_mw = watts * 1000
+            if target_mw < min_mw or target_mw > max_mw:
+                raise ValueError(
+                    f"Requested {watts}W outside GPU hardware bounds "
+                    f"[{min_mw // 1000}W, {max_mw // 1000}W]"
+                )
+            pynvml.nvmlDeviceSetPowerManagementLimit(handle, target_mw)
+            return
+        finally:
+            pynvml.nvmlShutdown()
+    except ImportError:
+        pass
+
+    # Fallback to nvidia-smi if pynvml isn't installed in root's system python
+    proc = subprocess.run(
+        ["nvidia-smi", "-i", pci_id, "-pl", str(watts)],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(proc.stderr.strip() or proc.stdout.strip() or "nvidia-smi -pl failed")
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    try:
+        pci_id, watts = validate_args(args)
+        apply_power_limit(pci_id, watts)
+    except Exception as exc:
+        print(f"chassis-priv-helper error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

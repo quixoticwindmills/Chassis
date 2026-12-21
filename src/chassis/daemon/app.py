@@ -12,11 +12,13 @@ from typing import Any
 from fastapi import FastAPI, WebSocket
 
 from chassis import __version__
+from chassis.bench.runner import BenchmarkRunner
 from chassis.core.config_store import ConfigStore
 from chassis.core.models import HardwareProfile, SettingsConfig
 from chassis.core.recovery import RecoveryJournalManager, RecoveryReport
 from chassis.core.secrets import SecretsStore
 from chassis.core.workspace import Workspace
+from chassis.daemon.routes import bench as bench_routes
 from chassis.daemon.routes import hardware as hardware_routes
 from chassis.daemon.routes import library as library_routes
 from chassis.daemon.routes import roles as roles_routes
@@ -30,6 +32,11 @@ from chassis.db.repos.benchmark_repo import BenchmarkRepository
 from chassis.db.repos.telemetry_repo import TelemetryRepository
 from chassis.engines.registry import EngineRegistry, build_default_registry
 from chassis.hardware.drift import HardwareDriftReport, reconcile_hardware_drift
+from chassis.hardware.power import (
+    LinuxSudoersPowerController,
+    NoopPowerController,
+    PowerController,
+)
 from chassis.hardware.probe import probe_hardware
 from chassis.hardware.telemetry import TelemetryCollector, TelemetrySnapshot
 from chassis.library.artifacts import ArtifactRegistry
@@ -85,6 +92,7 @@ class DaemonState:
         router_base_url: str | None = None,
         config_validator: ConfigValidator | None = None,
         registry: EngineRegistry | None = None,
+        power_controller: PowerController | None = None,
     ) -> None:
         self.workspace = workspace
         self.config_store = ConfigStore(workspace)
@@ -110,6 +118,18 @@ class DaemonState:
         self.boot_recovery_report: RecoveryReport | None = None
         self.extra_router_models: dict[str, dict[str, Any]] = {}
         self.plugin_tokens: dict[str, set[str]] = {}
+        self.background_tasks: set[Any] = set()
+
+        # Power controller (opt-in Linux sudoers helper; zero-sudo Noop default)
+        if power_controller is not None:
+            self.power_controller: PowerController = power_controller
+        elif settings.power_enabled:
+            self.power_controller = LinuxSudoersPowerController(
+                recovery_journal=self.recovery,
+                settings=settings,
+            )
+        else:
+            self.power_controller = NoopPowerController()
 
         # Library registries & EgressWatchdog
         self.artifact_registry = ArtifactRegistry(workspace, self.config_store)
@@ -123,6 +143,15 @@ class DaemonState:
             workspace,
             self.secrets,
             on_progress=self.stream_hub.broadcast,
+        )
+        self.benchmark_runner = BenchmarkRunner(
+            workspace=workspace,
+            db=self.db,
+            config_store=self.config_store,
+            recovery=self.recovery,
+            router_client=self.router_client,
+            power_controller=self.power_controller,
+            nvml_backend=nvml_backend,
         )
 
         self.telemetry = TelemetryCollector(
@@ -238,7 +267,12 @@ class DaemonState:
         async def _restore_auth(backup_path: Path) -> None:
             self.secrets.restore_auth_yaml(backup_path)
 
+        async def _restore_power(pci_bus_id: str, watts: int) -> None:
+            if self.power_controller.enabled:
+                await self.power_controller.set_power_limit(self.hardware, pci_bus_id, watts)
+
         self.boot_recovery_report = await self.recovery.replay(
+            power_restorer=_restore_power,
             router_resumer=_resume_slots,
             auth_restorer=_restore_auth,
         )
@@ -319,6 +353,7 @@ def create_app(
     app.include_router(roles_routes.router)
     app.include_router(router_routes.router)
     app.include_router(library_routes.router)
+    app.include_router(bench_routes.router)
     app.include_router(ws_routes.router)
 
     return app

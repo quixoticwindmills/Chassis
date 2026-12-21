@@ -1,0 +1,10 @@
+name: reasonable
+description: Default 8-15 minute slot tuning and capacity calibration sweep.
+warmup_tokens: 256
+gen_tokens: 160
+passes: 2
+concurrencies: [1]
+fill_ratios: [0.10, 0.50, 0.85]
+measure_prefix_restore: true
+run_sanity_gate: true
+power_limits_w: []

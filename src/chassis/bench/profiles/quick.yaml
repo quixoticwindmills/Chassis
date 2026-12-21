@@ -1,0 +1,10 @@
+name: quick
+description: Fast 1-3 minute smoke test, initial capacity calibration, and post-update canary gate.
+warmup_tokens: 128
+gen_tokens: 96
+passes: 1
+concurrencies: [1]
+fill_ratios: [0.10, 0.50]
+measure_prefix_restore: false
+run_sanity_gate: true
+power_limits_w: []

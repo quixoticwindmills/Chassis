@@ -1,0 +1,11 @@
+name: exhaustive
+description: Full 30-90+ minute context ladder, prefix-cache restore, multi-concurrency, and optional power sweep.
+warmup_tokens: 512
+gen_tokens: 256
+passes: 3
+concurrencies: [1, 2, 4]
+fill_ratios: [0.10, 0.50, 0.85]
+context_ladder: [4096, 8192, 16384, 32768, 65536, 131072]
+measure_prefix_restore: true
+run_sanity_gate: true
+power_limits_w: []

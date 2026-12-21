@@ -11,11 +11,21 @@ import typer
 import uvicorn
 
 from chassis import __version__
+from chassis.bench.matrix import (
+    export_matrix_csv,
+    export_matrix_jsonl,
+    export_matrix_markdown,
+    export_matrix_tsv,
+    query_local_matrix_rows,
+)
 from chassis.cli.worker_cmds import register_worker_commands
 from chassis.core.config_store import ConfigStore
 from chassis.core.workspace import Workspace
 from chassis.daemon.app import create_app
+from chassis.db.engine import Database
 from chassis.engines.registry import build_default_registry
+from chassis.hardware.power import render_sudoers_snippet
+from chassis.hardware.probe import probe_hardware
 from chassis.library.artifacts import ArtifactRegistry
 from chassis.library.loras import LoraRegistry
 from chassis.library.templates import ChatTemplateRegistry, validate_template_dialect
@@ -28,10 +38,14 @@ app = typer.Typer(
 template_app = typer.Typer(help="Manage versioned .jinja chat templates.", no_args_is_help=True)
 lora_app = typer.Typer(help="Manage typed GGUF/PEFT LoRA adapters.", no_args_is_help=True)
 role_app = typer.Typer(help="Inspect and switch RoleAliases & Rig Operating Modes.", no_args_is_help=True)
+bench_app = typer.Typer(help="Run pause-isolated benchmarks and export Performance Matrix sheets.", no_args_is_help=True)
+power_app = typer.Typer(help="Inspect GPU power bounds and opt-in Linux power helper.", no_args_is_help=True)
 
 app.add_typer(template_app, name="template")
 app.add_typer(lora_app, name="lora")
 app.add_typer(role_app, name="role")
+app.add_typer(bench_app, name="bench")
+app.add_typer(power_app, name="power")
 
 
 @app.callback()
@@ -176,6 +190,46 @@ def role_mode(
     roles.active_mode = mode_id
     store.save_roles(roles)
     typer.echo(f"Active mode set to {mode_id}")
+
+
+# ---------------------------------------------------------------------------
+# `chassis bench` & `chassis power` subcommands
+# ---------------------------------------------------------------------------
+
+
+@bench_app.command("share")
+def bench_share(
+    fmt: Annotated[str, typer.Option("--format", "-f", help="tsv | csv | jsonl | markdown")] = "tsv",
+    limit: Annotated[int, typer.Option("--limit")] = 200,
+    chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
+) -> None:
+    """Export privacy-scrubbed Performance Matrix rows for sharing or spreadsheets."""
+    ws = Workspace(chassis_home)
+    store = ConfigStore(ws)
+    hw = store.load_hardware() or probe_hardware(store.load_settings())
+
+    async def _export() -> str:
+        async with Database(ws.db_path) as db:
+            await db.migrate()
+            rows = await query_local_matrix_rows(db, hw, limit=limit)
+        low = fmt.lower().strip()
+        if low == "csv":
+            return export_matrix_csv(rows)
+        if low == "jsonl":
+            return export_matrix_jsonl(rows)
+        if low == "markdown":
+            return export_matrix_markdown(rows)
+        return export_matrix_tsv(rows)
+
+    typer.echo(asyncio.run(_export()), nl=False)
+
+
+@power_app.command("sudoers")
+def power_sudoers(
+    user: Annotated[str | None, typer.Option("--user")] = None,
+) -> None:
+    """Print the minimal opt-in `/etc/sudoers.d/chassis` snippet for clamped power limiting."""
+    typer.echo(render_sudoers_snippet(user=user), nl=False)
 
 
 register_worker_commands(app)
