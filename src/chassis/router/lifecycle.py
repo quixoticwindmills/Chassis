@@ -191,8 +191,8 @@ class RouterLifecycleManager:
             binary_path=str(binary_path.resolve()),
         )
 
-    def stop(self, *, grace_s: float = 5.0) -> bool:
-        """Explicitly stop the sibling llama-swap service (used only during router upgrades/explicit stop)."""
+    def stop(self, *, grace_s: float = 20.0) -> bool:
+        """Explicitly stop the sibling llama-swap service (grace_s exceeds unloadTimeout=15s)."""
         info = self.status()
         if not info.running or info.pid is None:
             self.pid_file.unlink(missing_ok=True)
@@ -252,6 +252,7 @@ class RouterLifecycleManager:
             "After=network.target\n\n"
             "[Service]\n"
             "Type=simple\n"
+            "OOMPolicy=continue\n"
             f"ExecStart={binary_path.resolve()} -config {self.workspace.llama_swap_yaml.resolve()} "
             f"-listen {addr} -watch-config\n"
             "Restart=on-failure\n"

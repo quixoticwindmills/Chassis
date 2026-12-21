@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-import contextlib
+import hmac
+import logging
+import os
+import signal
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import asdict
@@ -14,7 +17,7 @@ from fastapi import FastAPI, WebSocket
 from chassis import __version__
 from chassis.bench.runner import BenchmarkRunner
 from chassis.core.config_store import ConfigStore
-from chassis.core.models import HardwareProfile, SettingsConfig
+from chassis.core.models import HardwareProfile, LeaseRecord, SettingsConfig
 from chassis.core.recovery import RecoveryJournalManager, RecoveryReport
 from chassis.core.secrets import SecretsStore
 from chassis.core.workspace import Workspace
@@ -61,6 +64,30 @@ from chassis.router.compiler import (
 )
 from chassis.router.lifecycle import RouterLifecycleManager
 from chassis.updates.manager import UpdateManager
+
+logger = logging.getLogger(__name__)
+
+
+def _terminate_orphaned_pid(pid: int) -> bool:
+    """Terminate an orphaned ephemeral_worker PID recorded in recovery_journal.json."""
+    if pid <= 0 or pid == os.getpid():
+        return False
+    if os.name == "posix":
+        try:
+            os.kill(pid, signal.SIGTERM)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return False
+    try:
+        import psutil
+
+        proc = psutil.Process(pid)
+        proc.terminate()
+        return True
+    except Exception:
+        return False
 
 
 class StreamHub:
@@ -228,10 +255,18 @@ class DaemonState:
             }
         )
 
+    def lookup_plugin_token(self, presented_token: str) -> set[str] | None:
+        """Constant-time plugin Bearer token lookup via hmac.compare_digest."""
+        matched: set[str] | None = None
+        for registered_token, scopes in list(self.plugin_tokens.items()):
+            if hmac.compare_digest(presented_token, registered_token):
+                matched = scopes
+        return matched
+
     async def _on_router_idle(self) -> None:
         if not self.workspace.llama_swap_pending_yaml.exists():
             return
-        with contextlib.suppress(Exception):
+        try:
             promoted = promote_staged_router_config(
                 workspace=self.workspace,
                 validator=self._resolve_validator(),
@@ -243,11 +278,20 @@ class DaemonState:
                     action="staged_config_auto_promoted",
                 )
                 await self.stream_hub.broadcast({"type": "router_promoted", "pending_staged": False})
+        except Exception as exc:
+            logger.exception("Failed to auto-promote staged llama-swap.pending.yaml")
+            await self.audit_repo.record(
+                category="router",
+                actor="daemon",
+                action="staged_config_promote_failed",
+                details={"error": str(exc)},
+            )
 
     async def apply_router_config(self, *, force: bool = False) -> RouterApplyResult:
         settings = self.config_store.load_settings()
         slots = self.config_store.list_slots()
         roles = self.config_store.load_roles()
+        artifacts_by_id = {a.artifact_id: a for a in self.artifact_registry.list_artifacts()}
         compiled = compile_llama_swap_config(
             workspace=self.workspace,
             hw=self.hardware,
@@ -255,6 +299,7 @@ class DaemonState:
             roles=roles,
             settings=settings,
             registry=self.registry,
+            artifacts_by_id=artifacts_by_id,
             extra_models=self.extra_router_models or None,
         )
         return stage_and_promote_router_config(
@@ -302,10 +347,23 @@ class DaemonState:
             if self.power_controller.enabled:
                 await self.power_controller.set_power_limit(self.hardware, pci_bus_id, watts)
 
+        async def _clean_orphaned_lease(lease: LeaseRecord) -> None:
+            killed = False
+            if lease.worker_pid:
+                killed = _terminate_orphaned_pid(lease.worker_pid)
+            await self.audit_repo.record(
+                category="lease",
+                actor="daemon",
+                action="orphaned_lease_replayed",
+                target=lease.lease_id,
+                details={"worker_pid": lease.worker_pid, "terminated": killed},
+            )
+
         self.boot_recovery_report = await self.recovery.replay(
             power_restorer=_restore_power,
             router_resumer=_resume_slots,
             auth_restorer=_restore_auth,
+            lease_cleaner=_clean_orphaned_lease,
         )
 
         # 3. Load plugins, start lease reaper, EgressWatchdog, telemetry & router SSE
@@ -372,7 +430,7 @@ def create_app(
         settings_provider=_get_settings,
         secrets_store=state.secrets,
         allowed_lan_hosts=allowed_lan_hosts,
-        plugin_token_lookup=lambda tok: state.plugin_tokens.get(tok),
+        plugin_token_lookup=state.lookup_plugin_token,
     )
 
     @app.get("/api/v1/health")

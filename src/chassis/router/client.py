@@ -5,12 +5,16 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import quote
 
 import httpx
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -82,10 +86,11 @@ class RouterClient:
     # Admin & Control API
     # ------------------------------------------------------------------
     async def health(self) -> bool:
+        """Return True only when router is reachable AND authenticated (HTTP 200)."""
         try:
             async with self._make_client(timeout=2.0) as client:
                 resp = await client.get("/v1/models")
-                return resp.status_code in (200, 401)
+                return resp.status_code == 200
         except Exception:
             return False
 
@@ -108,8 +113,9 @@ class RouterClient:
         self.state.paused_all = True
 
     async def pause_slot(self, slot_id: str) -> None:
+        encoded = quote(slot_id, safe="")
         async with self._make_client() as client:
-            resp = await client.post(f"/api/models/pause/{slot_id}")
+            resp = await client.post(f"/api/models/pause/{encoded}")
             resp.raise_for_status()
         self.state.paused_models.add(slot_id)
 
@@ -121,8 +127,9 @@ class RouterClient:
         self.state.paused_models.clear()
 
     async def resume_slot(self, slot_id: str) -> None:
+        encoded = quote(slot_id, safe="")
         async with self._make_client() as client:
-            resp = await client.post(f"/api/models/resume/{slot_id}")
+            resp = await client.post(f"/api/models/resume/{encoded}")
             resp.raise_for_status()
         self.state.paused_models.discard(slot_id)
 
@@ -132,8 +139,9 @@ class RouterClient:
             resp.raise_for_status()
 
     async def unload_slot(self, slot_id: str) -> None:
+        encoded = quote(slot_id, safe="")
         async with self._make_client() as client:
-            resp = await client.post(f"/api/models/unload/{slot_id}")
+            resp = await client.post(f"/api/models/unload/{encoded}")
             resp.raise_for_status()
 
     async def set_active_profile(self, profile_name: str) -> dict[str, Any]:
@@ -160,8 +168,6 @@ class RouterClient:
 
         ev_type = str(payload.get("type") or event_name or "message")
         event_data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
-
-        prev_in_flight = self.state.in_flight_requests
 
         if ev_type in ("ProcessStateChange", "modelStatus"):
             # Handle single model update or list of model status items
@@ -196,17 +202,18 @@ class RouterClient:
         event = RouterEvent(event_type=ev_type, data=event_data)
 
         if self._on_event is not None:
-            with contextlib.suppress(Exception):
+            try:
                 await self._on_event(event)
+            except Exception:
+                logger.exception("RouterClient on_event callback failed for %s", ev_type)
 
-        if (
-            ev_type == "InFlightRequests"
-            and self.state.in_flight_requests == 0
-            and prev_in_flight > 0
-            and self._on_idle is not None
-        ):
-            with contextlib.suppress(Exception):
+        # Fire on_idle whenever InFlightRequests reports 0 (handles both >0->0 transitions AND
+        # initial-connect idle snapshots when a pending config survived daemon restart).
+        if ev_type == "InFlightRequests" and self.state.in_flight_requests == 0 and self._on_idle is not None:
+            try:
                 await self._on_idle()
+            except Exception:
+                logger.exception("RouterClient on_idle callback failed")
 
         return event
 

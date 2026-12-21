@@ -36,15 +36,26 @@ def _discover_nvidia_dev_nodes() -> list[str]:
     return nodes
 
 
-def _collect_python_ro_binds(workspace: Workspace) -> list[str]:
-    """Collect read-only binds needed to run `chassis _sandbox-init` inside bwrap."""
+def _select_sandbox_python(workspace: Workspace) -> str:
+    """Prefer confined CHASSIS_HOME/data/python interpreter if installed, else fall back to sys.executable."""
+    if workspace.python_dir.is_dir():
+        for candidate in sorted(workspace.python_dir.glob("*/bin/python3")):
+            if candidate.is_file() and os.access(candidate, os.X_OK):
+                return str(candidate.resolve())
+    return sys.executable
+
+
+def _collect_python_ro_binds(workspace: Workspace, python_exe: str) -> list[str]:
+    """Collect minimal read-only binds needed to run `chassis _sandbox-init` inside bwrap."""
     binds: list[str] = []
     if workspace.python_dir.exists():
         binds.append(str(workspace.python_dir.resolve()))
-    for prefix in (sys.base_prefix, sys.prefix):
-        if prefix and Path(prefix).exists():
-            binds.append(str(Path(prefix).resolve()))
-    # Include the package root so editable/development installs can import chassis.worker.sandbox_init
+    # Only bind host sys.prefix / sys.base_prefix when falling back from confined data/python
+    if not str(Path(python_exe).resolve()).startswith(str(workspace.python_dir.resolve())):
+        for prefix in (sys.base_prefix, sys.prefix):
+            if prefix and Path(prefix).exists():
+                binds.append(str(Path(prefix).resolve()))
+    # Include the chassis package directory so sandbox_init can be imported
     pkg_src_root = Path(__file__).resolve().parents[2]
     if pkg_src_root.exists():
         binds.append(str(pkg_src_root))
@@ -52,9 +63,9 @@ def _collect_python_ro_binds(workspace: Workspace) -> list[str]:
 
 
 def _resolve_privileged_binaries() -> list[str]:
-    """Return realpath-resolved `sudo` and `su` target files to mask with /dev/null."""
+    """Return realpath-resolved `sudo`, `su`, `pkexec`, and `doas` files to mask with /dev/null."""
     masked: list[str] = []
-    for name in ("sudo", "su"):
+    for name in ("sudo", "su", "pkexec", "doas"):
         found = shutil.which(name)
         if found:
             resolved = Path(found).resolve()
@@ -84,6 +95,10 @@ def build_bwrap_argv(
         "--new-session",
         "--unshare-net",
         "--unshare-ipc",
+        "--unshare-pid",
+        "--unshare-uts",
+        "--cap-drop",
+        "ALL",
     ]
 
     # Base read-only OS filesystem (handles usr-merged symlinks cleanly)
@@ -126,8 +141,9 @@ def build_bwrap_argv(
             args.extend(["--ro-bind", "/dev/null", priv_bin])
 
     # Read-only binds: confined Python, engine binary, model/template/LoRA files, synthesized configs
+    python_exe = _select_sandbox_python(workspace)
     all_ro: list[str] = [
-        *_collect_python_ro_binds(workspace),
+        *_collect_python_ro_binds(workspace, python_exe),
         *ro_bind_paths,
     ]
     if synth_dir is not None and synth_dir.exists():
@@ -156,7 +172,7 @@ def build_bwrap_argv(
     args.extend(
         [
             "--",
-            sys.executable,
+            python_exe,
             "-m",
             "chassis.worker.sandbox_init",
             "--uds",
@@ -222,9 +238,9 @@ class TcpToUdsBridge:
         uds_reader: asyncio.StreamReader | None = None
         uds_writer: asyncio.StreamWriter | None = None
         try:
-            # Brief retry while bwrap + _sandbox-init creates w.sock
+            # Retry while bwrap + _sandbox-init boots and binds w.sock (~10s)
             last_exc: OSError | None = None
-            for _ in range(25):
+            for _ in range(250):
                 try:
                     uds_reader, uds_writer = await asyncio.open_unix_connection(str(self.uds_path))
                     last_exc = None

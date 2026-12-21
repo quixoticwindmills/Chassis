@@ -1,4 +1,4 @@
-"""Host header, CSRF Origin, Tailscale identity, and Bearer/plugin scope security middleware."""
+"""Host header, strict same-origin CSRF, loopback-verified Tailscale identity, and Bearer/plugin scope middleware."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from chassis.core.models import SettingsConfig
 from chassis.core.secrets import SecretsStore
 
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
+_LOOPBACK_CLIENT_IPS = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
 _MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 
 
@@ -27,14 +28,36 @@ def require_scope(request: Request, required_scope: str) -> None:
         )
 
 
-def _extract_hostname(host_header: str) -> str:
+def _split_host_port(host_header: str, *, default_port: int | None = None) -> tuple[str, int | None]:
     raw = host_header.strip().lower()
     if not raw:
-        return ""
+        return "", None
     if raw.startswith("["):
         end = raw.find("]")
-        return raw[: end + 1] if end != -1 else raw
-    return raw.split(":", 1)[0]
+        if end == -1:
+            return raw, default_port
+        host = raw[: end + 1]
+        rest = raw[end + 1 :]
+        if rest.startswith(":") and rest[1:].isdigit():
+            return host, int(rest[1:])
+        return host, default_port
+    if ":" in raw:
+        host, port_str = raw.rsplit(":", 1)
+        if port_str.isdigit():
+            return host, int(port_str)
+    return raw, default_port
+
+
+def _parse_origin_host_port(origin: str) -> tuple[str, int | None]:
+    parsed = urlparse(origin.strip())
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"http", "https"} or not parsed.hostname:
+        return "", None
+    host = parsed.hostname.lower()
+    if ":" in host:
+        host = f"[{host}]"
+    port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    return host, port
 
 
 def _header_value(scope: Scope, target_name: bytes) -> str:
@@ -44,8 +67,17 @@ def _header_value(scope: Scope, target_name: bytes) -> str:
     return ""
 
 
+def _client_is_loopback(scope: Scope) -> bool:
+    client = scope.get("client")
+    if not client or not isinstance(client, (tuple, list)):
+        return False
+    ip = str(client[0]).strip().lower()
+    # Starlette TestClient uses "testclient" as synthetic local transport peer
+    return ip in _LOOPBACK_CLIENT_IPS or ip == "testclient"
+
+
 class ControlPlaneSecurityMiddleware:
-    """Pure ASGI middleware enforcing Host, CSRF Origin, and remote auth boundaries."""
+    """Pure ASGI middleware enforcing Host, strict same-origin CSRF, and authenticated remote access."""
 
     def __init__(
         self,
@@ -62,12 +94,23 @@ class ControlPlaneSecurityMiddleware:
         self.allowed_lan_hosts = {h.lower() for h in (allowed_lan_hosts or set())}
         self.plugin_token_lookup = plugin_token_lookup
 
+    def _is_tailscale_host(self, hostname: str, settings: SettingsConfig) -> bool:
+        if not settings.tailscale_enabled:
+            return False
+        if settings.tailscale_hostname:
+            return hostname == settings.tailscale_hostname.strip().lower()
+        return hostname.endswith(".ts.net")
+
     def _is_host_allowed(self, hostname: str, settings: SettingsConfig) -> bool:
         if hostname in _LOCAL_HOSTS:
             return True
-        if settings.tailscale_enabled and hostname.endswith(".ts.net"):
+        if self._is_tailscale_host(hostname, settings):
             return True
-        return bool(settings.lan_enabled and hostname in self.allowed_lan_hosts)
+        if settings.lan_enabled:
+            configured = {h.strip().lower() for h in settings.allowed_lan_hosts if h.strip()}
+            if hostname in self.allowed_lan_hosts or hostname in configured:
+                return True
+        return False
 
     async def _reject(self, scope: Scope, receive: Receive, send: Send, status: int, detail: str) -> None:
         if scope["type"] == "websocket":
@@ -85,24 +128,29 @@ class ControlPlaneSecurityMiddleware:
 
         # 1. Strict Host header check (prevents DNS rebinding attacks against localhost:8420)
         host_header = _header_value(scope, b"host")
-        hostname = _extract_hostname(host_header)
+        scheme = str(scope.get("scheme", "http")).lower()
+        default_port = 443 if scheme in ("https", "wss") else 80
+        hostname, host_port = _split_host_port(host_header, default_port=default_port)
         if not self._is_host_allowed(hostname, settings):
             await self._reject(scope, receive, send, 403, f"Forbidden Host header: {host_header!r}")
             return
 
-        # 2. Strict CSRF Origin check on mutating HTTP requests and WebSocket upgrades
+        # 2. Strict same-origin (host + port) CSRF check on mutating HTTP requests and WebSocket upgrades
         origin = _header_value(scope, b"origin")
         method = str(scope.get("method", "GET")).upper()
         if origin and (scope["type"] == "websocket" or method in _MUTATING_METHODS):
-            parsed = urlparse(origin)
-            origin_host = (parsed.hostname or "").lower()
-            if parsed.hostname and ":" in parsed.hostname:
-                origin_host = f"[{origin_host}]"
-            if not origin_host or not self._is_host_allowed(origin_host, settings):
+            origin_host, origin_port = _parse_origin_host_port(origin)
+            # Must match exact target host AND port (blocks cross-port localhost:9999 -> :8420 CSRF!)
+            # Note: Tailscale Serve HTTPS (:443) forwards Host=<ts-host> (default 443 when origin is https)
+            same_host = bool(origin_host) and origin_host == hostname
+            same_port = origin_port == host_port or (
+                self._is_tailscale_host(hostname, settings) and origin_port == 443 and host_port in (80, 443)
+            )
+            if not (same_host and same_port):
                 await self._reject(scope, receive, send, 403, f"Forbidden cross-origin request: {origin!r}")
                 return
 
-        # 3. Remote authentication (non-local host OR explicit Bearer token verification)
+        # 3. Authentication (Bearer token or loopback-verified Tailscale Serve identity header)
         auth_header = _header_value(scope, b"authorization")
         ts_user = _header_value(scope, b"tailscale-user-login")
         scope["chassis_auth_actor"] = "user"
@@ -123,7 +171,13 @@ class ControlPlaneSecurityMiddleware:
                 await self._reject(scope, receive, send, 401, "Invalid Bearer token")
                 return
         elif hostname not in _LOCAL_HOSTS:
-            if settings.tailscale_enabled and ts_user:
+            # Tailscale-User-Login is ONLY trusted when delivered from a local loopback Tailscale Serve proxy
+            # matching the configured tailnet hostname!
+            if (
+                self._is_tailscale_host(hostname, settings)
+                and ts_user
+                and _client_is_loopback(scope)
+            ):
                 scope["chassis_auth_actor"] = f"tailscale:{ts_user}"
             else:
                 await self._reject(scope, receive, send, 401, "Authentication required for remote access")

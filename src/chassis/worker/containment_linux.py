@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import json
 import os
 import re
 import shutil
 import signal
 import subprocess
+import sys
+import tempfile
 import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+from chassis.core.config_store import atomic_write_text
 from chassis.worker.nvml_barrier import (
     collect_linux_descendant_pids,
     find_linux_cgroup_procs_path,
@@ -164,12 +168,29 @@ def spawn_linux_contained(
     port: int,
     cwd: str | Path | None = None,
     prefer_systemd: bool = True,
+    env_dir: Path | None = None,
 ) -> LinuxContainmentHandle:
     """Spawn `argv` inside a Linux systemd --user transient scope or setsid+PR_SET_PDEATHSIG fallback."""
+    if not argv:
+        raise ValueError("Worker argv must not be empty")
+
     use_systemd = prefer_systemd and has_user_systemd()
     if use_systemd:
         unit_name = _sanitize_unit_name(slot_id, port)
-        wrapped_argv = [
+        # Pass the strict allowlisted worker env via a chmod-0600 file consumed & unlinked by
+        # `_env_exec` so worker env values NEVER appear in `/proc/<pid>/cmdline`.
+        target_dir = env_dir if env_dir is not None else Path(tempfile.gettempdir())
+        target_dir.mkdir(parents=True, exist_ok=True)
+        env_file = target_dir / f".env_{unit_name}.json"
+        atomic_write_text(env_file, json.dumps(env), mode=0o600)
+
+        # systemd-run itself only needs minimal D-Bus / XDG_RUNTIME_DIR vars to talk to user systemd
+        systemd_env = {
+            k: os.environ[k]
+            for k in ("PATH", "HOME", "USER", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
+            if k in os.environ
+        }
+        full_argv = [
             "systemd-run",
             "--user",
             "--scope",
@@ -177,20 +198,16 @@ def spawn_linux_contained(
             "--collect",
             f"--unit={unit_name}",
             "--",
-            *argv,
-        ]
-        # systemd-run needs D-Bus env to connect to the user manager, while the inner
-        # child receives the strict allowlisted `env` via `env -i` so no host secrets leak!
-        run_env = dict(os.environ)
-        env_args = ["env", "-i", *(f"{k}={v}" for k, v in env.items())]
-        full_argv = [
-            *wrapped_argv[:-len(argv)],
-            *env_args,
+            sys.executable,
+            "-m",
+            "chassis.worker._env_exec",
+            str(env_file),
+            "--",
             *argv,
         ]
         proc = subprocess.Popen(
             full_argv,
-            env=run_env,
+            env=systemd_env,
             cwd=str(cwd) if cwd is not None else None,
             start_new_session=True,
         )

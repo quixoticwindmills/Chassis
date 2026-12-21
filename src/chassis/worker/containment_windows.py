@@ -6,6 +6,7 @@ import contextlib
 import ctypes
 import os
 import re
+import signal
 import subprocess
 import threading
 import time
@@ -22,6 +23,10 @@ EVENT_MODIFY_STATE = 0x0002
 SYNCHRONIZE = 0x00100000
 WAIT_OBJECT_0 = 0x00000000
 WAIT_TIMEOUT = 0x00000102
+ERROR_MORE_DATA = 234
+CREATE_SUSPENDED = 0x00000004
+CREATE_NEW_PROCESS_GROUP = 0x00000200
+THREAD_SUSPEND_RESUME = 0x0002
 
 _EVENT_SAFE_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
 
@@ -97,27 +102,45 @@ class _Win32Backend:
             raise OSError("AssignProcessToJobObject failed")
 
     def query_job_pids(self, job_handle: int) -> set[int]:
+        """Query all assigned PIDs in the Job Object, dynamically growing buffer on ERROR_MORE_DATA."""
         max_pids = 128
+        for _ in range(5):
 
-        class _PID_LIST(ctypes.Structure):
-            _fields_ = [
-                ("NumberOfAssignedProcesses", ctypes.c_uint32),
-                ("NumberOfProcessIdsInList", ctypes.c_uint32),
-                ("ProcessIdList", ctypes.c_size_t * max_pids),
-            ]
+            class _PID_LIST(ctypes.Structure):
+                _fields_ = [
+                    ("NumberOfAssignedProcesses", ctypes.c_uint32),
+                    ("NumberOfProcessIdsInList", ctypes.c_uint32),
+                    ("ProcessIdList", ctypes.c_size_t * max_pids),
+                ]
 
-        buf = _PID_LIST()
-        ok = self.kernel32.QueryInformationJobObject(
-            job_handle,
-            JOB_OBJECT_BASIC_PROCESS_ID_LIST_CLASS,
-            ctypes.byref(buf),
-            ctypes.sizeof(buf),
-            None,
-        )
-        if not ok:
+            buf = _PID_LIST()
+            ok = self.kernel32.QueryInformationJobObject(
+                job_handle,
+                JOB_OBJECT_BASIC_PROCESS_ID_LIST_CLASS,
+                ctypes.byref(buf),
+                ctypes.sizeof(buf),
+                None,
+            )
+            if ok:
+                count = min(int(buf.NumberOfProcessIdsInList), max_pids)
+                return {int(buf.ProcessIdList[i]) for i in range(count) if buf.ProcessIdList[i]}
+            err = int(self.kernel32.GetLastError())
+            if err == ERROR_MORE_DATA and buf.NumberOfAssignedProcesses > max_pids:
+                max_pids = int(buf.NumberOfAssignedProcesses) + 32
+                continue
             return set()
-        count = min(int(buf.NumberOfProcessIdsInList), max_pids)
-        return {int(buf.ProcessIdList[i]) for i in range(count) if buf.ProcessIdList[i]}
+        return set()
+
+    def send_graceful_break(self, pid: int) -> bool:
+        """Attempt graceful CTRL_BREAK_EVENT so Windows workers can flush prompt caches before kill."""
+        ctrl_break = getattr(signal, "CTRL_BREAK_EVENT", None)
+        if ctrl_break is None:
+            return False
+        try:
+            os.kill(pid, ctrl_break)
+            return True
+        except Exception:
+            return False
 
     def terminate_job(self, job_handle: int, exit_code: int = 1) -> None:
         self.kernel32.TerminateJobObject(job_handle, exit_code)
@@ -195,8 +218,15 @@ class WindowsContainmentHandle:
     ) -> set[int]:
         pids = set(snapshotted_pids) if snapshotted_pids is not None else self.snapshot_pids()
         if self.process.poll() is None:
-            with contextlib.suppress(Exception):
-                self.process.terminate()
+            # Prefer graceful CTRL_BREAK_EVENT on Windows before falling back to hard termination
+            sent_graceful = False
+            send_fn = getattr(self.backend, "send_graceful_break", None)
+            if callable(send_fn):
+                with contextlib.suppress(Exception):
+                    sent_graceful = bool(send_fn(self.process.pid))
+            if not sent_graceful:
+                with contextlib.suppress(Exception):
+                    self.process.terminate()
             deadline = time.monotonic() + max(0.1, grace_s)
             while time.monotonic() < deadline:
                 if self.process.poll() is not None:
@@ -232,13 +262,23 @@ def spawn_windows_contained(
     ev_name = stop_event_name(slot_id, port)
     event_handle = backend.create_event(ev_name)
     try:
-        proc = subprocess.Popen(
-            argv,
-            env=env,
-            cwd=str(cwd) if cwd is not None else None,
-        )
+        popen_kwargs: dict[str, Any] = {
+            "env": env,
+            "cwd": str(cwd) if cwd is not None else None,
+        }
+        if os.name == "nt" and win32_backend is None:
+            # Create suspended + new process group so Job Object assignment is race-free
+            # and CTRL_BREAK_EVENT targets only this worker's group.
+            popen_kwargs["creationflags"] = CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED
+        proc = subprocess.Popen(argv, **popen_kwargs)
         proc_handle = int(getattr(proc, "_handle", proc.pid))
         backend.assign_process(job_handle, proc_handle)
+        if os.name == "nt" and win32_backend is None:
+            # Resume main thread after Job Object assignment completes
+            with contextlib.suppress(Exception):
+                import psutil
+
+                psutil.Process(proc.pid).resume()
     except Exception:
         backend.close_handle(event_handle)
         backend.close_handle(job_handle)

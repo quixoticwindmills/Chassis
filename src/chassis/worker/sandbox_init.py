@@ -47,9 +47,9 @@ async def _handle_uds_client(
     tcp_reader: asyncio.StreamReader | None = None
     tcp_writer: asyncio.StreamWriter | None = None
     try:
-        # Retry briefly if the engine just started listening on sandbox loopback
+        # Retry while slow-starting GPU inference engines initialize on sandbox loopback (~10s)
         last_exc: OSError | None = None
-        for _ in range(25):
+        for _ in range(250):
             try:
                 tcp_reader, tcp_writer = await asyncio.open_connection("127.0.0.1", inner_port)
                 last_exc = None
@@ -104,12 +104,21 @@ async def run_sandbox_init(uds_path: Path, inner_port: int, engine_argv: list[st
 
     uds_path.parent.mkdir(parents=True, exist_ok=True)
     with contextlib.suppress(OSError):
+        os.chmod(uds_path.parent, 0o700)
+    with contextlib.suppress(OSError):
         uds_path.unlink()
 
-    server = await asyncio.start_unix_server(
-        lambda r, w: _handle_uds_client(r, w, inner_port),
-        path=str(uds_path),
-    )
+    # Bind UDS with restrictive umask (0o077) + explicit chmod 0600 so no other local user can connect
+    prev_umask = os.umask(0o077)
+    try:
+        server = await asyncio.start_unix_server(
+            lambda r, w: _handle_uds_client(r, w, inner_port),
+            path=str(uds_path),
+        )
+        with contextlib.suppress(OSError):
+            os.chmod(uds_path, 0o600)
+    finally:
+        os.umask(prev_umask)
 
     child = subprocess.Popen(engine_argv, start_new_session=True)
     stop_event = asyncio.Event()

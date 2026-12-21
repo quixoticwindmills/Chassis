@@ -184,7 +184,7 @@ class FakeRouterState:
             return list(dict.fromkeys(ids))
 
 
-def _make_handler(state: FakeRouterState) -> type[BaseHTTPRequestHandler]:
+def _make_handler(state: FakeRouterState, stop_flag: threading.Event) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -252,9 +252,9 @@ def _make_handler(state: FakeRouterState) -> type[BaseHTTPRequestHandler]:
                     self.wfile.write(f"event: InFlightRequests\ndata: {inf}\n\n".encode())
                     self.wfile.flush()
 
-                    while True:
+                    while not stop_flag.is_set():
                         try:
-                            ev_type, ev_data = q.get(timeout=0.5)
+                            ev_type, ev_data = q.get(timeout=0.1)
                             frame = json.dumps({"type": ev_type, "data": ev_data})
                             self.wfile.write(f"event: {ev_type}\ndata: {frame}\n\n".encode())
                             self.wfile.flush()
@@ -429,10 +429,10 @@ def main() -> int:
 
     state = FakeRouterState(cfg_path)
     host, port_str = args.listen.rsplit(":", 1)
-    ThreadingHTTPServer.allow_reuse_address = True
-    server = ThreadingHTTPServer((host, int(port_str)), _make_handler(state))
-
     stop_flag = threading.Event()
+    ThreadingHTTPServer.allow_reuse_address = True
+    ThreadingHTTPServer.daemon_threads = True
+    server = ThreadingHTTPServer((host, int(port_str)), _make_handler(state, stop_flag))
     if args.watch_config:
 
         def _watcher() -> None:

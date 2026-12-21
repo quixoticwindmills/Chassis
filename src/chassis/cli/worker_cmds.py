@@ -40,8 +40,10 @@ def register_worker_commands(app: typer.Typer) -> None:
     def worker_stop_cmd(
         slot: Annotated[str, typer.Option("--slot", help="Slot ID to signal")],
         port: Annotated[int, typer.Option("--port", help="Port of the running worker")],
+        chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
     ) -> None:
         """Signal a Windows worker's named Win32 stop Event cleanly."""
+        _ = chassis_home
         signal_windows_worker_stop(slot, port)
 
     @app.command(

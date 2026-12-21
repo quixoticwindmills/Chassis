@@ -22,20 +22,25 @@ from chassis.core.workspace import Workspace
 from chassis.engines.base import EngineAdapter, LaunchSpec
 from chassis.engines.registry import build_default_registry
 from chassis.hardware.probe import probe_hardware
-from chassis.library.artifacts import inspect_gguf_artifact
+from chassis.library.artifacts import ArtifactRegistry, inspect_gguf_artifact
+from chassis.library.loras import LoraRegistry
 from chassis.worker.containment_linux import LinuxContainmentHandle, spawn_linux_contained
 from chassis.worker.containment_windows import WindowsContainmentHandle, spawn_windows_contained
 from chassis.worker.nvml_barrier import NvmlBarrierResult, wait_for_nvml_vram_release
 from chassis.worker.sandbox_linux import TcpToUdsBridge, build_bwrap_argv
 
 INNER_SANDBOX_PORT = 18080
+DEFAULT_SANDBOX_SHM_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB /dev/shm for multi-GPU IPC/NCCL
 
 _FORBIDDEN_EXTRA_ENV_KEYS = {
     "LD_PRELOAD",
     "LD_AUDIT",
+    "LD_LIBRARY_PATH",
+    "PYTHONPATH",
+    "PYTHONHOME",
+    "PYTHONSTARTUP",
     "BASH_ENV",
     "ENV",
-    "PYTHONSTARTUP",
     "HF_TOKEN",
     "HUGGING_FACE_HUB_TOKEN",
     "CHASSIS_ADMIN_TOKEN",
@@ -43,7 +48,7 @@ _FORBIDDEN_EXTRA_ENV_KEYS = {
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
 }
-_FORBIDDEN_SUFFIXES = ("_SECRET", "_TOKEN", "_API_KEY", "_PASSWORD")
+_FORBIDDEN_SUBSTRINGS = ("SECRET", "TOKEN", "API_KEY", "PASSWORD", "PASS", "COOKIE", "AUTH")
 
 
 class WorkerSpecFile(BaseModel):
@@ -71,7 +76,7 @@ def _is_allowed_extra_env_key(key: str) -> bool:
     upper = key.upper().strip()
     if not upper or upper in _FORBIDDEN_EXTRA_ENV_KEYS:
         return False
-    return not any(upper.endswith(suffix) for suffix in _FORBIDDEN_SUFFIXES)
+    return not any(sub in upper for sub in _FORBIDDEN_SUBSTRINGS)
 
 
 def resolve_cuda_visible_devices(
@@ -233,9 +238,15 @@ async def run_supervised_worker(
 
     if use_bwrap:
         sock_dir.mkdir(parents=True, exist_ok=True)
+        with contextlib.suppress(OSError):
+            os.chmod(sock_dir, 0o700)
         uds_path = sock_dir / "w.sock"
         bridge = TcpToUdsBridge(host_port=port, uds_path=uds_path)
         await bridge.start()
+        shm_bytes = min(
+            DEFAULT_SANDBOX_SHM_BYTES,
+            max(256 * 1024 * 1024, (hw.host_memory.ram_usable_mib // 4) * 1024 * 1024),
+        )
         spawn_argv = build_bwrap_argv(
             engine_argv=launch_spec.argv,
             inner_port=engine_listen_port,
@@ -243,6 +254,7 @@ async def run_supervised_worker(
             workspace=workspace,
             ro_bind_paths=launch_spec.ro_bind_paths,
             synth_dir=synth_dir if synth_dir.exists() else None,
+            shm_size_bytes=shm_bytes,
         )
 
     handle: LinuxContainmentHandle | WindowsContainmentHandle | None = None
@@ -285,6 +297,7 @@ async def run_supervised_worker(
                 port=port,
                 cwd=launch_spec.working_dir,
                 prefer_systemd=prefer_systemd,
+                env_dir=run_dir,
             )
             containment_mode = handle.mode
 
@@ -293,14 +306,18 @@ async def run_supervised_worker(
             if asyncio.iscoroutine(res):
                 await res
 
+        last_known_pids: set[int] = handle.snapshot_pids()
+        ticks = 0
         while True:
             rc = handle.poll()
             if rc is not None:
                 exit_code = int(rc)
+                # Merge any still-alive descendants with last known PIDs before running NVML barrier
+                snapshotted_pids = last_known_pids | handle.snapshot_pids()
                 break
             if stop_requested.is_set():
                 # Snapshot all descendant host PIDs BEFORE issuing termination signals
-                snapshotted_pids = handle.snapshot_pids()
+                snapshotted_pids = last_known_pids | handle.snapshot_pids()
                 await asyncio.to_thread(
                     handle.terminate_gracefully,
                     grace_s=grace_s,
@@ -308,9 +325,11 @@ async def run_supervised_worker(
                 )
                 exit_code = 0
                 break
+            ticks += 1
+            if ticks % 10 == 0:
+                last_known_pids |= handle.snapshot_pids()
             await asyncio.sleep(0.05)
 
-        # Even if the engine exited on its own, snapshot/check any lingering GPU PIDs
         if not snapshotted_pids:
             snapshotted_pids = {handle.pid}
 
@@ -322,6 +341,9 @@ async def run_supervised_worker(
             timeout_s=nvml_timeout_s,
             nvml_backend=nvml_backend,
         )
+        # Never return exit 0 to llama-swap if GPU VRAM was NOT released before timeout!
+        if nvml_result.timed_out or not nvml_result.released:
+            exit_code = 125
     finally:
         win_stop_thread_flag.set()
         for sig in installed_signals:
@@ -344,19 +366,21 @@ async def run_supervised_worker(
     )
 
 
-def _find_artifact_by_id(workspace: Workspace, artifact_id: str) -> ModelArtifact:
-    """Locate a model artifact by artifact_id in CHASSIS_HOME/data/models (basic M2 resolver)."""
-    # Direct path fallback if artifact_id is an existing path
+def _find_artifact_by_id(workspace: Workspace, store: ConfigStore, artifact_id: str) -> ModelArtifact:
+    """Resolve any supported model artifact across managed `data/models/` and zero-copy external roots."""
+    art_reg = ArtifactRegistry(workspace, store)
+    found = art_reg.get_artifact(artifact_id)
+    if found is not None:
+        return found
+    # Rescan once in case artifact was added after last index cache refresh
+    for art in art_reg.scan(compute_sha256=False):
+        if art.artifact_id == artifact_id or art.sha256 == artifact_id:
+            return art
+    # Direct path fallback if artifact_id is an existing GGUF file path
     candidate = Path(artifact_id)
-    if candidate.is_file():
+    if candidate.is_file() and candidate.suffix.lower() == ".gguf":
         return inspect_gguf_artifact(candidate, compute_sha256=False)
-
-    if workspace.models_dir.is_dir():
-        for gguf in sorted(workspace.models_dir.rglob("*.gguf")):
-            art = inspect_gguf_artifact(gguf, compute_sha256=True)
-            if art.artifact_id == artifact_id or art.sha256 == artifact_id:
-                return art
-    raise FileNotFoundError(f"Model artifact {artifact_id!r} not found in {workspace.models_dir}")
+    raise FileNotFoundError(f"Model artifact {artifact_id!r} not found across managed or external roots")
 
 
 async def run_worker_from_cli(
@@ -370,7 +394,13 @@ async def run_worker_from_cli(
     """Entrypoint executed by `chassis _worker --slot <id> --port <port>`."""
     workspace = Workspace(chassis_home)
     store = ConfigStore(workspace)
-    hw = store.load_hardware() or probe_hardware(store.load_settings())
+    settings = store.load_settings()
+    # Always prefer live hardware probe so GPU UUID -> integer ordinal mappings never go stale
+    hw = probe_hardware(settings)
+    if not hw.gpus:
+        cached_hw = store.load_hardware()
+        if cached_hw is not None:
+            hw = cached_hw
     registry = build_default_registry()
 
     if spec_file is not None:
@@ -396,7 +426,7 @@ async def run_worker_from_cli(
 
     lock = store.load_upstream_lock()
     binary_path = workspace.resolve_component_binary(lock, slot.engine_component)
-    artifact = _find_artifact_by_id(workspace, slot.artifact_id)
+    artifact = _find_artifact_by_id(workspace, store, slot.artifact_id)
     adapter = registry.get(slot.engine_component)
 
     template_path: Path | None = None
@@ -405,8 +435,13 @@ async def run_worker_from_cli(
         if tpl_candidate.is_file():
             template_path = tpl_candidate
 
+    lora_reg = LoraRegistry(workspace)
     lora_paths: dict[int, Path] = {}
     for loaded_lora in slot.runtime.loaded_loras:
+        rec = lora_reg.get_lora(loaded_lora.lora_id)
+        if rec is not None and Path(rec.path).exists():
+            lora_paths[loaded_lora.id] = Path(rec.path)
+            continue
         lora_candidate = workspace.loras_dir / f"{loaded_lora.lora_id}.gguf"
         if lora_candidate.is_file():
             lora_paths[loaded_lora.id] = lora_candidate

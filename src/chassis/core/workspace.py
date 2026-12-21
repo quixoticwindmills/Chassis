@@ -185,10 +185,24 @@ class Workspace:
         component: str,
         version: str | None = None,
     ) -> Path:
-        """Resolve an installed binary directly from upstream.lock.json without OS symlinks."""
+        """Resolve an installed binary directly from upstream.lock.json without OS symlinks.
+
+        Supports explicit `local_binary` overrides (e.g., custom local builds) when no specific
+        version override is requested; lockfile-managed versions remain strictly confined inside
+        `data/bin/pkg/`.
+        """
         comp = lock.components.get(component)
         if comp is None:
             raise WorkspaceError(f"Component '{component}' not found in upstream.lock.json")
+
+        if version is None and comp.local_binary:
+            local_path = Path(comp.local_binary).expanduser().resolve()
+            if not local_path.is_file():
+                raise WorkspaceError(
+                    f"Configured local_binary for '{component}' does not exist: {local_path}"
+                )
+            return local_path
+
         target_version = version or comp.active_version
         if not target_version:
             raise WorkspaceError(f"Component '{component}' has no active version")

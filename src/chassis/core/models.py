@@ -8,7 +8,10 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-_PCI_FULL_RE = re.compile(r"^(?:[0-9a-fA-F]{4,8}:)?([0-9a-fA-F]{2}):([0-9a-fA-F]{2})\.([0-9a-fA-F])$")
+_PCI_FULL_RE = re.compile(
+    r"^(?:([0-9a-fA-F]{4,8}):)?([0-9a-fA-F]{1,2}):([0-9a-fA-F]{1,2})\.([0-7])$"
+)
+_SLOT_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$")
 
 
 def utc_now_iso() -> str:
@@ -17,23 +20,15 @@ def utc_now_iso() -> str:
 
 
 def normalize_pci_bus_id(value: str | bytes) -> str:
-    """Normalize an NVIDIA/PCI bus ID to lowercase `0000:bb:dd.f` form."""
+    """Strictly validate and normalize a PCI bus ID to lowercase `0000:bb:dd.f` form."""
     raw = value.decode("utf-8", errors="ignore") if isinstance(value, bytes) else str(value)
-    raw = raw.strip().lower()
-    if ":" in raw:
-        parts = raw.split(":")
-        if len(parts) == 3:
-            domain, bus, dev_fn = parts
-            domain_norm = domain[-4:].zfill(4)
-            return f"{domain_norm}:{bus.zfill(2)}:{dev_fn}"
-        if len(parts) == 2:
-            bus, dev_fn = parts
-            return f"0000:{bus.zfill(2)}:{dev_fn}"
+    raw = raw.strip().rstrip("\x00")
     match = _PCI_FULL_RE.match(raw)
-    if match:
-        bus, dev, fn = match.groups()
-        return f"0000:{bus.lower()}:{dev.lower()}.{fn.lower()}"
-    return raw
+    if not match:
+        raise ValueError(f"Invalid PCI bus ID: {raw!r} (expected format 0000:bb:dd.f)")
+    domain, bus, dev, fn = match.groups()
+    domain_norm = (domain[-4:].zfill(4) if domain else "0000").lower()
+    return f"{domain_norm}:{bus.zfill(2).lower()}:{dev.zfill(2).lower()}.{fn.lower()}"
 
 
 # ---------------------------------------------------------------------------
@@ -215,6 +210,16 @@ class SlotConfig(BaseModel):
     schema_version: int = 1
     slot_id: str
     enabled: bool = True
+
+    @field_validator("slot_id")
+    @classmethod
+    def _validate_slot_id(cls, v: str) -> str:
+        val = v.strip()
+        if ".." in val or not _SLOT_ID_RE.match(val):
+            raise ValueError(
+                f"Invalid slot_id {v!r}: must match ^[a-zA-Z0-9][a-zA-Z0-9._:-]{{0,127}}$ with no '..'"
+            )
+        return val
     status: SlotStatus = "uncalibrated"
     artifact_id: str
     engine_component: str
@@ -261,6 +266,7 @@ class ComponentLock(BaseModel):
     requires: dict[str, Any] = Field(default_factory=dict)
     active_version: str | None = None
     previous_version: str | None = None
+    local_binary: str | None = None
     versions: dict[str, ComponentVersion] = Field(default_factory=dict)
 
 
@@ -281,7 +287,9 @@ class SettingsConfig(BaseModel):
     router_host: str = "127.0.0.1"
     router_port: int = 8080
     lan_enabled: bool = False
+    allowed_lan_hosts: list[str] = Field(default_factory=list)
     tailscale_enabled: bool = False
+    tailscale_hostname: str | None = None
     display_gpu_headroom_mib: int = Field(default=1024, ge=0)
     headless_gpu_headroom_mib: int = Field(default=256, ge=0)
     host_ram_reserve_mib: int = Field(default=4096, ge=0)
@@ -289,11 +297,8 @@ class SettingsConfig(BaseModel):
     egress_allowlist: list[str] = Field(
         default_factory=lambda: [
             "huggingface.co",
+            "*.huggingface.co",
             "*.hf.co",
-            "cdn-lfs.huggingface.co",
-            "cdn-lfs-us-1.huggingface.co",
-            "xethub.hf.co",
-            "cas-bridge.xethub.hf.co",
             "github.com",
             "api.github.com",
             "objects.githubusercontent.com",

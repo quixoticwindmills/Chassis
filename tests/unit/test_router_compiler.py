@@ -129,16 +129,20 @@ def test_compiler_setparams_non_duplication_profiles_and_auth(tmp_path: Path) ->
     # Parameterized VirtualAlias MUST NOT appear in aliases:
     assert "qwen4-35b:coding" not in m["aliases"]
     assert "qwen4-35b:coding" in m["filters"]["setParamsByID"]
-    assert m["filters"]["stripParams"] == "frequency_penalty, top_p"
+    # Slot-wide stripParams MUST NOT silently hoist alias-level strip_params onto the base slot!
+    assert m["filters"]["stripParams"] == "frequency_penalty"
+    assert any("strip_params" in w for w in compiled.warnings)
     assert m["capacities"] == {"gpu1": 22000, "ram": 8000}
     assert m["unloadTimeout"] == 15
     assert "cmdStop" not in m
 
-    # Windows compilation must emit cmdStop: chassis _worker-stop
+    # Windows compilation must emit cmdStop: chassis _worker-stop with --chassis-home
     compiled_win = compile_llama_swap_config(
         workspace=ws, hw=_hw(), slots=[slot], roles=roles, target_os="nt"
     )
-    assert "_worker-stop" in compiled_win.config["models"]["qwen4-35b-gpu1"]["cmdStop"]
+    win_stop = compiled_win.config["models"]["qwen4-35b-gpu1"]["cmdStop"]
+    assert "_worker-stop" in win_stop
+    assert "--chassis-home" in win_stop
 
     # Eval Mode sets ttl: 0
     roles.active_mode = "eval_mode"

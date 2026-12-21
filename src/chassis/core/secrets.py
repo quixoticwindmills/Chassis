@@ -3,9 +3,7 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import secrets as py_secrets
-import shutil
 from pathlib import Path
 from typing import Any
 
@@ -46,7 +44,20 @@ class SecretsStore:
             key = key.strip()
             val = val.strip()
             if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
+                quote = val[0]
                 val = val[1:-1]
+                if quote == '"':
+                    # Unescape sequences written by save_env() in a single pass
+                    out_chars: list[str] = []
+                    i = 0
+                    while i < len(val):
+                        if val[i] == "\\" and i + 1 < len(val) and val[i + 1] in {'"', "\\"}:
+                            out_chars.append(val[i + 1])
+                            i += 2
+                        else:
+                            out_chars.append(val[i])
+                            i += 1
+                    val = "".join(out_chars)
             result[key] = val
         return result
 
@@ -117,14 +128,13 @@ class SecretsStore:
         return hashed in self.load_auth_keys()
 
     def backup_auth_yaml(self, backup_name: str = "auth.yaml.lease.bak") -> Path | None:
-        """Copy current auth.yaml (if present) to a chmod-0600 backup file."""
+        """Atomically copy current auth.yaml (if present) to a chmod-0600 backup file."""
         src = self.workspace.auth_yaml
         if not src.exists():
             return None
         dst = self.workspace.config_dir / backup_name
-        shutil.copy2(src, dst)
-        if os.name == "posix":
-            os.chmod(dst, 0o600)
+        content = src.read_text(encoding="utf-8")
+        atomic_write_text(dst, content, mode=0o600)
         return dst
 
     def restore_auth_yaml(self, backup_path: str | Path) -> bool:

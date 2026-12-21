@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import shlex
+import shutil
 import subprocess
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -64,13 +66,27 @@ def _quote_cmd(parts: list[str], *, target_os: str) -> str:
     return " ".join(shlex.quote(p) for p in parts)
 
 
+def _resolve_chassis_cmd_prefix(chassis_executable: str | None) -> list[str]:
+    """Resolve an absolute `chassis` command prefix so minimal systemd PATH never fails."""
+    if chassis_executable is not None:
+        return [chassis_executable]
+    found = shutil.which("chassis")
+    if found:
+        return [str(Path(found).resolve())]
+    return [sys.executable, "-m", "chassis.cli.main"]
+
+
 def _validate_global_identifier_uniqueness(
     slots: list[SlotConfig],
     roles: RolesConfig,
+    extra_models: dict[str, dict[str, Any]] | None = None,
 ) -> None:
-    """Enforce strict global uniqueness across slot_id ∪ alias_id ∪ role_id."""
+    """Enforce strict global uniqueness across slot_id ∪ alias_id ∪ role_id ∪ extra_models,
+    and verify every RoleAlias target resolves to an enabled slot, alias, or plugin model.
+    """
     owners: dict[str, str] = {}
     collisions: list[str] = []
+    valid_targets: set[str] = set()
 
     def _claim(identifier: str, owner: str) -> None:
         existing = owners.get(identifier)
@@ -83,13 +99,19 @@ def _validate_global_identifier_uniqueness(
         if not slot.enabled or slot.status == "disabled":
             continue
         _claim(slot.slot_id, f"slot:{slot.slot_id}")
+        valid_targets.add(slot.slot_id)
         for va in slot.virtual_aliases:
             _claim(va.alias_id, f"alias:{slot.slot_id}:{va.alias_id}")
+            valid_targets.add(va.alias_id)
 
+    if extra_models:
+        for model_id in extra_models:
+            _claim(model_id, f"plugin_model:{model_id}")
+            valid_targets.add(model_id)
+
+    dangling: list[str] = []
     for mode_id, mode in roles.modes.items():
-        for role_id in mode.roles:
-            # The same role_id across different modes is expected (modes rebind the same roles);
-            # collisions are against slots or virtual aliases!
+        for role_id, target_id in mode.roles.items():
             existing = owners.get(role_id)
             if existing is not None and not existing.startswith("role:"):
                 collisions.append(
@@ -97,11 +119,17 @@ def _validate_global_identifier_uniqueness(
                 )
             else:
                 owners[role_id] = f"role:{role_id}"
+            if target_id not in valid_targets:
+                dangling.append(f"mode {mode_id!r} role {role_id!r} -> unknown target {target_id!r}")
 
     if collisions:
         raise RouterCompileError(
-            "Global identifier collision across slot_id / alias_id / role_id: "
+            "Global identifier collision across slot_id / alias_id / role_id / plugin models: "
             + "; ".join(collisions)
+        )
+    if dangling:
+        raise RouterCompileError(
+            "Dangling RoleAlias target(s): " + "; ".join(dangling)
         )
 
 
@@ -176,7 +204,7 @@ def compile_llama_swap_config(
     artifacts_by_id: dict[str, ModelArtifact] | None = None,
     fallback_estimates: dict[str, dict[str, int]] | None = None,
     extra_models: dict[str, dict[str, Any]] | None = None,
-    chassis_executable: str = "chassis",
+    chassis_executable: str | None = None,
     target_os: str | None = None,
     auth_enabled: bool | None = None,
 ) -> CompiledRouterConfig:
@@ -185,8 +213,9 @@ def compile_llama_swap_config(
     reg = registry or build_default_registry()
     os_kind = target_os or os.name
     warnings: list[str] = []
+    cmd_prefix = _resolve_chassis_cmd_prefix(chassis_executable)
 
-    _validate_global_identifier_uniqueness(slots, roles)
+    _validate_global_identifier_uniqueness(slots, roles, extra_models=extra_models)
     pools = _compute_capacity_pools(hw)
 
     active_mode = roles.modes.get(roles.active_mode)
@@ -201,7 +230,7 @@ def compile_llama_swap_config(
 
         adapter = reg.get(slot.engine_component)
         cmd_parts = [
-            chassis_executable,
+            *cmd_prefix,
             "_worker",
             "--slot",
             slot.slot_id,
@@ -227,12 +256,14 @@ def compile_llama_swap_config(
 
         if os_kind == "nt":
             stop_parts = [
-                chassis_executable,
+                *cmd_prefix,
                 "_worker-stop",
                 "--slot",
                 slot.slot_id,
                 "--port",
                 "${PORT}",
+                "--chassis-home",
+                str(workspace.root),
             ]
             model_entry["cmdStop"] = _quote_cmd(stop_parts, target_os=os_kind)
 
@@ -244,13 +275,18 @@ def compile_llama_swap_config(
         # VirtualAlias compilation:
         # - Parameterized entries compile EXCLUSIVELY into filters.setParamsByID (never duplicated in aliases:)
         # - Parameterless entries compile into aliases:
+        # - Slot-level `strip_params` compiles to filters.stripParams; alias-level strip_params are NOT
+        #   hoisted onto the base slot (which would strip params from sibling aliases).
         plain_aliases: list[str] = []
         set_params_by_id: dict[str, dict[str, Any]] = {}
-        strip_params: list[str] = list(slot.runtime.strip_params)
+        slot_strip_params: list[str] = list(slot.runtime.strip_params)
 
         for va in slot.virtual_aliases:
             if va.strip_params:
-                strip_params.extend(va.strip_params)
+                warnings.append(
+                    f"VirtualAlias {va.alias_id!r} specifies strip_params={va.strip_params}, "
+                    "but llama-swap filters.stripParams is slot-scoped; set strip_params on slot.runtime instead."
+                )
             if va.is_parameterized:
                 set_params_by_id[va.alias_id] = dict(va.set_params)
             else:
@@ -262,7 +298,7 @@ def compile_llama_swap_config(
         filters: dict[str, Any] = {}
         if set_params_by_id:
             filters["setParamsByID"] = set_params_by_id
-        dedup_strip = list(dict.fromkeys(p.strip() for p in strip_params if p.strip()))
+        dedup_strip = list(dict.fromkeys(p.strip() for p in slot_strip_params if p.strip()))
         if dedup_strip:
             filters["stripParams"] = ", ".join(dedup_strip)
         if filters:
