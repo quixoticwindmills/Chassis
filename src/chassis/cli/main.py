@@ -18,6 +18,13 @@ from chassis.bench.matrix import (
     export_matrix_tsv,
     query_local_matrix_rows,
 )
+from chassis.cli.wizard.app import (
+    ChassisWizardApp,
+    run_non_interactive_wizard,
+    run_plain_wizard,
+    should_use_plain_mode,
+)
+from chassis.cli.wizard.state import WizardConfig, load_wizard_config_yaml
 from chassis.cli.worker_cmds import register_worker_commands
 from chassis.core.config_store import ConfigStore
 from chassis.core.recovery import RecoveryJournalManager
@@ -69,6 +76,61 @@ def main() -> None:
 def version() -> None:
     """Print the Chassis version."""
     typer.echo(f"chassis {__version__}")
+
+
+@app.command()
+def init(
+    chassis_home: Annotated[Path | None, typer.Option("--chassis-home", help="Target CHASSIS_HOME directory")] = None,
+    no_anim: Annotated[bool, typer.Option("--no-anim", help="Disable terminal frame animations")] = False,
+    plain: Annotated[bool, typer.Option("--plain", help="Plain text mode (auto-enabled on NO_COLOR or non-TTY)")] = False,
+    non_interactive: Annotated[
+        bool,
+        typer.Option("--non-interactive", help="Run headless using --config YAML or defaults"),
+    ] = False,
+    config: Annotated[Path | None, typer.Option("--config", help="YAML config file for headless init")] = None,
+) -> None:
+    """Run the guided hardware-adaptive Chassis setup wizard."""
+    if non_interactive:
+        summary = run_non_interactive_wizard(config, chassis_home=chassis_home)
+        typer.echo(json.dumps(summary.model_dump(mode="json"), indent=2))
+        return
+
+    initial_cfg = load_wizard_config_yaml(config) if config is not None else WizardConfig()
+    if chassis_home is not None:
+        initial_cfg.chassis_home = str(chassis_home)
+
+    if should_use_plain_mode(plain_flag=plain):
+        _summary, text = run_plain_wizard(initial_cfg)
+        typer.echo(text, nl=False)
+        return
+
+    wizard = ChassisWizardApp(initial_config=initial_cfg, no_anim=no_anim)
+    result = wizard.run()
+    if result is not None:
+        typer.echo(f"Chassis initialized at {result.chassis_home} ({result.gpu_count} GPU(s)).")
+
+
+@app.command()
+def gui(
+    host: Annotated[str | None, typer.Option("--host")] = None,
+    port: Annotated[int | None, typer.Option("--port")] = None,
+    chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
+    no_browser: Annotated[bool, typer.Option("--no-browser", help="Do not launch system web browser")] = False,
+) -> None:
+    """Launch the Chassis control plane and open the lightweight Web SPA."""
+    import webbrowser
+
+    ws = Workspace(chassis_home)
+    ws.ensure_layout()
+    settings = ConfigStore(ws).load_settings()
+    bind_host = host or settings.daemon_host
+    bind_port = port or settings.daemon_port
+    url = f"http://{bind_host}:{bind_port}"
+    typer.echo(f"Chassis Web UI listening at {url}")
+    if not no_browser:
+        webbrowser.open(url)
+    fastapi_app = create_app(workspace=ws)
+    uvicorn.run(fastapi_app, host=bind_host, port=bind_port, log_level="info")
 
 
 @app.command()
