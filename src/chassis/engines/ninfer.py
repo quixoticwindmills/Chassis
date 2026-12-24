@@ -85,6 +85,18 @@ class NInferAdapter:
         if kv_dtype == "q8_0":
             kv_dtype = "int8"
 
+        mmproj = (slot.runtime.mmproj_path or artifact.mmproj_path) if slot.runtime.enable_vision else None
+        reasoning = (slot.reasoning_mode or "").strip().lower()
+        features: dict[str, Any] = {
+            "vision": bool(mmproj),
+            "preserve_thinking": bool(overrides.get("preserve_thinking", True)),
+        }
+        if reasoning == "off":
+            features["enable_thinking"] = False
+        elif reasoning in {"low", "medium", "high"}:
+            features["enable_thinking"] = True
+            features["reasoning_effort"] = reasoning
+
         sections: dict[str, dict[str, Any]] = {
             "server": {
                 "host": "127.0.0.1",
@@ -96,6 +108,7 @@ class NInferAdapter:
                 "path": str(Path(artifact.path).resolve()),
                 "model_id": slot.slot_id,
                 "chat_template_file": str(template_path.resolve()) if template_path else None,
+                "mmproj_path": str(Path(mmproj).resolve()) if mmproj else None,
             },
             "engine": {
                 "max_context": int(slot.runtime.n_ctx),
@@ -106,11 +119,16 @@ class NInferAdapter:
                 "cuda_graph_decode": bool(overrides.get("cuda_graph_decode", True)),
                 "shared_prefix_cache": bool(overrides.get("shared_prefix_cache", True)),
             },
-            "features": {
-                "vision": bool(artifact.mmproj_path),
-                "preserve_thinking": bool(overrides.get("preserve_thinking", True)),
-            },
+            "features": features,
         }
+
+        sampler_cfg = {
+            k: v
+            for k, v in slot.sampler.model_dump(mode="json").items()
+            if v is not None
+        }
+        if sampler_cfg:
+            sections["sampling"] = sampler_cfg
 
         if spec_backend := overrides.get("speculative_backend"):
             sections["speculative"] = {
@@ -150,6 +168,9 @@ class NInferAdapter:
             str(binary_path.parent.resolve()),
             str(Path(artifact.path).resolve()),
         ]
+        mmproj = (slot.runtime.mmproj_path or artifact.mmproj_path) if slot.runtime.enable_vision else None
+        if mmproj:
+            ro_binds.append(str(Path(mmproj).resolve()))
         if artifact.drafter_path:
             ro_binds.append(str(Path(artifact.drafter_path).resolve()))
         if template_path is not None:

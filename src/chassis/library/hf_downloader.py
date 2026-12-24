@@ -30,20 +30,35 @@ class DownloadResult:
     xet_enabled: bool
 
 
-def load_starter_models(*, max_vram_mib: int | None = None, max_ram_mib: int | None = None) -> list[dict[str, Any]]:
-    """Load the versioned VRAM-tiered starter_models.json catalog, optionally filtered by hardware."""
+def load_starter_models(
+    *,
+    max_vram_mib: int | None = None,
+    max_ram_mib: int | None = None,
+    selected_engines: list[str] | None = None,
+    include_upcoming: bool = True,
+) -> list[dict[str, Any]]:
+    """Load the versioned VRAM-tiered starter_models.json catalog, optionally filtered by hardware/engines."""
     data = read_json(STARTER_MODELS_PATH)
     models: list[dict[str, Any]] = list(data.get("models", []))
-    if max_vram_mib is None:
-        return models
+    engine_set = set(selected_engines) if selected_engines else None
+
     filtered: list[dict[str, Any]] = []
     for entry in models:
-        min_vram = int(entry.get("min_vram_mib", 0))
-        min_ram = int(entry.get("min_ram_mib", 0))
-        fits_vram = min_vram <= max_vram_mib
-        fits_ram = True if max_ram_mib is None else min_ram <= max_ram_mib
-        if fits_vram and fits_ram:
-            filtered.append(entry)
+        if not include_upcoming and not str(entry.get("hf_repo") or "").strip():
+            continue
+        if max_vram_mib is not None:
+            min_vram = int(entry.get("min_vram_mib", 0))
+            if min_vram > max_vram_mib:
+                continue
+        if max_ram_mib is not None:
+            min_ram = int(entry.get("min_ram_mib", 0))
+            if min_ram > max_ram_mib:
+                continue
+        if engine_set is not None:
+            rec_engines = entry.get("recommended_engines") or []
+            if rec_engines and not (engine_set & set(rec_engines)):
+                continue
+        filtered.append(entry)
     return filtered
 
 

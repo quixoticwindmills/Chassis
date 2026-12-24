@@ -429,6 +429,23 @@ async def run_worker_from_cli(
     artifact = _find_artifact_by_id(workspace, store, slot.artifact_id)
     adapter = registry.get(slot.engine_component)
 
+    # Resolve family-level mmproj/vision companion if artifact didn't auto-detect a sibling mmproj
+    if slot.runtime.enable_vision and not slot.runtime.mmproj_path and not artifact.mmproj_path:
+        families_cfg = store.load_model_families()
+        for fam in families_cfg.families:
+            if artifact.artifact_id in fam.artifact_ids:
+                resolved_mmproj = fam.default_mmproj_path
+                if not resolved_mmproj:
+                    for comp in fam.companions:
+                        if comp.kind in {"mmproj", "vision"} and (
+                            not comp.variant_ids or artifact.artifact_id in comp.variant_ids
+                        ):
+                            resolved_mmproj = comp.path
+                            break
+                if resolved_mmproj:
+                    artifact = artifact.model_copy(update={"mmproj_path": resolved_mmproj})
+                break
+
     template_path: Path | None = None
     if slot.runtime.chat_template_id:
         tpl_candidate = workspace.templates_dir / f"{slot.runtime.chat_template_id}.jinja"

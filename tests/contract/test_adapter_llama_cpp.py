@@ -239,3 +239,177 @@ def test_llamampere_hardware_predicate_and_specific_flags(tmp_path: Path) -> Non
     assert "--spec-type" in spec.argv and "draft-mtp" in spec.argv
     # Aggressive KV cache sjkvarn2 must be surfaced in active quality_shortcuts
     assert "kv_quant:sjkvarn3/sjkvarn2" in adapter.active_quality_shortcuts(slot)
+
+
+def test_llamampere_v0924_flags_and_nemochonk_muse_glimmer_families(tmp_path: Path) -> None:
+    from chassis.bench.estimator import estimate_memory_footprint, kv_bits_for_quant
+    from chassis.daemon.routes.system import _infer_family_name
+
+    # 1. llamAmpere v0.9.2.4 adaptive MTP, agent failure-loop guard, packed KQ mask, sjkvarn4
+    assert kv_bits_for_quant("sjkvarn4") == 4.3
+
+    hw_ampere = _hw([_gpu(0, 8, 6, "0000:09:00.0", "GPU-3090")])
+    adapter = LlamAmpereAdapter()
+
+    # 2. NemoChonk (Mistral 5): 80-layer hybrid GDP linear-attention (>64 scalar array) + UD-Q4_K_XL quant
+    nemo_dir = tmp_path / "nemochonk"
+    nemo_dir.mkdir()
+    per_layer_kv = [4 if i % 4 == 0 else 0 for i in range(80)]  # 20 attention layers, 60 linear layers
+    nemo_gguf = write_synthetic_gguf(
+        nemo_dir / "NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL.gguf",
+        {
+            "general.architecture": "nemochonk",
+            "general.name": "NemoChonk-Nano-95B-A7B-Preview",
+            "nemochonk.block_count": 80,
+            "nemochonk.attention.head_count": 32,
+            "nemochonk.attention.head_count_kv": per_layer_kv,
+            "nemochonk.attention.key_length": 128,
+            "nemochonk.attention.value_length": 128,
+            "nemochonk.context_length": 1048576,
+            "nemochonk.expert_count": 512,
+            "nemochonk.expert_used_count": 10,
+        },
+    )
+    write_synthetic_gguf(nemo_dir / "NemoChonk-Nano-mmproj-BF16.gguf", {"general.architecture": "clip"})
+    nemo_art = inspect_gguf_artifact(nemo_gguf, compute_sha256=False)
+    assert nemo_art.arch == "nemochonk"
+    assert nemo_art.quant == "UD-Q4_K_XL"
+    assert nemo_art.n_layer == 80
+    assert nemo_art.n_head_kv == 4
+    assert nemo_art.metadata["attention_layer_count"] == 20
+    assert _infer_family_name(nemo_art) == "NemoChonk Nano 95B-A7B"
+
+    nemo_slot = SlotConfig(
+        slot_id="nemochonk-nano",
+        artifact_id=nemo_art.artifact_id,
+        engine_component="llama.cpp:llamAmpere",
+        placement=SlotPlacement(
+            gpus=[SlotGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid="GPU-3090")],
+            offload_strategy="moe_ram_offload",
+        ),
+        runtime=SlotRuntime(
+            n_ctx=131072,
+            kv_quant=KvQuant(k="sjkvarn4", v="sjkvarn4"),
+            engine_config_overrides={
+                "spec_type": "draft-mtp-adaptive",
+                "spec_draft_n_min_adaptive": 3,
+                "spec_draft_n_max": 5,
+                "spec_draft_window": 4096,
+                "agent_loop_warn": 3,
+                "agent_loop_block": 6,
+                "kq_mask_packed": True,
+            },
+        ),
+    )
+    spec = adapter.build_launch_spec(
+        slot=nemo_slot,
+        artifact=nemo_art,
+        binary_path=tmp_path / "llama-server",
+        port=18082,
+        hw=hw_ampere,
+        synth_dir=tmp_path / "synth",
+        template_path=None,
+        lora_paths={},
+    )
+    assert "--spec-draft-n-min-adaptive" in spec.argv and "3" in spec.argv
+    assert "--spec-draft-window" in spec.argv and "4096" in spec.argv
+    assert "--agent-loop-warn" in spec.argv and "--agent-loop-block" in spec.argv
+    assert spec.env_overrides.get("LLAMA_KQ_MASK_PACKED") == "1"
+    assert "--sjkvarn-body-type" in spec.argv
+
+    # 3. Muse Glimmer 1.5 30B: 32:2 GQA + 3:1 sliding-window attention + perception encoder companion
+    glimmer_dir = tmp_path / "glimmer"
+    glimmer_dir.mkdir()
+    glimmer_gguf = write_synthetic_gguf(
+        glimmer_dir / "Muse-Glimmer-1.5-30B-Q4_K_M.gguf",
+        {
+            "general.architecture": "muse-glimmer",
+            "general.name": "Muse-Glimmer-1.5-30B",
+            "muse-glimmer.block_count": 64,
+            "muse-glimmer.attention.head_count": 32,
+            "muse-glimmer.attention.head_count_kv": 2,
+            "muse-glimmer.attention.key_length": 128,
+            "muse-glimmer.attention.value_length": 128,
+            "muse-glimmer.attention.sliding_window": 2048,
+            "muse-glimmer.context_length": 1048576,
+        },
+    )
+    perception_path = write_synthetic_gguf(
+        glimmer_dir / "Muse-Glimmer-1.5-perception-F16.gguf",
+        {"general.architecture": "clip"},
+    )
+    glimmer_art = inspect_gguf_artifact(glimmer_gguf, compute_sha256=False)
+    assert glimmer_art.arch == "muse-glimmer"
+    assert glimmer_art.n_head_kv == 2
+    assert glimmer_art.metadata["sliding_window"] == 2048
+    assert glimmer_art.mmproj_path == str(perception_path.resolve())
+    assert _infer_family_name(glimmer_art) == "Muse Glimmer 1.5 30B"
+
+    # SWA 3:1 scaling keeps 128K KV cache dramatically smaller than full-attention 64-layer model
+    est_glimmer = estimate_memory_footprint(
+        artifact=glimmer_art,
+        n_ctx=131072,
+        kv_quant=KvQuant(k="q8_0", v="q8_0"),
+    )
+    full_attn_clone = glimmer_art.model_copy(update={"arch": "llama"})
+    est_full = estimate_memory_footprint(
+        artifact=full_attn_clone,
+        n_ctx=131072,
+        kv_quant=KvQuant(k="q8_0", v="q8_0"),
+    )
+    assert est_glimmer.kv_cache_mib < est_full.kv_cache_mib * 0.35
+
+
+def test_llamampere_v093_flags_and_quality_shortcuts(tmp_path: Path) -> None:
+    hw_ampere = _hw([_gpu(0, 8, 6, "0000:09:00.0", "GPU-3090")])
+    adapter = LlamAmpereAdapter()
+    gguf = write_synthetic_gguf(tmp_path / "glimmer.gguf", {"general.architecture": "muse-glimmer"})
+    art = inspect_gguf_artifact(gguf, compute_sha256=False)
+
+    slot = SlotConfig(
+        slot_id="glimmer-v093",
+        artifact_id=art.artifact_id,
+        engine_component="llama.cpp:llamAmpere",
+        placement=SlotPlacement(
+            gpus=[SlotGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid="GPU-3090")],
+            offload_strategy="moe_ram_offload",
+        ),
+        runtime=SlotRuntime(
+            n_ctx=98304,
+            kv_quant=KvQuant(k="f16", v="f16"),
+            engine_config_overrides={
+                "embd_gpu": True,
+                "draft_temp_scale": 0.85,
+                "moe_cache_prior": 0.12,
+                "moe_cache_prior_code_dyn": True,
+                "moe_cache_prior_code_prot_low": 0,
+                "moe_cache_prior_code_prot_high": 4,
+                "moe_cache_prior_code_scale": 0.5,
+                "moe_cache_prior_layer_scale": "0-15:0.5,16-47:1.0",
+                "moe_cache_prior_margin_tau": 0.15,
+                "ink_kv44": True,
+            },
+        ),
+    )
+
+    spec = adapter.build_launch_spec(
+        slot=slot,
+        artifact=art,
+        binary_path=tmp_path / "llama-server",
+        port=18083,
+        hw=hw_ampere,
+        synth_dir=tmp_path / "synth",
+        template_path=None,
+        lora_paths={},
+    )
+    assert "--embd-gpu" in spec.argv
+    assert "--draft-temp-scale" in spec.argv and "0.85" in spec.argv
+    assert "--moe-cache-prior" in spec.argv and "0.12" in spec.argv
+    assert "--moe-cache-prior-code-dyn" in spec.argv
+    assert "--moe-cache-prior-code-prot-low" in spec.argv and "0" in spec.argv
+    assert "--moe-cache-prior-code-prot-high" in spec.argv and "4" in spec.argv
+    assert "--moe-cache-prior-code-scale" in spec.argv and "0.5" in spec.argv
+    assert "--moe-cache-prior-layer-scale" in spec.argv and "0-15:0.5,16-47:1.0" in spec.argv
+    assert "--moe-cache-prior-margin-tau" in spec.argv and "0.15" in spec.argv
+    assert spec.env_overrides.get("LLAMA_INK_KV44") == "1"
+    assert "moe_cache_prior" in adapter.active_quality_shortcuts(slot)

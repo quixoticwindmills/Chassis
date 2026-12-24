@@ -193,6 +193,26 @@ def _resolve_slot_capacities(
     return lock_caps
 
 
+def _filter_api_exposed_roles(roles: RolesConfig, settings: SettingsConfig) -> RolesConfig:
+    """Exclude UI-only organization categories (`api_exposed=False`) from llama-swap profiles."""
+    hidden_role_ids = {r.id for r in settings.role_definitions if not r.api_exposed}
+    if not hidden_role_ids or not roles.modes:
+        return roles
+    filtered_modes = {
+        mode_id: mode.model_copy(
+            update={
+                "roles": {
+                    role_id: target_id
+                    for role_id, target_id in mode.roles.items()
+                    if role_id not in hidden_role_ids
+                }
+            }
+        )
+        for mode_id, mode in roles.modes.items()
+    }
+    return roles.model_copy(update={"modes": filtered_modes})
+
+
 def compile_llama_swap_config(
     *,
     workspace: Workspace,
@@ -209,16 +229,17 @@ def compile_llama_swap_config(
     auth_enabled: bool | None = None,
 ) -> CompiledRouterConfig:
     """Compile Chassis slots, VirtualAliases, and RoleAlias modes into llama-swap YAML."""
-    _ = settings or SettingsConfig()
+    effective_settings = settings or SettingsConfig()
+    effective_roles = _filter_api_exposed_roles(roles, effective_settings)
     reg = registry or build_default_registry()
     os_kind = target_os or os.name
     warnings: list[str] = []
     cmd_prefix = _resolve_chassis_cmd_prefix(chassis_executable)
 
-    _validate_global_identifier_uniqueness(slots, roles, extra_models=extra_models)
+    _validate_global_identifier_uniqueness(slots, effective_roles, extra_models=extra_models)
     pools = _compute_capacity_pools(hw)
 
-    active_mode = roles.modes.get(roles.active_mode)
+    active_mode = effective_roles.modes.get(effective_roles.active_mode)
     disable_ttl = bool(active_mode.disable_ttl_eviction) if active_mode else False
 
     models_section: dict[str, dict[str, Any]] = {}
@@ -245,7 +266,7 @@ def compile_llama_swap_config(
             "checkEndpoint": adapter.check_endpoint,
             "ttl": 0 if disable_ttl else int(slot.scheduling.ttl_seconds),
             "unloadTimeout": 15,
-            "evictCost": int(slot.scheduling.evict_cost),
+            "evict_cost": int(slot.scheduling.evict_cost),
             "capacities": _resolve_slot_capacities(
                 slot,
                 pools,
@@ -253,6 +274,8 @@ def compile_llama_swap_config(
                 warnings=warnings,
             ),
         }
+        if slot.display_name:
+            model_entry["name"] = slot.display_name
 
         if os_kind == "nt":
             stop_parts = [
@@ -322,7 +345,9 @@ def compile_llama_swap_config(
             "router": {
                 "use": "capacity",
                 "settings": {
-                    "capacity": pools,
+                    "capacity": {
+                        "pools": pools,
+                    },
                 },
             }
         },
@@ -333,13 +358,15 @@ def compile_llama_swap_config(
         config["auth"] = [
             {
                 "use": "authFile",
-                "file": str(workspace.auth_yaml.resolve()),
+                "settings": {
+                    "path": str(workspace.auth_yaml.resolve()),
+                },
             }
         ]
 
-    if roles.modes:
+    if effective_roles.modes:
         profiles_section: dict[str, Any] = {}
-        for mode_id, mode in roles.modes.items():
+        for mode_id, mode in effective_roles.modes.items():
             profiles_section[mode_id] = {
                 "pins": dict(mode.roles),
             }
@@ -348,8 +375,8 @@ def compile_llama_swap_config(
     on_startup: dict[str, Any] = {}
     if preload_slots:
         on_startup["preload"] = preload_slots
-    if roles.active_mode and roles.active_mode in roles.modes:
-        on_startup["profile"] = roles.active_mode
+    if effective_roles.active_mode and effective_roles.active_mode in effective_roles.modes:
+        on_startup["profile"] = effective_roles.active_mode
     if on_startup:
         config["hooks"] = {"on_startup": on_startup}
 

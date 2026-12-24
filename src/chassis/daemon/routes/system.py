@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import asdict
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -12,6 +14,8 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from chassis.core.models import (
+    CompanionAsset,
+    CompanionKind,
     ModelArtifact,
     ModelFamiliesConfig,
     ModelFamilyRecord,
@@ -29,18 +33,37 @@ def _slugify_family_name(name: str) -> str:
 
 
 def _infer_family_name(artifact: ModelArtifact) -> str:
-    """Derive a clean human-readable ModelFamily name from artifact metadata or filename."""
+    """Derive a clean human-readable ModelFamily name from artifact metadata, arch, or filename."""
     base = artifact.metadata.get("base_model") or artifact.metadata.get("general.name")
-    if isinstance(base, str) and base.strip():
-        return base.strip().split("/")[-1]
-    stem = re.sub(r"\.(gguf|basalt|ninfer)$", "", artifact.name, flags=re.IGNORECASE)
-    # Strip trailing quantization tags like -Q6_K, -Q4_K_M, -NVFP4, -EXL3-4.5bpw
+    raw_name = base.strip().split("/")[-1] if isinstance(base, str) and base.strip() else artifact.name
+
+    # Strip file extensions, shard suffixes, and trailing quantization tags (including Unsloth UD-* quants)
+    stem = re.sub(r"\.(gguf|basalt|ninfer)$", "", raw_name, flags=re.IGNORECASE)
+    stem = re.sub(r"-\d{5}-of-\d{5}$", "", stem, flags=re.IGNORECASE)
     cleaned = re.sub(
-        r"[-_](?:i?q\d(?:_[0-9a-z]+)*|f16|bf16|fp8|nvfp4|exl3(?:[-_][0-9.]+bpw)?|int[48])$",
+        r"[-_](?:(?:ud[-_])?(?:i?q\d(?:_[0-9a-z]+)*|f16|bf16|fp8|nvfp4|mxfp4|exl3(?:[-_][0-9.]+bpw)?|int[48]|tq[12]_0)|gguf)$",
         "",
         stem,
         flags=re.IGNORECASE,
     )
+    cleaned = re.sub(r"[-_]gguf$", "", cleaned, flags=re.IGNORECASE)
+    lower = cleaned.lower()
+    arch = (artifact.arch or "").lower()
+
+    # Canonical family normalization for NemoChonk (Mistral 5) and Muse Glimmer (Meta)
+    if arch == "nemochonk" or "nemochonk" in lower:
+        if "flash" in lower or "422b" in lower:
+            return "NemoChonk Flash 422B-A24B"
+        if "nano" in lower or "95b" in lower:
+            return "NemoChonk Nano 95B-A7B"
+        return "NemoChonk"
+    if arch in {"muse-glimmer", "muse-spark"} or "muse-glimmer" in lower or "muse_glimmer" in lower or "glimmer" in lower:
+        if "1.5" in lower:
+            return "Muse Glimmer 1.5 30B"
+        if "spark" in lower or arch == "muse-spark":
+            return "Muse Spark"
+        return "Muse Glimmer 30B"
+
     return cleaned.replace("_", " ").strip() or stem
 
 
@@ -83,12 +106,68 @@ def resolve_families_with_artifacts(
     all_families = [*families, *inferred_groups.values()]
     output: list[dict[str, Any]] = []
     for fam in all_families:
-        variants = [
-            artifact_map[aid].model_dump(mode="json")
-            for aid in fam.artifact_ids
-            if aid in artifact_map
-        ]
-        output.append({**fam.model_dump(mode="json"), "variants": variants})
+        variants_objs = [artifact_map[aid] for aid in fam.artifact_ids if aid in artifact_map]
+        variants = [v.model_dump(mode="json") for v in variants_objs]
+
+        # Merge persisted family companions with auto-discovered variant mmproj/media/drafter files
+        merged_companions: list[dict[str, Any]] = [c.model_dump(mode="json") for c in fam.companions]
+        seen_paths: set[str] = {str(c.path) for c in fam.companions}
+
+        for v in variants_objs:
+            raw_list = v.metadata.get("media_companions")
+            candidates: list[dict[str, Any]] = list(raw_list) if isinstance(raw_list, list) else []
+            if v.mmproj_path and not any(c.get("path") == v.mmproj_path for c in candidates):
+                candidates.append(
+                    {"kind": "mmproj", "name": Path(v.mmproj_path).name, "path": v.mmproj_path, "size_bytes": 0}
+                )
+            if v.drafter_path and not any(c.get("path") == v.drafter_path for c in candidates):
+                candidates.append(
+                    {"kind": "drafter", "name": Path(v.drafter_path).name, "path": v.drafter_path, "size_bytes": 0}
+                )
+            for item in candidates:
+                cpath = str(item.get("path") or "")
+                if not cpath or cpath in seen_paths:
+                    continue
+                seen_paths.add(cpath)
+                cid = "auto-" + hashlib.sha256(cpath.encode("utf-8")).hexdigest()[:10]
+                merged_companions.append(
+                    {
+                        "asset_id": cid,
+                        "kind": item.get("kind", "mmproj"),
+                        "name": item.get("name") or Path(cpath).name,
+                        "path": cpath,
+                        "size_bytes": int(item.get("size_bytes") or 0),
+                        "sha256": None,
+                        "hf_repo": fam.hf_repo,
+                        "variant_ids": [],
+                        "auto_discovered": True,
+                    }
+                )
+
+        default_mmproj = fam.default_mmproj_path
+        if not default_mmproj:
+            for c in merged_companions:
+                if c.get("kind") in {"mmproj", "vision"}:
+                    default_mmproj = str(c["path"])
+                    break
+
+        has_vision = bool(default_mmproj) or any(
+            bool(v.metadata.get("has_embedded_vision")) for v in variants_objs
+        )
+        has_audio = any(c.get("kind") == "audio" for c in merged_companions) or any(
+            bool(v.metadata.get("has_embedded_audio")) for v in variants_objs
+        )
+
+        output.append(
+            {
+                **fam.model_dump(mode="json"),
+                "default_mmproj_path": default_mmproj,
+                "companions": merged_companions,
+                "has_vision": has_vision,
+                "has_audio": has_audio,
+                "variants": variants,
+            }
+        )
     return output
 
 
@@ -97,6 +176,15 @@ class FamilyAssignRequest(BaseModel):
     family_name: str | None = None
     hf_repo: str | None = None
     default_template_id: str | None = None
+
+
+class CompanionAttachRequest(BaseModel):
+    kind: CompanionKind = "mmproj"
+    path: str
+    name: str | None = None
+    hf_repo: str | None = None
+    variant_ids: list[str] = []
+    set_as_default_mmproj: bool = True
 
 
 @router.get("/settings")
@@ -243,6 +331,89 @@ async def assign_artifact_to_family(
     state.config_store.save_model_families(saved)
     artifacts = state.artifact_registry.list_artifacts()
     return {"families": resolve_families_with_artifacts(saved, artifacts)}
+
+
+@router.get("/artifacts/media")
+async def list_discovered_media_companions(request: Request) -> dict[str, Any]:
+    """List standalone mmproj, vision, audio, media, and drafter files discovered across model roots."""
+    state = request.app.state.chassis
+    return {"media": state.artifact_registry.scan_media_companions()}
+
+
+@router.post("/families/{family_id}/companions", status_code=201)
+async def attach_family_companion(
+    family_id: str,
+    body: CompanionAttachRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Attach an mmproj, vision, audio, media, or drafter file to a Model Family (or specific variants)."""
+    state = request.app.state.chassis
+    resolved_path = Path(body.path).expanduser().resolve()
+    if not resolved_path.exists():
+        raise HTTPException(status_code=400, detail=f"Companion file not found: {resolved_path}")
+
+    saved = state.config_store.load_model_families()
+    artifacts = state.artifact_registry.list_artifacts()
+    target = next((f for f in saved.families if f.family_id == family_id), None)
+
+    if target is None:
+        # Materialize inferred family so companions persist cleanly in config/model_families.json
+        inferred = next(
+            (f for f in resolve_families_with_artifacts(saved, artifacts) if f["family_id"] == family_id),
+            None,
+        )
+        target = ModelFamilyRecord(
+            family_id=family_id,
+            name=inferred["name"] if inferred else family_id,
+            origin=inferred["origin"] if inferred else "",
+            hf_repo=inferred.get("hf_repo") if inferred else None,
+            arch=inferred.get("arch") if inferred else None,
+            artifact_ids=list(inferred["artifact_ids"]) if inferred else [],
+        )
+        saved.families.append(target)
+
+    asset_id = f"{body.kind}-{hashlib.sha256(str(resolved_path).encode('utf-8')).hexdigest()[:10]}"
+    size_bytes = resolved_path.stat().st_size if resolved_path.is_file() else 0
+    asset = CompanionAsset(
+        asset_id=asset_id,
+        kind=body.kind,
+        name=body.name or resolved_path.name,
+        path=str(resolved_path),
+        size_bytes=size_bytes,
+        hf_repo=body.hf_repo or target.hf_repo,
+        variant_ids=list(body.variant_ids),
+    )
+
+    target.companions = [c for c in target.companions if c.asset_id != asset_id and c.path != str(resolved_path)]
+    target.companions.append(asset)
+    if body.kind in {"mmproj", "vision"} and (body.set_as_default_mmproj or not target.default_mmproj_path):
+        target.default_mmproj_path = str(resolved_path)
+
+    state.config_store.save_model_families(saved)
+    return {"families": resolve_families_with_artifacts(saved, artifacts), "companion": asset.model_dump(mode="json")}
+
+
+@router.delete("/families/{family_id}/companions/{asset_id}")
+async def detach_family_companion(
+    family_id: str,
+    asset_id: str,
+    request: Request,
+) -> dict[str, Any]:
+    state = request.app.state.chassis
+    saved = state.config_store.load_model_families()
+    target = next((f for f in saved.families if f.family_id == family_id), None)
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"Model family {family_id!r} not found")
+
+    removed_paths = {c.path for c in target.companions if c.asset_id == asset_id}
+    target.companions = [c for c in target.companions if c.asset_id != asset_id]
+    if target.default_mmproj_path in removed_paths:
+        next_mmproj = next((c.path for c in target.companions if c.kind in {"mmproj", "vision"}), None)
+        target.default_mmproj_path = next_mmproj
+
+    state.config_store.save_model_families(saved)
+    artifacts = state.artifact_registry.list_artifacts()
+    return {"families": resolve_families_with_artifacts(saved, artifacts), "deleted": True}
 
 
 @router.get("/router/logs/stream")

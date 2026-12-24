@@ -57,6 +57,8 @@ export function estimateClientMemory(
   const kvBits = (q: string) => {
     const s = q.toLowerCase();
     if (s.includes("f16") || s.includes("bf16")) return 16;
+    if (s.includes("k8v5")) return 6.8;
+    if (s.includes("k8v4")) return 6.2;
     if (s.includes("q4") || s.includes("int4") || s.includes("nvfp4")) return 4.5;
     return 8.5;
   };
@@ -196,7 +198,7 @@ export function compatibleEnginesForFormat(format: ModelArtifact["format"]): str
     case "gguf":
       return ["llama.cpp:llamAmpere", "llama.cpp:baseline", "llama.cpp:custom", "strata:baseline"];
     case "basalt":
-      return ["strata:basalt"];
+      return ["strata:basalt", "strata:basalt-ampere"];
     case "ninfer":
       return ["ninfer:official", "ninfer:community"];
     case "exl3":

@@ -3,15 +3,19 @@ import {
   ChevronRight,
   Download,
   ExternalLink,
+  Eye,
   FolderPlus,
   Plus,
   RefreshCw,
   Search,
+  Trash2,
   X,
 } from "lucide-react";
 import { api } from "../api/client";
 import type {
   ChatTemplateRecord,
+  CompanionKind,
+  DiscoveredMediaFile,
   HardwareProfile,
   LoraRecord,
   MatrixRow,
@@ -95,6 +99,164 @@ export function ModelsPage({
   const [newFamilyName, setNewFamilyName] = useState("");
   const [scanning, setScanning] = useState(false);
   const [busyHf, setBusyHf] = useState(false);
+  const [companionModalFamily, setCompanionModalFamily] = useState<ModelFamily | null>(null);
+  const [discoveredMedia, setDiscoveredMedia] = useState<DiscoveredMediaFile[]>([]);
+  const [companionKind, setCompanionKind] = useState<CompanionKind>("mmproj");
+  const [companionPath, setCompanionPath] = useState("");
+  const [companionVariantId, setCompanionVariantId] = useState<string>("all");
+
+  const openCompanionModal = (fam: ModelFamily, preselectVariant = "all") => {
+    setCompanionModalFamily(fam);
+    setCompanionKind("mmproj");
+    setCompanionPath("");
+    setCompanionVariantId(preselectVariant);
+    api
+      .getDiscoveredMedia()
+      .then((res) => setDiscoveredMedia(res.media))
+      .catch(() => setDiscoveredMedia([]));
+  };
+
+  const handleAttachCompanion = async () => {
+    if (!companionModalFamily || !companionPath.trim()) return;
+    try {
+      await api.attachFamilyCompanion(companionModalFamily.family_id, {
+        kind: companionKind,
+        path: companionPath.trim(),
+        variant_ids: companionVariantId === "all" ? [] : [companionVariantId],
+        set_as_default_mmproj: companionKind === "mmproj" || companionKind === "vision",
+      });
+      await onRefreshAll();
+      setCompanionModalFamily(null);
+      onToast(`Attached ${companionKind} file to ${companionModalFamily.name}`);
+    } catch (err) {
+      onToast(`Attach failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleDetachCompanion = async (familyId: string, assetId: string) => {
+    try {
+      await api.detachFamilyCompanion(familyId, assetId);
+      await onRefreshAll();
+      onToast("Detached companion file");
+    } catch (err) {
+      onToast(`Detach failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const renderCompanionModal = () =>
+    companionModalFamily ? (
+      <div
+        className="fixed inset-0 z-50 flex items-center justify-center p-4"
+        style={{ backgroundColor: "rgba(0,0,0,0.52)" }}
+        onClick={(e) => {
+          if (e.target === e.currentTarget) setCompanionModalFamily(null);
+        }}
+      >
+        <div
+          className="w-full max-w-lg rounded-xl border ch-divider p-5 space-y-4 text-xs"
+          style={{ backgroundColor: "var(--ch-bg)" }}
+        >
+          <div className="flex items-center justify-between">
+            <h2 className="text-base font-semibold">
+              Attach mmproj / Media — {companionModalFamily.name}
+            </h2>
+            <button
+              type="button"
+              onClick={() => setCompanionModalFamily(null)}
+              className="p-1.5 rounded-lg ch-btn"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {discoveredMedia.length > 0 && (
+            <div className="space-y-1.5">
+              <div className="font-medium text-[var(--ch-muted)]">
+                Discovered Companion Files in Model Roots (1-click select)
+              </div>
+              <div className="max-h-36 overflow-y-auto space-y-1">
+                {discoveredMedia.map((m) => (
+                  <button
+                    key={m.path}
+                    type="button"
+                    onClick={() => {
+                      setCompanionPath(m.path);
+                      setCompanionKind(m.kind);
+                    }}
+                    className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg ch-surface hover:border-[var(--ch-accent)] text-left"
+                  >
+                    <span className="font-mono truncate">{m.name}</span>
+                    <span className="text-[var(--ch-muted)] shrink-0">
+                      {m.kind} · {fmtBytesGiB(m.size_bytes)} GB
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="grid grid-cols-2 gap-3">
+            <label className="space-y-1">
+              <span className="text-[var(--ch-muted)]">Type</span>
+              <select
+                value={companionKind}
+                onChange={(e) => setCompanionKind(e.target.value as CompanionKind)}
+                className="w-full px-2.5 py-1.5 rounded-lg ch-btn"
+              >
+                <option value="mmproj">mmproj (Multimodal Projector)</option>
+                <option value="vision">Vision Encoder</option>
+                <option value="audio">Audio Encoder</option>
+                <option value="media">Other Media File</option>
+                <option value="drafter">Speculative Drafter</option>
+              </select>
+            </label>
+            <label className="space-y-1">
+              <span className="text-[var(--ch-muted)]">Scope</span>
+              <select
+                value={companionVariantId}
+                onChange={(e) => setCompanionVariantId(e.target.value)}
+                className="w-full px-2.5 py-1.5 rounded-lg ch-btn"
+              >
+                <option value="all">Whole Model Family</option>
+                {companionModalFamily.variants.map((v) => (
+                  <option key={v.artifact_id} value={v.artifact_id}>
+                    Only {v.quant || v.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+
+          <label className="block space-y-1">
+            <span className="text-[var(--ch-muted)]">Local File Path</span>
+            <input
+              type="text"
+              value={companionPath}
+              onChange={(e) => setCompanionPath(e.target.value)}
+              placeholder="/mnt/models/mmproj-Qwen3-VL-BF16.gguf"
+              className="w-full px-3 py-1.5 rounded-lg ch-btn font-mono"
+            />
+          </label>
+
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setCompanionModalFamily(null)}
+              className="px-3 py-1.5 rounded-lg ch-btn"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={handleAttachCompanion}
+              className="px-3.5 py-1.5 rounded-lg font-medium ch-btn-primary"
+            >
+              Attach File
+            </button>
+          </div>
+        </div>
+      </div>
+    ) : null;
 
   const gpus = hardware?.gpus ?? [];
   const targetRam = hardware?.host_memory.ram_usable_mib ?? 65536;
@@ -312,35 +474,54 @@ export function ModelsPage({
           </div>
 
           <div className="ch-card rounded-xl p-4 space-y-2">
-            <div className="font-semibold">LoRAs &amp; Companion Files</div>
-            {compatLoras.length === 0 && !activeVariant.mmproj_path && !activeVariant.drafter_path ? (
-              <div className="text-[var(--ch-muted)]">
-                No compatible LoRAs, mmproj, or drafter files linked yet.
-              </div>
-            ) : (
-              <div className="space-y-1.5 font-mono">
-                {compatLoras.map((l) => (
-                  <div key={l.lora_id} className="flex items-center justify-between gap-2">
-                    <span className="truncate">{l.name}</span>
-                    <span className="text-[var(--ch-muted)] shrink-0">
-                      {l.rank ? `r=${l.rank}` : l.format}
-                    </span>
+            <div className="flex items-center justify-between">
+              <span className="font-semibold">LoRAs, Vision &amp; Media Files</span>
+              <button
+                type="button"
+                onClick={() => openCompanionModal(activeFamily, activeVariant.artifact_id)}
+                className="underline"
+                style={{ color: "var(--ch-accent)" }}
+              >
+                + Attach
+              </button>
+            </div>
+            {(() => {
+              const varCompanions = (activeFamily.companions ?? []).filter(
+                (c) => c.variant_ids.length === 0 || c.variant_ids.includes(activeVariant.artifact_id),
+              );
+              const hasAny =
+                compatLoras.length > 0 ||
+                varCompanions.length > 0 ||
+                Boolean(activeVariant.mmproj_path) ||
+                Boolean(activeVariant.drafter_path);
+              if (!hasAny) {
+                return (
+                  <div className="text-[var(--ch-muted)]">
+                    No compatible LoRAs, mmproj/vision, audio, or drafter files linked yet.
                   </div>
-                ))}
-                {activeVariant.mmproj_path && (
-                  <div className="flex justify-between gap-2">
-                    <span className="truncate">{activeVariant.mmproj_path.split("/").pop()}</span>
-                    <span className="px-1.5 rounded ch-surface font-sans">mmproj</span>
-                  </div>
-                )}
-                {activeVariant.drafter_path && (
-                  <div className="flex justify-between gap-2">
-                    <span className="truncate">{activeVariant.drafter_path.split("/").pop()}</span>
-                    <span className="px-1.5 rounded ch-surface font-sans">drafter</span>
-                  </div>
-                )}
-              </div>
-            )}
+                );
+              }
+              return (
+                <div className="space-y-1.5 font-mono">
+                  {compatLoras.map((l) => (
+                    <div key={l.lora_id} className="flex items-center justify-between gap-2">
+                      <span className="truncate">{l.name}</span>
+                      <span className="text-[var(--ch-muted)] shrink-0">
+                        {l.rank ? `r=${l.rank}` : l.format}
+                      </span>
+                    </div>
+                  ))}
+                  {varCompanions.map((c) => (
+                    <div key={c.asset_id} className="flex items-center justify-between gap-2">
+                      <span className="truncate" title={c.path}>
+                        {c.name}
+                      </span>
+                      <span className="px-1.5 rounded ch-surface font-sans shrink-0">{c.kind}</span>
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
           </div>
         </div>
 
@@ -435,6 +616,7 @@ export function ModelsPage({
             </div>
           </section>
         )}
+        {renderCompanionModal()}
       </div>
     );
   }
@@ -595,6 +777,93 @@ export function ModelsPage({
             </table>
           </div>
         </div>
+
+        {/* Family-Level Vision / mmproj / Audio / Media & Companion Files */}
+        <section className="ch-card rounded-xl p-4 space-y-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="font-semibold text-sm flex items-center gap-1.5">
+                <Eye className="w-4 h-4 text-[var(--ch-accent)]" />
+                Vision / Media &amp; Companion Files
+              </h2>
+              <p className="text-[var(--ch-muted)] mt-0.5">
+                Attach <code>mmproj</code>, vision, audio, media projectors, or speculative drafters
+                once for this entire family (or scoped to a specific quant).
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => openCompanionModal(activeFamily)}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg ch-btn"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Attach mmproj / Media
+            </button>
+          </div>
+
+          {(activeFamily.companions ?? []).length === 0 ? (
+            <div className="ch-surface rounded-lg p-3.5 text-[var(--ch-muted)]">
+              No mmproj, vision, audio, or drafter companion files attached to{" "}
+              <strong>{activeFamily.name}</strong> yet.
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {activeFamily.companions.map((c) => {
+                const cFileUrl = hfFileUrl(c.hf_repo || activeFamily.hf_repo, c.name);
+                return (
+                  <div
+                    key={c.asset_id}
+                    className="p-3 rounded-lg ch-surface flex flex-wrap items-center justify-between gap-3"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="px-2 py-0.5 rounded-full font-medium ch-pill-ok uppercase text-[11px]">
+                          {c.kind}
+                        </span>
+                        <span className="font-mono font-semibold truncate">{c.name}</span>
+                        {c.size_bytes > 0 && (
+                          <span className="font-mono text-[var(--ch-muted)] tnum">
+                            {fmtBytesGiB(c.size_bytes)} GB
+                          </span>
+                        )}
+                        <span className="text-[var(--ch-muted)]">
+                          · {c.variant_ids.length ? `${c.variant_ids.length} quant(s)` : "All quants in family"}
+                        </span>
+                      </div>
+                      <div className="font-mono text-[11px] text-[var(--ch-muted)] truncate">
+                        {c.path}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      {cFileUrl && (
+                        <a
+                          href={cFileUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded ch-btn"
+                        >
+                          HF <ExternalLink className="w-3 h-3" />
+                        </a>
+                      )}
+                      {!c.auto_discovered && (
+                        <button
+                          type="button"
+                          onClick={() => handleDetachCompanion(activeFamily.family_id, c.asset_id)}
+                          className="p-1.5 rounded ch-btn-ghost text-[var(--ch-err)]"
+                          title="Detach companion file"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {renderCompanionModal()}
       </div>
     );
   }
@@ -711,6 +980,15 @@ export function ModelsPage({
                       <span className="px-2 py-0.5 rounded-full text-xs ch-surface text-[var(--ch-muted)]">
                         {fam.arch}
                       </span>
+                    )}
+                    {fam.has_vision && (
+                      <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs ch-pill-ok">
+                        <Eye className="w-3 h-3" />
+                        Vision
+                      </span>
+                    )}
+                    {fam.has_audio && (
+                      <span className="px-2 py-0.5 rounded-full text-xs ch-pill-ok">Audio</span>
                     )}
                     {fam.variants.slice(0, 4).map((v) => (
                       <span

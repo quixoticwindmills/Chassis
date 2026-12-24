@@ -92,6 +92,16 @@ class ExLlamaV3Adapter:
         }
         if template_path is not None:
             model_cfg["prompt_template"] = str(template_path.resolve())
+        mmproj = (slot.runtime.mmproj_path or artifact.mmproj_path) if slot.runtime.enable_vision else None
+        if mmproj:
+            model_cfg["vision"] = True
+            model_cfg["mmproj_path"] = str(Path(mmproj).resolve())
+        reasoning = (slot.reasoning_mode or "").strip().lower()
+        if reasoning == "off":
+            model_cfg["enable_thinking"] = False
+        elif reasoning in {"low", "medium", "high"}:
+            model_cfg["enable_thinking"] = True
+            model_cfg["reasoning_effort"] = reasoning
         if slot.placement.offload_strategy == "moe_ram_offload":
             model_cfg["cpu_moe_arena_mib"] = int(overrides.get("cpu_moe_arena_mib", 16384))
         if "gpu_split" in overrides:
@@ -101,7 +111,7 @@ class ExLlamaV3Adapter:
             model_cfg["lora_dir"] = str(first_lora.parent)
             model_cfg["loras"] = [{"name": first_lora.name, "scaling": 1.0}]
 
-        return {
+        cfg: dict[str, Any] = {
             "network": {
                 "host": "127.0.0.1",
                 "port": int(port),
@@ -117,6 +127,14 @@ class ExLlamaV3Adapter:
                 "cache_mode": str(cache_mode),
             },
         }
+        sampler_cfg = {
+            k: v
+            for k, v in slot.sampler.model_dump(mode="json").items()
+            if v is not None
+        }
+        if sampler_cfg:
+            cfg["sampling"] = sampler_cfg
+        return cfg
 
     def build_launch_spec(
         self,
@@ -153,6 +171,9 @@ class ExLlamaV3Adapter:
             str(binary_path.parent.resolve()),
             str(Path(artifact.path).resolve()),
         ]
+        mmproj = (slot.runtime.mmproj_path or artifact.mmproj_path) if slot.runtime.enable_vision else None
+        if mmproj:
+            ro_binds.append(str(Path(mmproj).resolve()))
         if template_path is not None:
             ro_binds.append(str(template_path.resolve()))
         for idx in sorted(lora_paths):

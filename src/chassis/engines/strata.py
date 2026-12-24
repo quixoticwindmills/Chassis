@@ -87,14 +87,29 @@ class StrataAdapter:
         }
         if template_path is not None:
             model_entry["chat-template-file"] = str(template_path.resolve())
-        if artifact.mmproj_path:
+        mmproj = (slot.runtime.mmproj_path or artifact.mmproj_path) if slot.runtime.enable_vision else None
+        if mmproj:
             model_entry["vision"] = "dynamic"
-            model_entry["mmproj"] = str(Path(artifact.mmproj_path).resolve())
+            model_entry["mmproj"] = str(Path(mmproj).resolve())
         if artifact.drafter_path:
             model_entry["drafter"] = str(Path(artifact.drafter_path).resolve())
         if lora_paths and self.lora_capability != "none":
             first_idx = sorted(lora_paths)[0]
             model_entry["lora"] = str(lora_paths[first_idx].resolve())
+
+        sampler_cfg = {
+            k: v
+            for k, v in slot.sampler.model_dump(mode="json").items()
+            if v is not None
+        }
+        if sampler_cfg:
+            model_entry["sampling"] = sampler_cfg
+
+        reasoning = (slot.reasoning_mode or "").strip().lower()
+        if reasoning == "off":
+            model_entry["reasoning"] = {"enabled": False}
+        elif reasoning in {"low", "medium", "high"}:
+            model_entry["reasoning"] = {"enabled": True, "effort": reasoning}
         if overrides.get("route_tail_skip") is not None:
             model_entry["route-tail-skip"] = overrides["route_tail_skip"]
         elif overrides.get("tail_skip"):
@@ -158,8 +173,9 @@ class StrataAdapter:
             str(binary_path.parent.resolve()),
             str(Path(artifact.path).resolve()),
         ]
-        if artifact.mmproj_path:
-            ro_binds.append(str(Path(artifact.mmproj_path).resolve()))
+        mmproj = (slot.runtime.mmproj_path or artifact.mmproj_path) if slot.runtime.enable_vision else None
+        if mmproj:
+            ro_binds.append(str(Path(mmproj).resolve()))
         if artifact.drafter_path:
             ro_binds.append(str(Path(artifact.drafter_path).resolve()))
         if template_path is not None:
@@ -250,22 +266,175 @@ class StrataAdapter:
 
 
 class BasaltAdapter(StrataAdapter):
-    """Blackwell-specialized Strata variant (jesdga95/basalt, sm_120, NVFP4, CUDA 13 cuBLAS)."""
+    """Blackwell-specialized Basalt adapter (jesdga95/basalt, sm_120, NVFP4, CUDA 13 cuBLAS).
 
-    protocols: tuple[Literal["openai", "anthropic"], ...] = ("openai",)
+    Emits strict Basalt v0.10.0 `basalt_config.json` (`version: 2`, `unevaluatedProperties: false`).
+    """
+
+    protocols: tuple[Literal["openai", "anthropic"], ...] = ("openai", "anthropic")
     lora_capability: Literal["none", "per_request", "stateful_exclusive", "static_slot_only"] = "none"
 
-    def __init__(self) -> None:
-        super().__init__(variant="basalt")
+    _VALID_KV_VALUES: frozenset[str] = frozenset({"fp16", "int8", "fp8", "nvfp4", "k8v4", "k8v5", "f32"})
+    _KV_ALIASES: dict[str, str] = {
+        "f16": "fp16",
+        "bf16": "fp16",
+        "fp32": "f32",
+        "q8_0": "int8",
+        "fp8_e4m3": "fp8",
+        "q4_0": "nvfp4",
+    }
+
+    def __init__(self, variant: str = "basalt") -> None:
+        super().__init__(variant=variant)
 
     def matches_hardware(self, hw: HardwareProfile) -> bool:
         return any(g.sm_major == 12 and g.sm_minor == 0 for g in hw.gpus)
 
+    def _normalize_basalt_kv(self, kv_name: str) -> str:
+        low = kv_name.strip().lower()
+        mapped = self._KV_ALIASES.get(low, low)
+        return mapped if mapped in self._VALID_KV_VALUES else "int8"
+
     def active_quality_shortcuts(self, slot: SlotConfig) -> list[str]:
-        shortcuts = super().active_quality_shortcuts(slot)
-        if "nvfp4" not in [s.lower() for s in shortcuts]:
+        shortcuts = list(slot.runtime.quality_shortcuts)
+        overrides = slot.runtime.engine_config_overrides
+        extra = slot.runtime.extra_args
+
+        if (
+            overrides.get("tail_skip")
+            or overrides.get("route_tail_skip")
+            or "--route-tail-skip" in extra
+        ) and "tail_skip" not in shortcuts:
+            shortcuts.append("tail_skip")
+        if (
+            overrides.get("thinking_loop_guard")
+            or overrides.get("thinking_loop_tokens")
+            or "--thinking-loop-tokens" in extra
+        ) and "thinking_loop_guard" not in shortcuts:
+            shortcuts.append("thinking_loop_guard")
+        if overrides.get("relaxed_drafting") is not None and "relaxed_drafting" not in shortcuts:
+            shortcuts.append("relaxed_drafting")
+        if overrides.get("route_prior") is not None and "route_prior" not in shortcuts:
+            shortcuts.append("route_prior")
+
+        kv_norm = self._normalize_basalt_kv(slot.runtime.kv_quant.k)
+        if kv_norm in {"int8", "fp8", "nvfp4", "k8v4", "k8v5"} and f"kv_quant:{kv_norm}" not in shortcuts:
+            shortcuts.append(f"kv_quant:{kv_norm}")
+        if self.variant == "basalt" and not any("nvfp4" in s.lower() for s in shortcuts):
             shortcuts.append("quant:nvfp4")
         return shortcuts
+
+    def _build_json_config(
+        self,
+        slot: SlotConfig,
+        artifact: ModelArtifact,
+        port: int,
+        hw: HardwareProfile,
+        template_path: Path | None,
+        lora_paths: dict[int, Path],
+    ) -> dict[str, Any]:
+        overrides = dict(slot.runtime.engine_config_overrides)
+        model_entry: dict[str, Any] = {
+            "model": str(Path(artifact.path).resolve()),
+            "alias": slot.slot_id,
+            "kv": self._normalize_basalt_kv(slot.runtime.kv_quant.k),
+            "max-context": int(slot.runtime.n_ctx),
+            "max-running": int(slot.runtime.parallel),
+        }
+
+        # GPU assignment (inside chassis _worker, CUDA_VISIBLE_DEVICES exposes ordinals 0..N-1)
+        if overrides.get("gpu") is not None:
+            model_entry["gpu"] = str(overrides["gpu"])
+        elif len(slot.placement.gpus) > 1:
+            model_entry["gpu"] = ",".join(str(i) for i in range(len(slot.placement.gpus)))
+        if overrides.get("gpu_mode") is not None:
+            model_entry["gpu-mode"] = str(overrides["gpu_mode"])
+
+        # Vision (.basalt packs bundle their own vision projector)
+        if overrides.get("vision") is not None:
+            model_entry["vision"] = overrides["vision"]
+        elif slot.runtime.enable_vision and artifact.mmproj_path:
+            model_entry["vision"] = "dynamic"
+
+        # Drafter enum ("mtp" | "dflash2" | "dmtp") & speculative window
+        drafter_val = overrides.get("drafter")
+        if isinstance(drafter_val, str) and drafter_val in {"mtp", "dflash2", "dmtp"}:
+            model_entry["drafter"] = drafter_val
+        if overrides.get("spec") is not None:
+            model_entry["spec"] = int(overrides["spec"])
+        if overrides.get("relaxed_drafting") is not None:
+            model_entry["relaxed-drafting"] = float(overrides["relaxed_drafting"])
+
+        # Flat Basalt v0.10.0 sampler defaults (schema forbids nested `sampling` block)
+        sampler = slot.sampler
+        sampler_map: tuple[tuple[str, Any], ...] = (
+            ("temperature", sampler.temperature),
+            ("top-p", sampler.top_p),
+            ("top-k", sampler.top_k),
+            ("min-p", sampler.min_p),
+            ("repetition-penalty", sampler.repeat_penalty),
+            ("presence-penalty", sampler.presence_penalty),
+            ("frequency-penalty", sampler.frequency_penalty),
+            ("seed", sampler.seed),
+        )
+        for key, val in sampler_map:
+            if val is not None:
+                model_entry[key] = val
+
+        # Reasoning controls (schema uses `reasoning-budget-tokens` / `reasoning-effort`)
+        reasoning = (slot.reasoning_mode or "").strip().lower()
+        if reasoning == "off":
+            model_entry["reasoning-budget-tokens"] = 0
+        elif reasoning in {"low", "medium", "high"}:
+            model_entry["reasoning-effort"] = reasoning
+
+        # Lossy / memory-tiering flags validated against basalt_config.schema.json
+        if overrides.get("kv_resident") is not None:
+            model_entry["kv-resident"] = overrides["kv_resident"]
+        if overrides.get("route_tail_skip") is not None:
+            model_entry["route-tail-skip"] = overrides["route_tail_skip"]
+        elif overrides.get("tail_skip"):
+            model_entry["route-tail-skip"] = True
+        if overrides.get("route_prior") is not None:
+            model_entry["route-prior"] = overrides["route_prior"]
+        if overrides.get("thinking_loop_tokens") is not None:
+            model_entry["thinking-loop-tokens"] = int(overrides["thinking_loop_tokens"])
+        elif overrides.get("thinking_loop_guard"):
+            model_entry["thinking-loop-tokens"] = (
+                int(overrides["thinking_loop_guard"])
+                if isinstance(overrides["thinking_loop_guard"], int)
+                and not isinstance(overrides["thinking_loop_guard"], bool)
+                else 4096
+            )
+
+        engine_cfg: dict[str, Any] = {
+            "release-vram-commit": True,
+            "ram-reserve-mib": int(overrides.get("ram_reserve_mib", 4096)),
+        }
+        if slot.placement.offload_strategy == "vram_only" and overrides.get("gpu_only_full"):
+            engine_cfg["gpu-only-full"] = True
+        elif slot.placement.offload_strategy == "moe_ram_offload":
+            engine_cfg["resident-experts"] = True
+            if overrides.get("resident_budget_gib") is not None:
+                engine_cfg["resident-budget-gib"] = overrides["resident_budget_gib"]
+        elif slot.placement.offload_strategy == "tiered_ssd_offload":
+            engine_cfg["mmap-experts"] = True
+
+        if overrides.get("vram_reserve_mib") is not None:
+            engine_cfg["vram-reserve-mib"] = int(overrides["vram_reserve_mib"])
+
+        if isinstance(overrides.get("engine"), dict):
+            engine_cfg.update(overrides["engine"])
+
+        return {
+            "version": 2,
+            "models": [model_entry],
+            "engine": engine_cfg,
+            "server": {
+                "host": "127.0.0.1",
+                "port": int(port),
+            },
+        }
 
     async def doctor(self, binary_path: Path, hw: HardwareProfile) -> DoctorResult:
         base = await super().doctor(binary_path, hw)
@@ -278,11 +447,11 @@ class BasaltAdapter(StrataAdapter):
                 name="cuda13_cublas",
                 passed=cuda13_ok,
                 message=(
-                    f"CUDA {hw.cuda_version} satisfies Basalt CUDA 13 cuBLAS requirement"
+                    f"CUDA {hw.cuda_version} satisfies {self.component_id} CUDA 13 cuBLAS requirement"
                     if cuda13_ok
-                    else f"Basalt requires CUDA 13+ cuBLAS (detected CUDA {hw.cuda_version})"
+                    else f"{self.component_id} requires CUDA 13+ cuBLAS (detected CUDA {hw.cuda_version})"
                 ),
-                remediation=None if cuda13_ok else "Upgrade NVIDIA driver/CUDA runtime to CUDA 13+.",
+                remediation=None if cuda13_ok else "Upgrade NVIDIA driver (R580+) / CUDA 13 cuBLAS runtime.",
             )
         )
 
@@ -319,3 +488,24 @@ class BasaltAdapter(StrataAdapter):
             summary=f"{self.component_id} doctor {'passed' if healthy else 'failed'}",
             checks=checks,
         )
+
+
+class BasaltAmpereAdapter(BasaltAdapter):
+    """Ampere-specialized Basalt fork (dunkman/Basalt-Ampere, sm_86 / sm_80, CUDA 13 cuBLAS).
+
+    Supports GGUF-converted packs, NVFP4 (via FP16-MMA + loop-free E4M3 conversion),
+    MXFP8/MXFP4 MoE experts, hybrid `k8v4`/`k8v5` KV cache, and OpenAI + Anthropic APIs.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(variant="basalt-ampere")
+
+    def matches_hardware(self, hw: HardwareProfile) -> bool:
+        return any(g.sm_major == 8 and g.sm_minor in (0, 6) for g in hw.gpus)
+
+    def active_quality_shortcuts(self, slot: SlotConfig) -> list[str]:
+        shortcuts = super().active_quality_shortcuts(slot)
+        # On Ampere, NVFP4 is optional (standard GGUF-converted packs also run); tag only when explicitly requested
+        if slot.runtime.engine_config_overrides.get("nvfp4") and not any("nvfp4" in s.lower() for s in shortcuts):
+            shortcuts.append("quant:nvfp4")
+        return shortcuts

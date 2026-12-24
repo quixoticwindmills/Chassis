@@ -11,7 +11,9 @@ from textual.app import App
 
 from chassis.cli.wizard.screens.engines import EnginesScreen
 from chassis.cli.wizard.screens.hardware_scan import HardwareScanScreen
-from chassis.cli.wizard.screens.security import SecurityScreen
+from chassis.cli.wizard.screens.networking import NetworkingScreen
+from chassis.cli.wizard.screens.power_sandbox import PowerSandboxScreen
+from chassis.cli.wizard.screens.roles import RolesScreen
 from chassis.cli.wizard.screens.smoke_test import SmokeTestScreen
 from chassis.cli.wizard.screens.starter_models import StarterModelsScreen
 from chassis.cli.wizard.screens.workspace import WorkspaceScreen
@@ -58,6 +60,19 @@ class ChassisWizardApp(App[WizardApplySummary | None]):
         color: $success;
         margin-bottom: 1;
     }
+    .port-row {
+        height: auto;
+        margin-bottom: 1;
+    }
+    .port-row Input {
+        width: 12;
+        margin-right: 2;
+    }
+    .port-label {
+        width: auto;
+        padding-top: 1;
+        margin-right: 1;
+    }
     .nav-bar {
         height: auto;
         margin-top: 1;
@@ -66,7 +81,11 @@ class ChassisWizardApp(App[WizardApplySummary | None]):
     .nav-bar Button {
         margin-left: 1;
     }
-    #fit-meter, #tachometer {
+    .error-banner {
+        color: $error;
+        margin-top: 1;
+    }
+    #fit-meter, #review-box, #summary-box, #power-preview {
         border: round $secondary;
         padding: 0 1;
         margin-top: 1;
@@ -78,7 +97,9 @@ class ChassisWizardApp(App[WizardApplySummary | None]):
         "workspace": WorkspaceScreen,
         "engines": EnginesScreen,
         "starter_models": StarterModelsScreen,
-        "security": SecurityScreen,
+        "roles": RolesScreen,
+        "power_sandbox": PowerSandboxScreen,
+        "networking": NetworkingScreen,
         "smoke_test": SmokeTestScreen,
     }
 
@@ -90,11 +111,15 @@ class ChassisWizardApp(App[WizardApplySummary | None]):
         initial_config: WizardConfig | None = None,
         no_anim: bool = False,
         nvml_backend: Any | None = None,
+        hf_client: Any | None = None,
+        download_starter: bool = True,
     ) -> None:
         super().__init__()
         self.wizard_config: WizardConfig = initial_config or WizardConfig()
         self.no_anim: bool = no_anim
         self.nvml_backend: Any | None = nvml_backend
+        self.hf_client: Any | None = hf_client
+        self.download_starter: bool = download_starter
         self.hardware: HardwareProfile | None = None
         self.apply_summary: WizardApplySummary | None = None
 
@@ -120,12 +145,28 @@ def run_plain_wizard(
     for gpu in hw.gpus:
         lines.append(render_gpu_bay_text(gpu))
     lines.append(render_p2p_bridge_text(hw))
+    lines.append(f"API Roles: {', '.join(summary.api_role_ids) or 'none'}")
     lines.append(f"Selected engines: {', '.join(summary.selected_engines)}")
-    lines.append(f"Starter model: {summary.selected_starter_model}")
-    lines.append(f"Sandbox: {summary.sandbox_profile} | Network: {summary.network_mode}")
-    lines.append(f"Scanned artifacts: {summary.scanned_artifacts}")
+    lines.append(f"Starter model: {summary.selected_starter_model} ({summary.starter_model_status})")
+    if summary.missing_external_roots:
+        lines.append(f"Warning - missing external roots: {', '.join(summary.missing_external_roots)}")
+    lines.append(
+        f"Power tuning: {'enabled (' + ', '.join(summary.power_profile_names) + ')' if summary.power_enabled else 'disabled'}"
+    )
+    lines.append(
+        f"Sandbox: {summary.sandbox_profile} | Network: {summary.network_mode} (UI :{summary.daemon_port}, Router :{summary.router_port})"
+    )
+    if summary.allowed_lan_hosts:
+        lines.append(f"Allowed LAN hosts: {', '.join(summary.allowed_lan_hosts)}")
+    if summary.tailscale_hostname:
+        lines.append(f"Tailscale hostname: {summary.tailscale_hostname}")
+    lines.append(
+        f"Scanned artifacts: {summary.scanned_artifacts} ({summary.scanned_media_companions} mmproj/media companion(s))"
+    )
     if summary.generated_router_api_key:
         lines.append(f"Router API Key: {summary.generated_router_api_key}")
+    if summary.generated_admin_token:
+        lines.append(f"LAN Admin Token: {summary.generated_admin_token}")
     for cmd in summary.tailscale_commands:
         lines.append(f"Tailscale Serve: {cmd}")
     return summary, "\n".join(lines) + "\n"

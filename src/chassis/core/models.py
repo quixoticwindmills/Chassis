@@ -188,6 +188,8 @@ class SlotRuntime(BaseModel):
     parallel: int = Field(default=1, ge=1)
     kv_quant: KvQuant = Field(default_factory=KvQuant)
     chat_template_id: str | None = None
+    enable_vision: bool = True
+    mmproj_path: str | None = None
     quality_shortcuts: list[str] = Field(default_factory=list)
     strip_params: list[str] = Field(default_factory=list)
     loaded_loras: list[LoadedLora] = Field(default_factory=list)
@@ -310,6 +312,20 @@ class PowerProfile(BaseModel):
     limits_w: dict[str, int] = Field(default_factory=dict)
 
 
+CompanionKind = Literal["mmproj", "vision", "audio", "media", "drafter"]
+
+
+class CompanionAsset(BaseModel):
+    asset_id: str
+    kind: CompanionKind = "mmproj"
+    name: str
+    path: str
+    size_bytes: int = 0
+    sha256: str | None = None
+    hf_repo: str | None = None
+    variant_ids: list[str] = Field(default_factory=list)
+
+
 class ModelFamilyRecord(BaseModel):
     family_id: str
     name: str
@@ -318,6 +334,8 @@ class ModelFamilyRecord(BaseModel):
     arch: str | None = None
     params: str = ""
     default_template_id: str | None = None
+    default_mmproj_path: str | None = None
+    companions: list[CompanionAsset] = Field(default_factory=list)
     artifact_ids: list[str] = Field(default_factory=list)
 
 
@@ -408,6 +426,7 @@ class SettingsConfig(BaseModel):
     temp_warn_c: int = Field(default=65, ge=30, le=95)
     temp_crit_c: int = Field(default=80, ge=40, le=105)
     role_definitions: list[RoleDefinition] = Field(default_factory=_default_role_definitions)
+    selected_engines: list[str] = Field(default_factory=lambda: ["llama.cpp:baseline"])
     vram_drift_threshold_pct: float = Field(default=10.0, gt=0.0)
 
 

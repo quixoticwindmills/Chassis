@@ -41,6 +41,11 @@ _UPSTREAM_REPOS: dict[str, dict[str, str]] = {
         "github_url": "https://github.com/jesdga95/basalt",
         "releases_url": "https://github.com/jesdga95/basalt/releases",
     },
+    "strata:basalt-ampere": {
+        "repo": "dunkman/Basalt-Ampere",
+        "github_url": "https://github.com/dunkman/Basalt-Ampere",
+        "releases_url": "https://github.com/dunkman/Basalt-Ampere/releases",
+    },
     "ninfer:official": {
         "repo": "n-infer/ninfer",
         "github_url": "https://github.com/n-infer/ninfer",

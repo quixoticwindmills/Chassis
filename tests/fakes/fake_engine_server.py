@@ -33,6 +33,11 @@ HELP_TEXT = """usage: fake-llama-server [options]
   --preset NAME               llamAmpere card preset
   --moe-ram-mib N             llamAmpere MoE hot-expert RAM budget
   --sjkvarn-body-type TYPE    llamAmpere SJ-KVaRN body layout
+  --embd-host                 llamAmpere keep untied token embeddings in host RAM
+  --embd-gpu                  llamAmpere keep token embeddings on GPU
+  --draft-temp-scale SCALE    llamAmpere DFlash-2 proposal temperature scale
+  --moe-cache-prior FLOAT     llamAmpere decode-only MoE cache-prior bonus
+  --moe-cache-prior-code-dyn  llamAmpere dynamic coding-mode cache-prior protection
   --split-mode MODE           Multi-GPU split mode
 """
 

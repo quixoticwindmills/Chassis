@@ -11,7 +11,7 @@ from chassis.engines.llama_cpp import (
     LlamAmpereAdapter,
 )
 from chassis.engines.ninfer import NInferAdapter
-from chassis.engines.strata import BasaltAdapter, StrataAdapter
+from chassis.engines.strata import BasaltAdapter, BasaltAmpereAdapter, StrataAdapter
 
 
 class EngineRegistry:
@@ -57,6 +57,7 @@ def build_default_registry() -> EngineRegistry:
     registry.register(StrataAdapter(variant="pancake-strata"))
     registry.register(StrataAdapter(variant="UnbiasedStrata"))
     registry.register(BasaltAdapter())
+    registry.register(BasaltAmpereAdapter())
     # NInfer family
     registry.register(NInferAdapter(variant="official"))
     registry.register(NInferAdapter(variant="community"))

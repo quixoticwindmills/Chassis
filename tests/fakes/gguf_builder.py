@@ -8,6 +8,7 @@ from typing import Any
 
 from chassis.library.artifacts import (
     GGUF_MAGIC,
+    GGUF_TYPE_ARRAY,
     GGUF_TYPE_BOOL,
     GGUF_TYPE_FLOAT32,
     GGUF_TYPE_STRING,
@@ -37,6 +38,10 @@ def write_synthetic_gguf(path: Path, metadata: dict[str, Any], *, version: int =
         elif isinstance(value, str):
             chunks.append(struct.pack("<I", GGUF_TYPE_STRING))
             chunks.append(_pack_string(value))
+        elif isinstance(value, list) and all(isinstance(v, int) and not isinstance(v, bool) for v in value):
+            chunks.append(struct.pack("<IIQ", GGUF_TYPE_ARRAY, GGUF_TYPE_UINT32, len(value)))
+            for v in value:
+                chunks.append(struct.pack("<I", v))
         else:
             raise TypeError(f"Unsupported test GGUF metadata type for {key}: {type(value)}")
     path.parent.mkdir(parents=True, exist_ok=True)

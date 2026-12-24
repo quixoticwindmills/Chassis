@@ -46,8 +46,8 @@ def validate_llama_swap_yaml(config_path: Path) -> tuple[bool, str]:
     for model_id, mcfg in models.items():
         if not isinstance(mcfg, dict):
             return False, f"Model {model_id!r} must be a mapping"
-        if "cmd" not in mcfg:
-            return False, f"Model {model_id!r} missing required 'cmd'"
+        if "cmd" not in mcfg or not str(mcfg.get("cmd") or "").strip():
+            return False, f"Model {model_id!r} missing or empty required 'cmd'"
         if model_id in seen_ids:
             return False, f"Duplicate model ID {model_id!r}"
         seen_ids.add(model_id)
@@ -68,6 +68,19 @@ def validate_llama_swap_yaml(config_path: Path) -> tuple[bool, str]:
                 if param_id in seen_ids:
                     return False, f"Duplicate setParamsByID key {param_id!r}"
                 seen_ids.add(param_id)
+
+    # Validate llama-swap v285+ authFile structure (settings.path, no legacy `root` grant)
+    for rule in data.get("auth") or []:
+        if isinstance(rule, dict) and rule.get("use") == "authFile":
+            settings_map = rule.get("settings")
+            if not isinstance(settings_map, dict) or not settings_map.get("path"):
+                return False, "authFile hook requires settings.path (absolute path)"
+            af_path = Path(str(settings_map["path"]))
+            if af_path.exists():
+                af_data = yaml.safe_load(af_path.read_text(encoding="utf-8")) or {}
+                for role in af_data.get("roles") or []:
+                    if isinstance(role, dict) and "root" in (role.get("grants") or []):
+                        return False, "authFile grant 'root' was removed in llama-swap v285; use explicit grants"
 
     return True, "Configuration is valid"
 
@@ -119,13 +132,22 @@ class FakeRouterState:
         auth_rules = self.config.get("auth") or []
         auth_file_path: Path | None = None
         for rule in auth_rules:
-            if isinstance(rule, dict) and rule.get("use") == "authFile" and rule.get("file"):
-                auth_file_path = Path(str(rule["file"]))
-                break
+            if isinstance(rule, dict) and rule.get("use") == "authFile":
+                settings_map = rule.get("settings")
+                if isinstance(settings_map, dict) and settings_map.get("path"):
+                    auth_file_path = Path(str(settings_map["path"]))
+                    break
+                if rule.get("file"):
+                    auth_file_path = Path(str(rule["file"]))
+                    break
         if auth_file_path is None or not auth_file_path.exists():
             return True
         auth_data = yaml.safe_load(auth_file_path.read_text(encoding="utf-8")) or {}
-        keys = auth_data.get("apiKeys") or []
+        keys: list[str] = []
+        if isinstance(auth_data.get("keys"), list):
+            keys = [str(entry["key"]) for entry in auth_data["keys"] if isinstance(entry, dict) and entry.get("key")]
+        elif isinstance(auth_data.get("apiKeys"), list):
+            keys = [str(k) for k in auth_data["apiKeys"]]
         if not keys:
             return True
         if not auth_header.lower().startswith("bearer "):

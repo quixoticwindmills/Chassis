@@ -17,11 +17,12 @@ This guide is structured for both **human maintainers** and **coding agents** up
 
 | Component ID | Upstream Repo | Launch Model | Native Doctor / Validate |
 | --- | --- | --- | --- |
-| `llama-swap` | `mostlygeek/llama-swap` | Decoupled sibling (`-watch-config`) | `llama-swap -config <tmp> -validate` + ephemeral contract canary |
+| `llama-swap` | `mostlygeek/llama-swap` (`v286` verified) | Decoupled sibling (`-watch-config`) | `llama-swap -config <tmp> -validate` (`authFile` `settings.path` + explicit grants, `capacity.pools`, `evict_cost`, `cmdStop` wait) + ephemeral contract canary |
 | `llama.cpp:baseline` | `ggml-org/llama.cpp` | CLI flags (`llama-server`) | `--help` flag diff + OpenAI/Anthropic SSE + sanity canary |
-| `llama.cpp:llamAmpere` | `JakeATX/llamAmpere` | CLI flags (`llama-server`, `sm_86`) | `--help` flag diff (`--preset`, `--moe-ram-mib`, `--sjkvarn-body-type`) + canary |
+| `llama.cpp:llamAmpere` | `JakeATX/llamAmpere` (`v0.9.3` verified) | CLI flags (`llama-server`, `sm_86`) | `--help` flag diff (`--preset`, `--moe-ram-mib`, `--sjkvarn-body-type`, `--spec-draft-n-min-adaptive`, `--draft-temp-scale`, `--embd-gpu`/`--embd-host`, `--moe-cache-prior*`, `--agent-loop-warn`/`--agent-loop-block`) + canary |
 | `strata:baseline` | `niko1221/strata` | Synthesized `engine_config.json` | `serve --help` + JSON schema + canary |
-| `strata:basalt` | `jesdga95/basalt` | Synthesized `engine_config.json` (`sm_120`) | `basalt doctor` + CUDA 13 `cuBLAS` check + canary |
+| `strata:basalt` | `jesdga95/basalt` (`v0.10.0` schema) | Synthesized `engine_config.json` (`sm_120`, OpenAI + Anthropic) | `basalt doctor` + CUDA 13 `cuBLAS` check + strict `basalt_config.schema.json` + canary |
+| `strata:basalt-ampere` | `dunkman/Basalt-Ampere` (`v0.10.0-ampere.2` verified) | Synthesized `engine_config.json` (`sm_86` / `sm_80`, OpenAI + Anthropic) | `basalt doctor` + CUDA 13 `cuBLAS` check + strict `basalt_config.schema.json` (`k8v4`/`k8v5`/`nvfp4` KV) + canary |
 | `ninfer:official` / `community` | NInfer (`ninfer-serve`) | Synthesized `engine_config.toml` | `--help` + TOML schema + canary |
 | `exllamav3:tabbyapi` | ExLlamaV3 / TabbyAPI | Confined `uv` venv + `config.yml` | Venv health + `/v1/models` + `useModelName` check |
 
@@ -48,19 +49,24 @@ Inspect the emitted JSON and Markdown reports under `$CHASSIS_HOME/data/logs/upd
 
 ### 2. Adapting Breaking Upstream Flag / Schema Diffs (Coding-Agent Loop)
 
-When `assess` reports `verdict: "fail"`:
+When `assess` reports `verdict: "fail"` — or before promoting any major upstream release:
 
-1. Read `flag_diff.breaking_removed_flags` and `flag_diff.added_flags` in the assessment JSON report.
-2. Locate the corresponding adapter under `src/chassis/engines/`:
+1. **Inspect upstream source & schema directly (don't rely on prose release notes or mocks alone):**
+   - For **`llama-swap`**: diff upstream `docs/config.example.yaml` and `docs/kb/guides/api-integration/api-keys-and-auth.md`. Always run the **real** staged `llama-swap -config <tmp> -validate` binary against a full Chassis-compiled config (including `authFile`, `capacity.pools`, `evict_cost`, `profiles`, `setParamsByID`, `stripParams`, and `hooks.on_startup`).
+   - For **`llama.cpp` / `llamAmpere`**: inspect upstream `src/llama-arch.cpp` (for exact GGUF `general.architecture` strings) and `common/arg.cpp` (or `--help`) for exact CLI flags, new KV cache types, and environment variables.
+   - Check for **lifecycle/persistence changes** (e.g., `llama-swap v285` persistent pause state requiring `recovery_journal.json` boot replay, or `v286` waiting on `cmdStop`).
+2. Read `flag_diff.breaking_removed_flags` and `flag_diff.added_flags` in the assessment JSON report.
+3. Locate and update the corresponding adapter, compiler, estimator, or test double:
    - `llama.cpp` / `llamAmpere` → `src/chassis/engines/llama_cpp.py`
    - `Strata` / `Basalt` → `src/chassis/engines/strata.py`
    - `NInfer` → `src/chassis/engines/ninfer.py`
    - `ExLlamaV3` → `src/chassis/engines/exllamav3.py`
-   - `llama-swap` compiler → `src/chassis/router/compiler.py`
-3. Update flag names or synthesized JSON/TOML/YAML keys in the adapter/compiler.
+   - `llama-swap` compiler & auth → `src/chassis/router/compiler.py`, `src/chassis/core/secrets.py`
+   - **KV cache estimator sync:** If an engine adds new KV quant types (e.g., `sjkvarn4..8`), add their bits-per-element to `KV_BITS_PER_ELEMENT` in `src/chassis/bench/estimator.py` so analytical `n_ctx` seeding doesn't silently fall back to `8.5` bits (`q8_0`).
+   - **Test-double parity:** Update `tests/fakes/fake_llama_swap.py` whenever `llama-swap` changes accepted/rejected config keys or `authFile` grants so offline CI unit tests stay faithful to the real binary.
 4. Run the unified adapter contract suite and router compiler tests:
    ```bash
-   pytest tests/contract/test_all_adapters.py tests/unit/test_router_compiler.py tests/integration/test_update_canary.py
+   pytest tests/contract/test_all_adapters.py tests/contract/test_adapter_llama_cpp.py tests/unit/test_router_compiler.py tests/unit/test_secrets_recovery.py tests/integration/test_update_canary.py
    ```
 5. Re-run `chassis update assess` until `verdict` is `"pass"`.
 

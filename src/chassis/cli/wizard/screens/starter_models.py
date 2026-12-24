@@ -1,4 +1,4 @@
-"""Step 4: VRAM-Tiered Starter Models with Live Segmented VRAM + Host RAM Fit Meter."""
+"""Step 4/8: VRAM-Tiered Starter Models with Live Segmented Model vs. KV Cache + RAM Fit Meter."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from chassis.library.hf_downloader import load_starter_models
 
 
 class StarterModelsScreen(Screen[None]):
-    """Step 4/8: Pick a starter model or skip (always pinned #1) with live VRAM/RAM fit meter."""
+    """Step 4/8: Pick a starter model or skip (always pinned #1) with live Model/KV/RAM fit meter."""
 
     def __init__(self, **kwargs: object) -> None:
         super().__init__(**kwargs)
@@ -23,15 +23,20 @@ class StarterModelsScreen(Screen[None]):
 
     def compose(self) -> ComposeResult:
         hw = self.app.hardware  # type: ignore[attr-defined]
+        cfg = self.app.wizard_config  # type: ignore[attr-defined]
         usable_vram = sum(g.vram_usable_mib for g in hw.gpus) if (hw and hw.gpus) else 24576
         usable_ram = hw.host_memory.ram_usable_mib if hw else 32768
 
-        # Always pin "Skip / Use Existing Local Models" as option #1
         skip_entry: dict[str, Any] = {
             "id": "skip",
             "name": "Skip / Use Existing Local Models",
         }
-        catalog = load_starter_models()
+        catalog = load_starter_models(
+            max_vram_mib=usable_vram,
+            max_ram_mib=usable_ram,
+            selected_engines=cfg.selected_engines,
+            include_upcoming=False,
+        )
         self._entries = [skip_entry, *catalog]
 
         options = [
@@ -46,7 +51,11 @@ class StarterModelsScreen(Screen[None]):
 
         yield Header(show_clock=False)
         with Vertical(classes="wizard-body"):
-            yield Static("Step 4/8 — VRAM-Tiered Starter Models", classes="step-title")
+            yield Static("Step 4/8 — VRAM-Tiered Starter Models (Optional)", classes="step-title")
+            yield Static(
+                "Filtered to your rig's usable VRAM/RAM and selected engines. "
+                "If chosen, download runs after Step 8 review:"
+            )
             yield OptionList(*options, id="model-list")
             yield FitMeterWidget(
                 usable_vram_mib=usable_vram,
@@ -55,8 +64,21 @@ class StarterModelsScreen(Screen[None]):
             )
             with Horizontal(classes="nav-bar"):
                 yield Button("← Back", id="btn-back")
-                yield Button("Next: Security & Network →", id="btn-next", variant="primary")
+                yield Button("Next: Model Types & Roles →", id="btn-next", variant="primary")
         yield Footer()
+
+    def on_mount(self) -> None:
+        cfg = self.app.wizard_config  # type: ignore[attr-defined]
+        opt_list = self.query_one("#model-list", OptionList)
+        target_idx = 0
+        for idx, entry in enumerate(self._entries):
+            if str(entry["id"]) == cfg.selected_starter_model:
+                target_idx = idx
+                break
+        else:
+            cfg.selected_starter_model = "skip"
+        opt_list.highlighted = target_idx
+        self.query_one("#fit-meter", FitMeterWidget).update_for_model(self._entries[target_idx])
 
     def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
         idx = event.option_index
@@ -70,4 +92,4 @@ class StarterModelsScreen(Screen[None]):
             self.app.pop_screen()
             return
         if event.button.id == "btn-next":
-            self.app.push_screen("security")
+            self.app.push_screen("roles")

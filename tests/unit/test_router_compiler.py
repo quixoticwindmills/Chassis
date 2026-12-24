@@ -68,7 +68,7 @@ def _hw() -> HardwareProfile:
 def test_compiler_setparams_non_duplication_profiles_and_auth(tmp_path: Path) -> None:
     ws = Workspace(tmp_path / "ws")
     ws.ensure_layout()
-    ws.auth_yaml.write_text("apiKeys: []\n", encoding="utf-8")
+    ws.auth_yaml.write_text("roles: []\nkeys: []\n", encoding="utf-8")
 
     slot = SlotConfig(
         slot_id="qwen4-35b-gpu1",
@@ -116,15 +116,19 @@ def test_compiler_setparams_non_duplication_profiles_and_auth(tmp_path: Path) ->
     assert cfg["includeAliasesInList"] is True
     assert cfg["routing"]["router"]["use"] == "capacity"
     assert cfg["routing"]["router"]["settings"]["capacity"] == {
-        "gpu0": 23552,
-        "gpu1": 24320,
-        "ram": 58000,
+        "pools": {
+            "gpu0": 23552,
+            "gpu1": 24320,
+            "ram": 58000,
+        }
     }
     assert cfg["auth"][0]["use"] == "authFile"
+    assert cfg["auth"][0]["settings"]["path"] == str(ws.auth_yaml.resolve())
     assert cfg["hooks"]["on_startup"] == {"preload": ["qwen4-35b-gpu1"], "profile": "daily_driver"}
     assert cfg["profiles"]["daily_driver"]["pins"]["coder"] == "qwen4-35b:coding"
 
     m = cfg["models"]["qwen4-35b-gpu1"]
+    assert m["evict_cost"] == 20
     assert m["aliases"] == ["qwen4-35b:plain"]
     # Parameterized VirtualAlias MUST NOT appear in aliases:
     assert "qwen4-35b:coding" not in m["aliases"]

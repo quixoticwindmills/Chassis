@@ -23,6 +23,7 @@ DEFAULT_COMPONENT_REPOS: dict[str, str] = {
     "llama.cpp:llamAmpere": "JakeATX/llamAmpere",
     "strata:baseline": "niko1221/strata",
     "strata:basalt": "jesdga95/basalt",
+    "strata:basalt-ampere": "dunkman/Basalt-Ampere",
 }
 
 _SAFE_NAME_RE = re.compile(r"[^a-zA-Z0-9._-]+")

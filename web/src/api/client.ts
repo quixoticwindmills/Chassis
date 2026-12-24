@@ -1,6 +1,9 @@
 import type {
   AuditEvent,
   ChatTemplateRecord,
+  CompanionAsset,
+  CompanionKind,
+  DiscoveredMediaFile,
   HardwareProfile,
   LoraRecord,
   MatrixRow,
@@ -103,6 +106,27 @@ export const api = {
       body: JSON.stringify({ path }),
     }),
   getFamilies: () => req<{ families: ModelFamily[] }>("/api/v1/families"),
+  getDiscoveredMedia: () => req<{ media: DiscoveredMediaFile[] }>("/api/v1/artifacts/media"),
+  attachFamilyCompanion: (
+    familyId: string,
+    payload: {
+      kind: CompanionKind;
+      path: string;
+      name?: string;
+      hf_repo?: string;
+      variant_ids?: string[];
+      set_as_default_mmproj?: boolean;
+    },
+  ) =>
+    req<{ families: ModelFamily[]; companion: CompanionAsset }>(
+      `/api/v1/families/${encodeURIComponent(familyId)}/companions`,
+      { method: "POST", body: JSON.stringify(payload) },
+    ),
+  detachFamilyCompanion: (familyId: string, assetId: string) =>
+    req<{ families: ModelFamily[]; deleted: boolean }>(
+      `/api/v1/families/${encodeURIComponent(familyId)}/companions/${encodeURIComponent(assetId)}`,
+      { method: "DELETE" },
+    ),
   assignArtifactToFamily: (
     familyId: string,
     payload: { artifact_id: string; family_name?: string; hf_repo?: string; default_template_id?: string },

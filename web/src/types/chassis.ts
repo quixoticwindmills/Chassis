@@ -126,6 +126,28 @@ export interface ModelArtifact {
   metadata: Record<string, unknown>;
 }
 
+export type CompanionKind = "mmproj" | "vision" | "audio" | "media" | "drafter";
+
+export interface CompanionAsset {
+  asset_id: string;
+  kind: CompanionKind;
+  name: string;
+  path: string;
+  size_bytes: number;
+  sha256: string | null;
+  hf_repo: string | null;
+  variant_ids: string[];
+  auto_discovered?: boolean;
+}
+
+export interface DiscoveredMediaFile {
+  kind: CompanionKind;
+  name: string;
+  path: string;
+  size_bytes: number;
+  root_id: string;
+}
+
 export interface ModelFamily {
   family_id: string;
   name: string;
@@ -134,6 +156,10 @@ export interface ModelFamily {
   arch: string | null;
   params: string;
   default_template_id: string | null;
+  default_mmproj_path: string | null;
+  companions: CompanionAsset[];
+  has_vision?: boolean;
+  has_audio?: boolean;
   artifact_ids: string[];
   variants: ModelArtifact[];
 }
@@ -180,6 +206,8 @@ export interface SlotConfig {
     parallel: number;
     kv_quant: { k: string; v: string };
     chat_template_id: string | null;
+    enable_vision: boolean;
+    mmproj_path: string | null;
     quality_shortcuts: string[];
     strip_params: string[];
     loaded_loras: { id: number; lora_id: string; default_scale: number }[];

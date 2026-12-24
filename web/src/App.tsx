@@ -303,6 +303,8 @@ export function App() {
         parallel: 1,
         kv_quant: { k: "q8_0", v: "q8_0" },
         chat_template_id: family.default_template_id,
+        enable_vision: true,
+        mmproj_path: null,
         quality_shortcuts: [],
         strip_params: [],
         loaded_loras: [],

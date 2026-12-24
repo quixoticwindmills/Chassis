@@ -81,7 +81,7 @@ _GGUF_FILE_TYPES: dict[int, str] = {
 }
 
 _QUANT_FILENAME_RE = re.compile(
-    r"(?:^|[-_.])((?:I?Q[1-8]_[01KMNSX_]+|BF16|F16|F32|FP8|NVFP4|MXFP4|EXL3|TQ[12]_0))(?:[-_.]|$)",
+    r"(?:^|[-_.])((?:UD-)?(?:I?Q[1-8]_[01KLMNSX_]+|BF16|F16|F32|FP8|NVFP4|MXFP4|EXL3|TQ[12]_0))(?:[-_.]|$)",
     re.IGNORECASE,
 )
 _SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
@@ -106,6 +106,8 @@ class GgufHeaderInfo:
     n_ctx_train: int | None = None
     n_expert: int | None = None
     n_expert_used: int | None = None
+    attention_layer_count: int | None = None
+    sliding_window: int | None = None
     has_chat_template: bool = False
     general_type: str | None = None
     raw_kv: dict[str, Any] = field(default_factory=dict)
@@ -137,7 +139,7 @@ def _read_value(fh: BinaryIO, val_type: int, *, capture_arrays: bool = False) ->
         elem_type, count = struct.unpack("<IQ", _read_exact(fh, 12))
         if elem_type in _SCALAR_STRUCTS:
             elem_size = struct.calcsize(_SCALAR_STRUCTS[elem_type])
-            if not capture_arrays or count > 64:
+            if not capture_arrays or count > 256:
                 fh.seek(elem_size * count, 1)
                 return f"<array:{count}>"
             return [
@@ -205,6 +207,17 @@ def parse_gguf_header(path: Path) -> GgufHeaderInfo:
     n_ctx_train = _arch_int("context_length")
     n_expert = _arch_int("expert_count")
     n_expert_used = _arch_int("expert_used_count")
+    sliding_window = _arch_int("attention.sliding_window")
+
+    # Hybrid linear-attention / SWA models (e.g. nemochonk, nemotron_h_moe) store per-layer head_count_kv
+    # where linear/recurrent layers have 0 KV heads; count positive entries for accurate KV sizing.
+    attention_layer_count: int | None = None
+    if arch:
+        raw_hkv = kv.get(f"{arch}.attention.head_count_kv")
+        if isinstance(raw_hkv, list) and raw_hkv and all(isinstance(v, int) for v in raw_hkv):
+            pos = sum(1 for v in raw_hkv if v > 0)
+            if 0 < pos < len(raw_hkv):
+                attention_layer_count = pos
 
     key_len = _arch_int("attention.key_length")
     val_len = _arch_int("attention.value_length")
@@ -231,6 +244,8 @@ def parse_gguf_header(path: Path) -> GgufHeaderInfo:
         n_ctx_train=n_ctx_train,
         n_expert=n_expert,
         n_expert_used=n_expert_used,
+        attention_layer_count=attention_layer_count,
+        sliding_window=sliding_window,
         has_chat_template="tokenizer.chat_template" in kv,
         general_type=general_type,
         raw_kv=kv,
@@ -267,6 +282,44 @@ def _find_companion_file(directory: Path, patterns: tuple[str, ...]) -> str | No
         if matches:
             return str(matches[0].resolve())
     return None
+
+
+def _find_all_companion_files(directory: Path) -> list[dict[str, Any]]:
+    """Discover sibling mmproj/vision/audio/media/drafter files in a model directory."""
+    patterns: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("mmproj", ("*mmproj*.gguf", "*mmproj*.safetensors", "*mmproj*.bin")),
+        ("vision", ("*vision*.gguf", "*clip*.gguf", "*perception*.gguf")),
+        ("audio", ("*audio*.gguf", "*whisper*.gguf")),
+        ("media", ("*media*.gguf", "*projector*.gguf")),
+        ("drafter", ("*draft*.gguf", "*dflash*.gguf", "*dflash*.basalt", "*mtp*.gguf")),
+    )
+    discovered: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for kind, globs in patterns:
+        for pat in globs:
+            for match in sorted(directory.glob(pat)):
+                if not match.is_file():
+                    continue
+                resolved = str(match.resolve())
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                discovered.append(
+                    {
+                        "kind": kind,
+                        "name": match.name,
+                        "path": resolved,
+                        "size_bytes": match.stat().st_size,
+                    }
+                )
+    return discovered
+
+
+def _is_companion_gguf_filename(name_lower: str) -> bool:
+    return any(
+        tok in name_lower
+        for tok in ("mmproj", "projector", "-vision-", "_vision_", "vision_encoder", "perception")
+    )
 
 
 def _parse_hf_config_json(config_path: Path) -> dict[str, Any]:
@@ -325,8 +378,25 @@ def inspect_gguf_artifact(
     else:
         sha256 = hashlib.sha256(f"{resolved}:{total_size}".encode()).hexdigest()
 
-    mmproj = _find_companion_file(resolved.parent, ("*mmproj*.gguf",))
-    drafter = _find_companion_file(resolved.parent, ("*draft*.gguf", "*dflash*.gguf"))
+    mmproj = _find_companion_file(
+        resolved.parent,
+        ("*mmproj*.gguf", "*vision*.gguf", "*clip*.gguf", "*perception*.gguf", "*projector*.gguf"),
+    )
+    drafter = _find_companion_file(resolved.parent, ("*draft*.gguf", "*dflash*.gguf", "*mtp*.gguf"))
+    companions = _find_all_companion_files(resolved.parent)
+
+    meta: dict[str, Any] = {
+        "gguf_version": header.version,
+        "tensor_count": header.tensor_count,
+        "has_chat_template": header.has_chat_template,
+        "shard_count": len(shards),
+        "shards": [str(p) for p in shards],
+        "media_companions": companions,
+    }
+    if header.attention_layer_count is not None:
+        meta["attention_layer_count"] = header.attention_layer_count
+    if header.sliding_window is not None:
+        meta["sliding_window"] = header.sliding_window
 
     return ModelArtifact(
         artifact_id=f"sha256:{sha256[:16]}",
@@ -346,13 +416,7 @@ def inspect_gguf_artifact(
         n_expert_used=header.n_expert_used,
         mmproj_path=mmproj,
         drafter_path=drafter,
-        metadata={
-            "gguf_version": header.version,
-            "tensor_count": header.tensor_count,
-            "has_chat_template": header.has_chat_template,
-            "shard_count": len(shards),
-            "shards": [str(p) for p in shards],
-        },
+        metadata=meta,
     )
 
 
@@ -375,6 +439,15 @@ def inspect_single_container_artifact(
     dims = _extract_hf_model_dims(_parse_hf_config_json(sibling_cfg)) if sibling_cfg.is_file() else {}
     quant_match = _QUANT_FILENAME_RE.search(resolved.name)
     default_quant = "NVFP4" if fmt == "basalt" else (quant_match.group(1).upper() if quant_match else None)
+    mmproj = _find_companion_file(
+        resolved.parent,
+        ("*mmproj*", "*vision*.gguf", "*vision*.safetensors"),
+    )
+    drafter = _find_companion_file(
+        resolved.parent,
+        ("*draft*", "*dflash*", "*mtp*"),
+    )
+    companions = _find_all_companion_files(resolved.parent)
     return ModelArtifact(
         artifact_id=f"sha256:{sha256[:16]}",
         name=resolved.stem,
@@ -391,6 +464,9 @@ def inspect_single_container_artifact(
         n_ctx_train=dims.get("n_ctx_train"),
         n_expert=dims.get("n_expert"),
         n_expert_used=dims.get("n_expert_used"),
+        mmproj_path=mmproj,
+        drafter_path=drafter,
+        metadata={"media_companions": companions} if companions else {},
     )
 
 
@@ -447,6 +523,11 @@ def inspect_directory_artifact(
     else:
         sha256 = hashlib.sha256(f"{resolved}:{total_size}".encode()).hexdigest()
 
+    mmproj = _find_companion_file(resolved, ("*mmproj*",)) or _find_companion_file(
+        resolved.parent, ("*mmproj*",)
+    )
+    has_embedded_vision = isinstance(cfg.get("vision_config"), dict)
+    has_embedded_audio = isinstance(cfg.get("audio_config"), dict)
     return ModelArtifact(
         artifact_id=f"sha256:{sha256[:16]}",
         name=resolved.name,
@@ -463,7 +544,13 @@ def inspect_directory_artifact(
         n_ctx_train=dims.get("n_ctx_train"),
         n_expert=dims.get("n_expert"),
         n_expert_used=dims.get("n_expert_used"),
-        metadata={"file_count": len(weight_files)},
+        mmproj_path=mmproj,
+        metadata={
+            "file_count": len(weight_files),
+            "has_embedded_vision": has_embedded_vision,
+            "has_embedded_audio": has_embedded_audio,
+            "media_companions": _find_all_companion_files(resolved),
+        },
     )
 
 
@@ -519,16 +606,16 @@ class ArtifactRegistry:
                 continue
             low = path.name.lower()
             if low.endswith(".gguf"):
-                # Skip companion mmproj/drafters and non-first GGUF shards
-                if "mmproj" in low:
+                # Skip companion mmproj/vision/projector files and non-first GGUF shards
+                if _is_companion_gguf_filename(low):
                     continue
                 shard_m = _SHARD_RE.match(path.name)
                 if shard_m and int(shard_m.group(2)) != 1:
                     continue
                 try:
                     header = parse_gguf_header(path)
-                    if header.general_type == "adapter":
-                        continue  # LoRA adapters belong in data/loras, not base models
+                    if header.general_type == "adapter" or (header.arch or "").lower() in {"clip", "projector"}:
+                        continue  # LoRA adapters & mmproj/vision projectors are companions, not base LLMs
                     art = inspect_gguf_artifact(path, root_id=root_id, compute_sha256=compute_sha256)
                     if art.path not in seen_paths:
                         seen_paths.add(art.path)
@@ -586,3 +673,19 @@ class ArtifactRegistry:
             if art.artifact_id == artifact_id or art.sha256 == artifact_id:
                 return art
         return None
+
+    def scan_media_companions(self) -> list[dict[str, Any]]:
+        """Discover all standalone mmproj, vision, audio, media, and drafter files across all roots."""
+        results: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for root in self.list_roots():
+            root_dir = Path(root["path"])
+            if not root_dir.is_dir():
+                continue
+            dirs = [root_dir, *(p for p in sorted(root_dir.rglob("*")) if p.is_dir())]
+            for d in dirs:
+                for item in _find_all_companion_files(d):
+                    if item["path"] not in seen:
+                        seen.add(item["path"])
+                        results.append({**item, "root_id": root["root_id"]})
+        return results

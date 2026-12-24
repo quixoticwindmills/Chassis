@@ -600,6 +600,53 @@ export function SlotInspector({
                   </label>
                 </div>
 
+                {/* Vision / mmproj Multimodal Control */}
+                <div className="pt-2 border-t ch-divider space-y-2">
+                  <label className="inline-flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={draft.runtime.enable_vision}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          runtime: { ...draft.runtime, enable_vision: e.target.checked },
+                        })
+                      }
+                      style={{ accentColor: "var(--ch-accent)" }}
+                    />
+                    <span>Enable Vision / Multimodal (mmproj)</span>
+                  </label>
+                  {draft.runtime.enable_vision && (
+                    <label className="block space-y-1">
+                      <span className="text-[var(--ch-muted)]">mmproj / Vision File Override</span>
+                      <select
+                        value={draft.runtime.mmproj_path ?? ""}
+                        onChange={(e) =>
+                          setDraft({
+                            ...draft,
+                            runtime: { ...draft.runtime, mmproj_path: e.target.value || null },
+                          })
+                        }
+                        className="w-full px-2.5 py-1.5 rounded-lg ch-btn font-mono"
+                      >
+                        <option value="">
+                          Model Family / Variant Default
+                          {family?.default_mmproj_path
+                            ? ` (${family.default_mmproj_path.split("/").pop()})`
+                            : ""}
+                        </option>
+                        {(family?.companions ?? [])
+                          .filter((c) => c.kind === "mmproj" || c.kind === "vision" || c.kind === "media")
+                          .map((c) => (
+                            <option key={c.asset_id} value={c.path}>
+                              {c.name} ({c.kind})
+                            </option>
+                          ))}
+                      </select>
+                    </label>
+                  )}
+                </div>
+
                 {loras.length > 0 && (
                   <div className="space-y-1.5 pt-2 border-t ch-divider">
                     <div className="text-[var(--ch-muted)]">Attached LoRAs</div>

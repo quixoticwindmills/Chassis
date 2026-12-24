@@ -89,24 +89,55 @@ class SecretsStore:
         return True
 
     # ------------------------------------------------------------------
-    # Inference router auth.yaml (llama-swap authFile with sha256: hashes)
+    # Inference router auth.yaml (llama-swap v285+ authFile with sha256: hashes)
     # ------------------------------------------------------------------
     def load_auth_keys(self) -> list[str]:
         path = self.workspace.auth_yaml
         if not path.exists():
             return []
         data: Any = read_yaml(path)
-        if isinstance(data, dict):
-            keys = data.get("apiKeys", [])
-            return [str(k) for k in keys] if isinstance(keys, list) else []
-        return []
+        if not isinstance(data, dict):
+            return []
+        # llama-swap v285+ authFile format: keys: [{name, key, roles}]
+        keys_entries = data.get("keys")
+        if isinstance(keys_entries, list):
+            extracted: list[str] = []
+            for entry in keys_entries:
+                if isinstance(entry, dict) and entry.get("key"):
+                    extracted.append(str(entry["key"]))
+            return extracted
+        # Legacy fallback: apiKeys: [sha256:...]
+        legacy = data.get("apiKeys", [])
+        return [str(k) for k in legacy] if isinstance(legacy, list) else []
 
     def write_auth_keys(self, hashed_keys: list[str]) -> Path:
-        """Write sha256-hashed keys to config/auth.yaml with chmod 0600."""
-        for key in hashed_keys:
+        """Write sha256-hashed keys to config/auth.yaml in llama-swap v285+ authFile format (chmod 0600)."""
+        deduped = list(dict.fromkeys(hashed_keys))
+        for key in deduped:
             if not key.startswith("sha256:"):
                 raise ValueError("auth.yaml must only store 'sha256:' hashed keys")
-        payload = {"apiKeys": list(dict.fromkeys(hashed_keys))}
+        payload: dict[str, Any] = {
+            "roles": [
+                {
+                    "name": "chassis_admin",
+                    "grants": [
+                        "inference",
+                        "operator",
+                        "upstream",
+                        {"model": "**"},
+                        {"allowHeaderFlag": "*"},
+                    ],
+                }
+            ],
+            "keys": [
+                {
+                    "name": f"chassis-key-{idx}",
+                    "key": hashed,
+                    "roles": ["chassis_admin"],
+                }
+                for idx, hashed in enumerate(deduped, start=1)
+            ],
+        }
         atomic_write_yaml(self.workspace.auth_yaml, payload, mode=0o600)
         return self.workspace.auth_yaml
 

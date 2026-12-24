@@ -50,8 +50,14 @@ class LlamaCppAdapter:
                 shortcuts.append(tag)
         return shortcuts
 
+    def _effective_mmproj_path(self, slot: SlotConfig, artifact: ModelArtifact) -> str | None:
+        if not slot.runtime.enable_vision:
+            return None
+        return slot.runtime.mmproj_path or artifact.mmproj_path
+
     def _collect_ro_binds(
         self,
+        slot: SlotConfig,
         artifact: ModelArtifact,
         binary_path: Path,
         template_path: Path | None,
@@ -61,8 +67,9 @@ class LlamaCppAdapter:
         model_path = Path(artifact.path).resolve()
         for shard in find_gguf_shards(model_path):
             binds.append(str(shard.resolve()))
-        if artifact.mmproj_path:
-            binds.append(str(Path(artifact.mmproj_path).resolve()))
+        mmproj = self._effective_mmproj_path(slot, artifact)
+        if mmproj:
+            binds.append(str(Path(mmproj).resolve()))
         if artifact.drafter_path:
             binds.append(str(Path(artifact.drafter_path).resolve()))
         if template_path is not None:
@@ -70,6 +77,33 @@ class LlamaCppAdapter:
         for lora_id in sorted(lora_paths):
             binds.append(str(lora_paths[lora_id].resolve()))
         return list(dict.fromkeys(binds))
+
+    def _append_sampler_and_reasoning_args(self, argv: list[str], slot: SlotConfig) -> None:
+        existing_flags = set(slot.runtime.extra_args)
+        sampler = slot.sampler
+        flag_pairs: tuple[tuple[str, Any], ...] = (
+            ("--temp", sampler.temperature),
+            ("--top-p", sampler.top_p),
+            ("--top-k", sampler.top_k),
+            ("--min-p", sampler.min_p),
+            ("--repeat-penalty", sampler.repeat_penalty),
+            ("--presence-penalty", sampler.presence_penalty),
+            ("--frequency-penalty", sampler.frequency_penalty),
+            ("--seed", sampler.seed),
+        )
+        for flag, value in flag_pairs:
+            if value is not None and flag not in existing_flags:
+                argv.extend([flag, str(value)])
+
+        reasoning = (slot.reasoning_mode or "").strip().lower()
+        has_reasoning_override = bool(
+            existing_flags & {"--reasoning", "--reasoning-budget", "--reasoning-effort", "--reasoning-format"}
+        )
+        if not has_reasoning_override:
+            if reasoning == "off":
+                argv.extend(["--reasoning-budget", "0"])
+            elif reasoning in {"low", "medium", "high"}:
+                argv.extend(["--reasoning", "on", "--reasoning-effort", reasoning])
 
     def _append_variant_args(
         self,
@@ -129,13 +163,16 @@ class LlamaCppAdapter:
         if template_path is not None:
             argv.extend(["--chat-template-file", str(template_path.resolve())])
 
-        if artifact.mmproj_path:
-            argv.extend(["--mmproj", str(Path(artifact.mmproj_path).resolve())])
+        mmproj = self._effective_mmproj_path(slot, artifact)
+        if mmproj:
+            argv.extend(["--mmproj", str(Path(mmproj).resolve())])
 
         if lora_paths:
             argv.append("--lora-init-without-apply")
             for lora_idx in sorted(lora_paths):
                 argv.extend(["--lora", str(lora_paths[lora_idx].resolve())])
+
+        self._append_sampler_and_reasoning_args(argv, slot)
 
         env_overrides: dict[str, str] = {}
         self._append_variant_args(argv, env_overrides, slot, artifact, hw)
@@ -143,7 +180,7 @@ class LlamaCppAdapter:
         if slot.runtime.extra_args:
             argv.extend(slot.runtime.extra_args)
 
-        ro_binds = self._collect_ro_binds(artifact, binary_path, template_path, lora_paths)
+        ro_binds = self._collect_ro_binds(slot, artifact, binary_path, template_path, lora_paths)
         return LaunchSpec(
             argv=argv,
             env_overrides=env_overrides,
@@ -249,6 +286,17 @@ class LlamAmpereAdapter(LlamaCppAdapter):
     def matches_hardware(self, hw: HardwareProfile) -> bool:
         return any(g.sm_major == 8 and g.sm_minor == 6 for g in hw.gpus)
 
+    def active_quality_shortcuts(self, slot: SlotConfig) -> list[str]:
+        shortcuts = super().active_quality_shortcuts(slot)
+        overrides = slot.runtime.engine_config_overrides
+        extra = set(slot.runtime.extra_args)
+        if (
+            (overrides.get("moe_cache_prior") is not None and float(overrides["moe_cache_prior"]) > 0)
+            or "--moe-cache-prior" in extra
+        ) and "moe_cache_prior" not in shortcuts:
+            shortcuts.append("moe_cache_prior")
+        return shortcuts
+
     def _append_variant_args(
         self,
         argv: list[str],
@@ -281,17 +329,69 @@ class LlamAmpereAdapter(LlamaCppAdapter):
         elif any(k.startswith("sjkvarn") for k in kv_names) and "--sjkvarn-body-type" not in extra:
             argv.extend(["--sjkvarn-body-type", "auto"])
 
-        # DFlash 2 / DSpark / MTP speculative decoding
+        # DFlash 2 / DSpark / MTP speculative decoding (llamAmpere v0.9.2+)
         if artifact.drafter_path and "-md" not in extra and "--model-draft" not in extra:
             argv.extend(["-md", str(Path(artifact.drafter_path).resolve())])
         if "spec_type" in overrides and "--spec-type" not in extra:
             argv.extend(["--spec-type", str(overrides["spec_type"])])
+        if "spec_draft_n_min_adaptive" in overrides and "--spec-draft-n-min-adaptive" not in extra:
+            argv.extend(["--spec-draft-n-min-adaptive", str(int(overrides["spec_draft_n_min_adaptive"]))])
         if "spec_draft_n_max" in overrides and "--spec-draft-n-max" not in extra:
             argv.extend(["--spec-draft-n-max", str(int(overrides["spec_draft_n_max"]))])
+        if "spec_draft_window" in overrides and "--spec-draft-window" not in extra:
+            argv.extend(["--spec-draft-window", str(int(overrides["spec_draft_window"]))])
         if "spec_draft_p_min" in overrides and "--spec-draft-p-min" not in extra:
             argv.extend(["--spec-draft-p-min", str(overrides["spec_draft_p_min"])])
         if "spec_draft_vocab_map" in overrides and "--spec-draft-vocab-map" not in extra:
             argv.extend(["--spec-draft-vocab-map", str(overrides["spec_draft_vocab_map"])])
+
+        # Opt-in Agent Failure-Loop Guard (llamAmpere v0.9.2+)
+        if "agent_loop_warn" in overrides and "--agent-loop-warn" not in extra:
+            argv.extend(["--agent-loop-warn", str(int(overrides["agent_loop_warn"]))])
+        if "agent_loop_block" in overrides and "--agent-loop-block" not in extra:
+            argv.extend(["--agent-loop-block", str(int(overrides["agent_loop_block"]))])
+
+        # llamAmpere v0.9.3: DFlash-2 proposal temperature scaling
+        if (
+            "draft_temp_scale" in overrides
+            and "--draft-temp-scale" not in extra
+            and "--spec-draft-temp-scale" not in extra
+        ):
+            argv.extend(["--draft-temp-scale", str(overrides["draft_temp_scale"])])
+
+        # llamAmpere v0.9.3: token embedding placement (host RAM by default; --embd-gpu keeps on GPU)
+        if overrides.get("embd_gpu") is True and "--embd-gpu" not in extra and "--embd-host" not in extra:
+            argv.append("--embd-gpu")
+        elif overrides.get("embd_gpu") is False and "--embd-host" not in extra and "--embd-gpu" not in extra:
+            argv.append("--embd-host")
+
+        # llamAmpere v0.9.2.1+ / v0.9.3: decode-only MoE Cache-Prior bias & dynamic coding protection
+        if "moe_cache_prior" in overrides and "--moe-cache-prior" not in extra:
+            argv.extend(["--moe-cache-prior", str(overrides["moe_cache_prior"])])
+        if overrides.get("moe_cache_prior_code_dyn") is True and "--moe-cache-prior-code-dyn" not in extra:
+            argv.append("--moe-cache-prior-code-dyn")
+        elif overrides.get("moe_cache_prior_code_dyn") is False and "--no-moe-cache-prior-code-dyn" not in extra:
+            argv.append("--no-moe-cache-prior-code-dyn")
+        if "moe_cache_prior_code_prot_low" in overrides and "--moe-cache-prior-code-prot-low" not in extra:
+            argv.extend(["--moe-cache-prior-code-prot-low", str(int(overrides["moe_cache_prior_code_prot_low"]))])
+        if "moe_cache_prior_code_prot_high" in overrides and "--moe-cache-prior-code-prot-high" not in extra:
+            argv.extend(["--moe-cache-prior-code-prot-high", str(int(overrides["moe_cache_prior_code_prot_high"]))])
+        if "moe_cache_prior_code_scale" in overrides and "--moe-cache-prior-code-scale" not in extra:
+            argv.extend(["--moe-cache-prior-code-scale", str(overrides["moe_cache_prior_code_scale"])])
+        if "moe_cache_prior_layer_scale" in overrides and "--moe-cache-prior-layer-scale" not in extra:
+            argv.extend(["--moe-cache-prior-layer-scale", str(overrides["moe_cache_prior_layer_scale"])])
+        if "moe_cache_prior_margin_tau" in overrides and "--moe-cache-prior-margin-tau" not in extra:
+            argv.extend(["--moe-cache-prior-margin-tau", str(overrides["moe_cache_prior_margin_tau"])])
+
+        # llamAmpere v0.9.3: opt-in SJ-KVaRN 4/4 KV cache (e.g. Muse Glimmer 1.5)
+        if overrides.get("ink_kv44") is True:
+            env_overrides.setdefault("LLAMA_INK_KV44", "1")
+        elif overrides.get("ink_kv44") is False:
+            env_overrides.setdefault("LLAMA_INK_KV44", "0")
+
+        # Optional bit-packed attention mask for tight 8-12GB VRAM cards
+        if overrides.get("kq_mask_packed"):
+            env_overrides.setdefault("LLAMA_KQ_MASK_PACKED", "1")
 
         # P2P auto-gating: enforce safe layer split if P2P is unavailable on multi-GPU
         if (

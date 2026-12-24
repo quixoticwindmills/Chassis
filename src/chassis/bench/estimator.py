@@ -16,19 +16,26 @@ KV_BITS_PER_ELEMENT: dict[str, float] = {
     "fp16": 16.0,
     "bf16": 16.0,
     "q8_0": 8.5,
+    "sjkvarn8": 8.3,
     "int8": 8.2,
     "fp8": 8.0,
     "fp8_e4m3": 8.0,
     "q6_k": 6.6,
+    "k8v5": 6.8,
+    "sjkvarn6": 6.3,
+    "k8v4": 6.2,
     "turbo6": 6.2,
     "tq6": 6.2,
     "q5_1": 5.8,
     "q5_0": 5.5,
+    "sjkvarn5": 5.3,
     "turbo5": 5.2,
     "tq5": 5.2,
     "q4_1": 4.8,
     "q4_0": 4.5,
+    "nvfp4": 4.5,
     "iq4_nl": 4.5,
+    "sjkvarn4": 4.3,
     "turbo4": 4.2,
     "tq4": 4.2,
     "sjkvarn3": 3.3,
@@ -66,13 +73,33 @@ def kv_bits_for_quant(quant_name: str) -> float:
 
 
 def kv_bytes_per_token(artifact: ModelArtifact, kv_quant: KvQuant) -> float:
-    """Compute exact KV cache bytes per context token (for parallel=1) from artifact headers."""
-    n_layer = artifact.n_layer or 32
+    """Compute exact KV cache bytes per context token (for parallel=1) from artifact headers.
+
+    For hybrid linear-attention architectures (e.g. `nemochonk`, `nemotron_h_moe`) that expose
+    `attention_layer_count` in metadata, only full-KV attention layers are counted.
+    """
+    attn_layers = artifact.metadata.get("attention_layer_count")
+    if isinstance(attn_layers, int) and attn_layers > 0:
+        n_layer = attn_layers
+    else:
+        n_layer = artifact.n_layer or 32
     n_head_kv = artifact.n_head_kv or 8
     head_dim = artifact.head_dim or 128
     bits_k = kv_bits_for_quant(kv_quant.k)
     bits_v = kv_bits_for_quant(kv_quant.v)
     return float(n_layer * n_head_kv * head_dim) * ((bits_k + bits_v) / 8.0)
+
+
+def _effective_kv_tokens(artifact: ModelArtifact, n_ctx: int) -> float:
+    """Adjust effective KV token count for sliding-window hybrid models like Muse Glimmer (3:1 SWA)."""
+    arch = (artifact.arch or "").lower()
+    swa = artifact.metadata.get("sliding_window")
+    if arch == "muse-glimmer":
+        window = int(swa) if isinstance(swa, int) and swa > 0 else 2048
+        if n_ctx > window:
+            # 3 local SWA layers + 1 global attention layer repeating pattern
+            return 0.25 * n_ctx + 0.75 * window
+    return float(n_ctx)
 
 
 def estimate_memory_footprint(
@@ -90,7 +117,8 @@ def estimate_memory_footprint(
     kvq = kv_quant or KvQuant()
     weights_mib = max(1, int(round(artifact.size_bytes / MIB)))
     bpt = kv_bytes_per_token(artifact, kvq)
-    kv_mib = max(1, int(round((bpt * int(n_ctx) * max(1, int(parallel))) / MIB)))
+    eff_tokens = _effective_kv_tokens(artifact, int(n_ctx))
+    kv_mib = max(1, int(round((bpt * eff_tokens * max(1, int(parallel))) / MIB)))
     compute_overhead_mib = max(512, min(2048, int(round(weights_mib * 0.05)) + 384))
 
     if offload_strategy == "vram_only":

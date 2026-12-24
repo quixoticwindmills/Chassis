@@ -74,6 +74,7 @@ ALL_COMPONENT_IDS = [
     "strata:pancake-strata",
     "strata:UnbiasedStrata",
     "strata:basalt",
+    "strata:basalt-ampere",
     "ninfer:official",
     "ninfer:community",
     "exllamav3:tabbyapi",
@@ -203,3 +204,142 @@ async def test_basalt_cuda13_doctor_and_exllamav3_confined_uv_plan(tmp_path: Pat
     assert plan["env"]["UV_PYTHON_INSTALL_DIR"] == str(ws.python_dir)
     assert plan["env"]["UV_CACHE_DIR"] == str(ws.uv_cache_dir)
     assert str(ws.venvs_dir) in plan["venv_dir"]
+
+
+@pytest.mark.asyncio
+async def test_basalt_ampere_predicate_and_strict_v010_schema(tmp_path: Path) -> None:
+    from chassis.bench.estimator import kv_bits_for_quant
+    from chassis.core.models import SamplerSettings
+    from chassis.updates.fetcher import DEFAULT_COMPONENT_REPOS
+
+    registry = build_default_registry()
+    basalt_bw = registry.get("strata:basalt")
+    basalt_amp = registry.get("strata:basalt-ampere")
+
+    assert DEFAULT_COMPONENT_REPOS["strata:basalt-ampere"] == "dunkman/Basalt-Ampere"
+    assert set(basalt_bw.protocols) == {"openai", "anthropic"}
+    assert set(basalt_amp.protocols) == {"openai", "anthropic"}
+    assert kv_bits_for_quant("nvfp4") == 4.5
+    assert kv_bits_for_quant("k8v4") == 6.2
+    assert kv_bits_for_quant("k8v5") == 6.8
+
+    hw_sm86 = HardwareProfile(
+        os_name="Linux",
+        driver_version="580.65.06",
+        cuda_version="13.0",
+        p2p_ready=False,
+        gpus=[
+            GpuInfo(
+                index=0,
+                pool="gpu0",
+                name="NVIDIA GeForce RTX 3090",
+                gpu_uuid="GPU-3090",
+                pci_bus_id="0000:09:00.0",
+                sm_major=8,
+                sm_minor=6,
+                sm_arch="sm_86",
+                vram_total_mib=24576,
+                vram_usable_mib=23552,
+            )
+        ],
+        host_memory=HostMemoryInfo(ram_total_mib=65536, ram_usable_mib=58000, ram_available_mib=48000),
+    )
+    hw_sm80 = hw_sm86.model_copy(
+        update={
+            "gpus": [
+                hw_sm86.gpus[0].model_copy(
+                    update={"name": "NVIDIA A100-PCIE-40GB", "sm_major": 8, "sm_minor": 0, "sm_arch": "sm_80"}
+                )
+            ]
+        }
+    )
+    hw_sm120 = hw_sm86.model_copy(
+        update={
+            "gpus": [
+                hw_sm86.gpus[0].model_copy(
+                    update={"name": "NVIDIA GeForce RTX 5090", "sm_major": 12, "sm_minor": 0, "sm_arch": "sm_120"}
+                )
+            ]
+        }
+    )
+
+    assert basalt_amp.matches_hardware(hw_sm86) is True
+    assert basalt_amp.matches_hardware(hw_sm80) is True
+    assert basalt_amp.matches_hardware(hw_sm120) is False
+    assert basalt_bw.matches_hardware(hw_sm86) is False
+    assert basalt_bw.matches_hardware(hw_sm120) is True
+
+    pack = tmp_path / "Qwen4-35B-A3B-UD-IQ3_XXS.basalt"
+    pack.write_bytes(b"BASALT")
+    artifact = ModelArtifact(
+        artifact_id="sha256:basaltpack",
+        name="Qwen4-35B-A3B-UD-IQ3_XXS",
+        path=str(pack),
+        format="basalt",
+        quant="UD-IQ3_XXS",
+        size_bytes=2048,
+        sha256="b" * 64,
+    )
+    slot = SlotConfig(
+        slot_id="qwen4-basalt-ampere",
+        artifact_id=artifact.artifact_id,
+        engine_component="strata:basalt-ampere",
+        reasoning_mode="high",
+        sampler=SamplerSettings(temperature=0.6, top_p=0.95, repeat_penalty=1.05),
+        placement=SlotPlacement(
+            gpus=[SlotGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid="GPU-3090")],
+            offload_strategy="moe_ram_offload",
+        ),
+        runtime=SlotRuntime(
+            n_ctx=65536,
+            parallel=4,
+            kv_quant=KvQuant(k="k8v4", v="k8v4"),
+            engine_config_overrides={
+                "drafter": "dflash2",
+                "spec": 8,
+                "vision": "dynamic",
+                "relaxed_drafting": 0.5,
+                "thinking_loop_tokens": 2048,
+                "resident_budget_gib": 16,
+            },
+        ),
+    )
+
+    spec = basalt_amp.build_launch_spec(
+        slot=slot,
+        artifact=artifact,
+        binary_path=tmp_path / "basalt",
+        port=18090,
+        hw=hw_sm86,
+        synth_dir=tmp_path / "synth",
+        template_path=None,
+        lora_paths={},
+    )
+    cfg = json.loads(spec.synthesized_files["engine_config.json"])
+    assert cfg["version"] == 2
+    assert cfg["server"] == {"host": "127.0.0.1", "port": 18090}
+    m0 = cfg["models"][0]
+    assert m0["kv"] == "k8v4"
+    assert m0["max-context"] == 65536
+    assert m0["max-running"] == 4
+    assert m0["drafter"] == "dflash2"
+    assert m0["spec"] == 8
+    assert m0["vision"] == "dynamic"
+    assert m0["temperature"] == 0.6
+    assert m0["top-p"] == 0.95
+    assert m0["repetition-penalty"] == 1.05
+    assert m0["reasoning-effort"] == "high"
+    assert m0["relaxed-drafting"] == 0.5
+    assert m0["thinking-loop-tokens"] == 2048
+    # Forbidden non-schema keys must not be emitted
+    for forbidden in ("parallel", "sampling", "reasoning", "thinking-loop-guard", "chat-template-file", "mmproj", "lora"):
+        assert forbidden not in m0
+    assert cfg["engine"]["resident-experts"] is True
+    assert cfg["engine"]["resident-budget-gib"] == 16
+    assert "offload-strategy" not in cfg["engine"]
+
+    shortcuts = basalt_amp.active_quality_shortcuts(slot)
+    assert "kv_quant:k8v4" in shortcuts
+    assert "relaxed_drafting" in shortcuts
+    assert "thinking_loop_guard" in shortcuts
+    assert "quant:nvfp4" not in shortcuts

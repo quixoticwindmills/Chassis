@@ -1,4 +1,4 @@
-"""Integration tests for `chassis init` (Textual Pilot TUI, --non-interactive --config, and --plain)."""
+"""Integration tests for `chassis init` (all 8 Textual Pilot TUI screens, --non-interactive --config, and --plain)."""
 
 from __future__ import annotations
 
@@ -7,17 +7,70 @@ from pathlib import Path
 
 import pytest
 import yaml
+from textual.widgets import Button, Input, OptionList, SelectionList, Static
 from typer.testing import CliRunner
 
 from chassis.cli.main import app as cli_app
 from chassis.cli.wizard.app import ChassisWizardApp, run_plain_wizard, should_use_plain_mode
-from chassis.cli.wizard.state import WizardConfig
+from chassis.cli.wizard.state import WizardConfig, apply_wizard_config
+from chassis.cli.wizard.widgets.fit_meter import render_fit_meter
 from chassis.cli.wizard.widgets.hardware_bay_card import HardwareBayCard
 from chassis.core.config_store import ConfigStore
 from chassis.core.secrets import SecretsStore
 from chassis.core.workspace import Workspace
+from chassis.library.hf_downloader import DownloadResult
 from tests.fakes.fake_nvml import make_heterogeneous_dual_nvml
 from tests.fakes.gguf_builder import write_synthetic_gguf
+
+
+class _FakeStarterHFClient:
+    """Offline fake HF client verifying starter-model download runs only on Step 8 commit."""
+
+    def __init__(self, target_home: Path) -> None:
+        self.target_home = target_home
+        self.downloads: list[tuple[str, str]] = []
+
+    async def list_repo_files(self, repo_id: str) -> list[dict[str, object]]:
+        return [
+            {
+                "path": "starter-IQ4_XS.gguf",
+                "size_bytes": 1024,
+                "sha256": None,
+            },
+            {
+                "path": "starter-Q4_K_M.gguf",
+                "size_bytes": 1024,
+                "sha256": None,
+            },
+            {
+                "path": "starter-Q6_K.gguf",
+                "size_bytes": 1024,
+                "sha256": None,
+            },
+        ]
+
+    async def download_file(
+        self,
+        repo_id: str,
+        filename: str,
+        *,
+        dest_subdir: str | None = None,
+        expected_sha256: str | None = None,
+    ) -> DownloadResult:
+        self.downloads.append((repo_id, filename))
+        ws = Workspace(self.target_home)
+        dest_dir = ws.models_dir / repo_id.replace("/", "__")
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = dest_dir / Path(filename).name
+        write_synthetic_gguf(dest_path, {"general.architecture": "qwen3"})
+        return DownloadResult(
+            repo_id=repo_id,
+            filename=filename,
+            dest_path=dest_path,
+            size_bytes=dest_path.stat().st_size,
+            sha256="0" * 64,
+            xet_enabled=True,
+        )
 
 
 @pytest.mark.asyncio
@@ -26,15 +79,22 @@ async def test_textual_wizard_pilot_all_steps_end_to_end(tmp_path: Path) -> None
     ext_models = tmp_path / "ext_models"
     ext_models.mkdir()
     write_synthetic_gguf(ext_models / "qwen4-35b-Q4_K_M.gguf", {"general.architecture": "qwen3moe"})
+    write_synthetic_gguf(ext_models / "mmproj-qwen4-BF16.gguf", {"general.architecture": "clip"})
 
     nvml = make_heterogeneous_dual_nvml(p2p_ok=True)
+    fake_hf = _FakeStarterHFClient(target_home)
     initial_cfg = WizardConfig(
         chassis_home=str(target_home),
         external_model_roots=[str(ext_models)],
     )
-    wizard = ChassisWizardApp(initial_config=initial_cfg, no_anim=True, nvml_backend=nvml)
+    wizard = ChassisWizardApp(
+        initial_config=initial_cfg,
+        no_anim=True,
+        nvml_backend=nvml,
+        hf_client=fake_hf,
+    )
 
-    async with wizard.run_test(size=(120, 40)) as pilot:
+    async with wizard.run_test(size=(120, 42)) as pilot:
         # Step 1: Hardware Scan resolves GPUs in background and mounts 2 HardwareBayCards
         await pilot.pause(0.25)
         cards = list(wizard.screen.query(HardwareBayCard))
@@ -42,55 +102,190 @@ async def test_textual_wizard_pilot_all_steps_end_to_end(tmp_path: Path) -> None
         assert wizard.hardware is not None
         assert wizard.hardware.p2p_ready is True
 
-        # Proceed Step 1 -> Step 2 (Workspace)
+        # Step 1 -> Step 2 (Workspace + External Roots + optional HF_TOKEN)
         await pilot.click("#btn-next")
         await pilot.pause(0.05)
-        assert wizard.screen.id or wizard.screen.__class__.__name__ == "WorkspaceScreen"
+        assert wizard.screen.__class__.__name__ == "WorkspaceScreen"
+        # Inline validation blocks missing external model directory
+        wizard.screen.query_one("#input-ext-roots", Input).value = str(tmp_path / "does_not_exist")
+        await pilot.click("#btn-next")
+        await pilot.pause(0.25)
+        assert wizard.screen.__class__.__name__ == "WorkspaceScreen"
+        assert "not found" in str(wizard.screen.query_one("#error-banner", Static).render())
 
-        # Step 2 -> Step 3 (Engines)
+        wizard.screen.query_one("#input-ext-roots", Input).value = str(ext_models)
+        wizard.screen.query_one("#input-hf-token", Input).value = "hf_pilot_secret_token"
+
+        # Step 2 -> Step 3 (Router & Engines)
         await pilot.click("#btn-next")
         await pilot.pause(0.05)
         assert wizard.screen.__class__.__name__ == "EnginesScreen"
 
-        # Step 3 -> Step 4 (Starter Models — Skip is pinned #1, live FitMeter updates on cursor move)
+        # Step 3 -> Step 4 (Starter Models — Skip is pinned #1, filtered to rig VRAM & engines)
         await pilot.click("#btn-next")
         await pilot.pause(0.05)
         assert wizard.screen.__class__.__name__ == "StarterModelsScreen"
         assert wizard.wizard_config.selected_starter_model == "skip"
-
-        # Move down to highlight Qwen 3.8 27B and verify FitMeter updates live
         await pilot.press("down")
         await pilot.pause(0.05)
-        assert wizard.wizard_config.selected_starter_model != "skip"
+        picked_starter = wizard.wizard_config.selected_starter_model
+        assert picked_starter != "skip"
+        # No side effects (no downloads or disk writes) before Step 8 commit
+        assert fake_hf.downloads == []
+        assert not target_home.exists()
 
-        # Step 4 -> Steps 5–7 (Security, Power, Networking)
+        # Step 4 -> Step 5 (Roles / Model Types)
         await pilot.click("#btn-next")
         await pilot.pause(0.05)
-        assert wizard.screen.__class__.__name__ == "SecurityScreen"
+        assert wizard.screen.__class__.__name__ == "RolesScreen"
+        # Back-nav check to Step 4 restores previously picked starter model
+        await pilot.click("#btn-back")
+        await pilot.pause(0.05)
+        assert wizard.screen.__class__.__name__ == "StarterModelsScreen"
+        opt_list = wizard.screen.query_one("#model-list", OptionList)
+        assert opt_list.highlighted is not None and opt_list.highlighted > 0
+        assert wizard.wizard_config.selected_starter_model == picked_starter
+        await pilot.click("#btn-next")
+        await pilot.pause(0.05)
+        assert wizard.screen.__class__.__name__ == "RolesScreen"
 
-        # Toggle opt-in Linux bwrap sandbox checkbox
+        # Deselect a default role, advance, go back, and verify it remains in the SelectionList
+        roles_list = wizard.screen.query_one("#roles-list", SelectionList)
+        roles_list.deselect("fast")
+        wizard.screen.query_one("#input-custom-api-roles", Input).value = "vision"
+        wizard.screen.query_one("#input-custom-org-roles", Input).value = "archive"
+
+        # Step 5 -> Step 6 (Power Tuning & Linux bwrap Sandboxing)
+        await pilot.click("#btn-next")
+        await pilot.pause(0.05)
+        assert wizard.screen.__class__.__name__ == "PowerSandboxScreen"
+        await pilot.click("#btn-back")
+        await pilot.pause(0.05)
+        assert wizard.screen.__class__.__name__ == "RolesScreen"
+        reloaded_roles = wizard.screen.query_one("#roles-list", SelectionList)
+        assert "fast" not in reloaded_roles.selected
+        # Re-select "fast" to prove deselected default roles are preserved on Back
+        reloaded_roles.select("fast")
+        await pilot.click("#btn-next")
+        await pilot.pause(0.05)
+        assert wizard.screen.__class__.__name__ == "PowerSandboxScreen"
+
+        # Inline validation blocks invalid PSU cap
+        wizard.screen.query_one("#input-psu-cap", Input).value = "not-a-number"
+        await pilot.click("#btn-next")
+        await pilot.pause(0.25)
+        assert wizard.screen.__class__.__name__ == "PowerSandboxScreen"
+        assert "PSU cap" in str(wizard.screen.query_one("#error-banner", Static).render())
+
+        await pilot.click("#chk-power")
+        wizard.screen.query_one("#input-psu-cap", Input).value = "650"
         await pilot.click("#chk-sandbox")
         await pilot.pause(0.05)
 
-        # Steps 5–7 -> Step 8 (Smoke Test & Commit)
+        # Step 6 -> Step 7 (Networking: Ports, LAN API, Tailscale)
+        await pilot.click("#btn-next")
+        await pilot.pause(0.05)
+        assert wizard.screen.__class__.__name__ == "NetworkingScreen"
+        # Inline validation blocks colliding ports
+        wizard.screen.query_one("#input-daemon-port", Input).value = "8421"
+        wizard.screen.query_one("#input-router-port", Input).value = "8421"
+        await pilot.click("#btn-next")
+        await pilot.pause(0.25)
+        assert wizard.screen.__class__.__name__ == "NetworkingScreen"
+        assert "different" in str(wizard.screen.query_one("#error-banner", Static).render())
+
+        wizard.screen.query_one("#input-router-port", Input).value = "8081"
+        await pilot.click("#chk-lan")
+        wizard.screen.query_one("#input-lan-hosts", Input).value = "192.168.1.42"
+        await pilot.click("#chk-tailscale")
+        wizard.screen.query_one("#input-ts-host", Input).value = "myrig.tail123.ts.net"
+        await pilot.pause(0.05)
+
+        # Step 7 -> Step 8 (Review, Commit & Explicit Done/Exit)
         await pilot.click("#btn-next")
         await pilot.pause(0.05)
         assert wizard.screen.__class__.__name__ == "SmokeTestScreen"
+        assert picked_starter in str(wizard.screen.query_one("#review-box", Static).render())
+        assert fake_hf.downloads == []  # Still no side effects before clicking Initialize
 
         await pilot.click("#btn-finish")
         await pilot.pause(0.25)
+        # Screen stays open on summary until user explicitly clicks Done / Exit, and Back is disabled
+        assert wizard.apply_summary is not None
+        assert wizard.screen.query_one("#btn-back", Button).disabled is True
+        await pilot.click("#btn-done")
+        await pilot.pause(0.1)
 
-    assert wizard.apply_summary is not None
-    assert wizard.apply_summary.gpu_count == 2
-    assert wizard.apply_summary.sandbox_profile == "linux_bwrap_offline"
-    assert wizard.apply_summary.scanned_artifacts == 1
+    summary = wizard.apply_summary
+    assert summary is not None
+    assert summary.gpu_count == 2
+    assert summary.sandbox_profile == "linux_bwrap_offline"
+    assert summary.starter_model_status == "downloaded"
+    assert summary.starter_model_path is not None
+    assert len(fake_hf.downloads) == 1
+    assert summary.scanned_artifacts == 2  # 1 external GGUF + 1 downloaded starter GGUF
+    assert summary.scanned_media_companions == 1
+    assert summary.hf_token_saved is True
+    assert "vision" in summary.api_role_ids
+    assert "fast" in summary.api_role_ids
+    assert "archive" in summary.role_ids and "archive" not in summary.api_role_ids
+    assert summary.power_enabled is True
+    assert summary.power_profile_names == ["Silent", "Balanced", "Max Perf"]
+    assert summary.daemon_port == 8421
+    assert summary.router_port == 8081
+    assert summary.network_mode == "lan+tailscale"
+    assert summary.tailscale_hostname == "myrig.tail123.ts.net"
+    assert summary.generated_router_api_key is not None
+    assert summary.generated_admin_token is not None
+    assert summary.doctor_results == {}  # run_smoke_test was False -> doctor() gated off
 
     ws = Workspace(target_home)
     store = ConfigStore(ws)
+    saved_settings = store.load_settings()
     assert ws.hardware_json.is_file()
     assert ws.db_path.is_file()
-    assert store.load_settings().sandbox_default == "linux_bwrap_offline"
-    assert str(ext_models.resolve()) in store.load_settings().external_model_roots
+    assert saved_settings.sandbox_default == "linux_bwrap_offline"
+    assert saved_settings.selected_engines == summary.selected_engines
+    assert saved_settings.power_enabled is True
+    assert saved_settings.power_psu_cap_w == 650
+    assert len(saved_settings.power_profiles) == 3
+    assert saved_settings.power_profiles[0].limits_w  # Seeded from NVML GPU power bounds
+    assert saved_settings.allowed_lan_hosts == ["192.168.1.42"]
+    assert saved_settings.tailscale_hostname == "myrig.tail123.ts.net"
+    assert SecretsStore(ws).get_secret("HF_TOKEN") == "hf_pilot_secret_token"
+
+
+@pytest.mark.asyncio
+async def test_wizard_fit_meter_kv_scales_and_doctor_gated(tmp_path: Path) -> None:
+    short_ctx = render_fit_meter(
+        {"id": "a", "name": "Small", "estimated_weights_mib": 7400, "recommended_n_ctx": 32768},
+        usable_vram_mib=24576,
+        usable_ram_mib=32768,
+    )
+    long_ctx = render_fit_meter(
+        {"id": "b", "name": "Large", "estimated_weights_mib": 22000, "recommended_n_ctx": 131072},
+        usable_vram_mib=32768,
+        usable_ram_mib=32768,
+    )
+    assert "32K ctx" in short_ctx
+    assert "128K ctx" in long_ctx
+    assert short_ctx != long_ctx
+
+    # When run_smoke_test is False, doctor() must not run even when a local binary is provided
+    fake_bin = tmp_path / "llama-server"
+    fake_bin.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+    summary = await apply_wizard_config(
+        WizardConfig(
+            chassis_home=str(tmp_path / "gated-home"),
+            selected_engines=["llama.cpp:baseline"],
+            local_binaries={"llama.cpp:baseline": str(fake_bin)},
+            run_smoke_test=False,
+        ),
+        nvml_backend=make_heterogeneous_dual_nvml(p2p_ok=True),
+    )
+    assert summary.doctor_results == {}
+    assert summary.smoke_status == "skipped"
 
 
 def test_non_interactive_config_yaml_cli_e2e(tmp_path: Path) -> None:
@@ -108,8 +303,10 @@ def test_non_interactive_config_yaml_cli_e2e(tmp_path: Path) -> None:
                 "selected_engines": ["llama.cpp:llamAmpere", "strata:baseline"],
                 "selected_starter_model": "skip",
                 "sandbox_profile": "direct",
-                "power_enabled": False,
+                "power_enabled": True,
+                "power_psu_cap_w": 750,
                 "network_mode": "tailscale",
+                "tailscale_hostname": "workstation.tail99.ts.net",
             }
         ),
         encoding="utf-8",
@@ -122,6 +319,8 @@ def test_non_interactive_config_yaml_cli_e2e(tmp_path: Path) -> None:
     assert data["chassis_home"] == str(target_home.resolve())
     assert data["scanned_artifacts"] == 1
     assert data["network_mode"] == "tailscale"
+    assert data["tailscale_hostname"] == "workstation.tail99.ts.net"
+    assert data["power_enabled"] is True
     assert data["generated_router_api_key"].startswith("chs_")
     assert any("--https=443" in cmd for cmd in data["tailscale_commands"])
     assert any("--https=8443" in cmd for cmd in data["tailscale_commands"])
@@ -141,10 +340,12 @@ def test_plain_mode_and_no_color_auto_detection(
     target_home = tmp_path / "plain-chassis"
     nvml = make_heterogeneous_dual_nvml(p2p_ok=False)
     summary, text = run_plain_wizard(
-        WizardConfig(chassis_home=str(target_home), network_mode="localhost"),
+        WizardConfig(chassis_home=str(target_home), network_mode="localhost", power_enabled=True),
         nvml_backend=nvml,
     )
     assert summary.gpu_count == 2
     assert "Chassis Setup (Plain Mode)" in text
     assert "AUTO-GATED FALLBACK" in text
+    assert "API Roles: coding, creative, planning, fast" in text
+    assert "Power tuning: enabled" in text
     assert "\x1b[" not in text  # Zero ANSI escapes in plain mode
