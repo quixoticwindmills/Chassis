@@ -1,8 +1,13 @@
-"""N-GPU hardware discovery via pynvml, PCIe/P2P probing, and host RAM inspection."""
+"""N-GPU hardware discovery via pynvml, PCIe/P2P/NVLink probing, CPU/SIMD, and runtime readiness."""
 
 from __future__ import annotations
 
+import contextlib
+import ctypes.util
+import os
 import platform
+import shutil
+import subprocess
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -10,10 +15,12 @@ from typing import Any
 import psutil
 
 from chassis.core.models import (
+    CpuInfo,
     GpuInfo,
     HardwareProfile,
     HostMemoryInfo,
     P2PLink,
+    RuntimeReadiness,
     SettingsConfig,
     normalize_pci_bus_id,
 )
@@ -26,6 +33,30 @@ NVML_P2P_CAPS_INDEX_WRITE = 1
 NVML_P2P_CAPS_INDEX_NVLINK = 2
 NVML_P2P_CAPS_INDEX_ATOMICS = 3
 NVML_P2P_STATUS_OK = 0
+NVML_CLOCK_MEM = 2
+
+# NVML topology level constants (nvmlGpuTopologyLevel_t)
+_NVML_TOPOLOGY_LEVELS: dict[int, str] = {
+    0: "internal",
+    10: "pix",   # single PCIe bridge
+    20: "pxb",   # multiple PCIe bridges
+    30: "phb",   # PCIe host bridge
+    40: "node",  # same NUMA node
+    50: "sys",   # cross-NUMA / system interconnect
+}
+
+# Normalized SIMD flags relevant to local LLM CPU/MoE execution
+_TRACKED_SIMD_FLAGS: tuple[str, ...] = (
+    "avx2",
+    "fma",
+    "f16c",
+    "avx512f",
+    "avx512_vnni",
+    "avx512_bf16",
+    "amx_bf16",
+    "amx_int8",
+    "neon",
+)
 
 
 def _decode_str(value: Any) -> str:
@@ -79,6 +110,278 @@ def probe_host_memory(
     )
 
 
+def _count_linux_numa_nodes(node_online_path: Path = Path("/sys/devices/system/node/online")) -> int:
+    """Parse `/sys/devices/system/node/online` (e.g. `0`, `0-1`, `0,2`) into node count."""
+    if not node_online_path.exists():
+        return 1
+    try:
+        raw = node_online_path.read_text(encoding="utf-8").strip()
+        if not raw:
+            return 1
+        count = 0
+        for part in raw.split(","):
+            part = part.strip()
+            if "-" in part:
+                lo, hi = part.split("-", 1)
+                count += max(0, int(hi) - int(lo) + 1)
+            elif part:
+                int(part)
+                count += 1
+        return max(1, count)
+    except Exception:
+        return 1
+
+
+def _read_gpu_numa_node(pci_bus_id: str, sys_pci_root: Path = Path("/sys/bus/pci/devices")) -> int | None:
+    """Read Linux PCIe device NUMA node affinity (`-1` means unassigned / single-node)."""
+    node_file = sys_pci_root / pci_bus_id / "numa_node"
+    if not node_file.exists():
+        return None
+    try:
+        val = int(node_file.read_text(encoding="utf-8").strip())
+        return val if val >= 0 else None
+    except Exception:
+        return None
+
+
+def probe_cpu(
+    *,
+    cpuinfo_path: Path = Path("/proc/cpuinfo"),
+    numa_online_path: Path = Path("/sys/devices/system/node/online"),
+) -> CpuInfo:
+    """Discover CPU model, physical/logical core counts, SIMD ISA flags, and NUMA node count."""
+    arch = platform.machine().lower() or "unknown"
+    logical = int(psutil.cpu_count(logical=True) or 1)
+    physical = int(psutil.cpu_count(logical=False) or logical)
+    model_name = platform.processor() or ""
+    raw_flags: set[str] = set()
+
+    if cpuinfo_path.exists():
+        try:
+            text = cpuinfo_path.read_text(encoding="utf-8", errors="ignore")
+            for line in text.splitlines():
+                if not model_name and line.lower().startswith("model name") and ":" in line:
+                    model_name = line.split(":", 1)[1].strip()
+                elif line.lower().startswith(("flags", "features")) and ":" in line:
+                    raw_flags.update(tok.strip().lower() for tok in line.split(":", 1)[1].split())
+                    if model_name:
+                        break
+        except Exception:
+            pass
+
+    if arch in {"arm64", "aarch64"} and "neon" not in raw_flags:
+        raw_flags.add("neon")
+
+    simd_flags = [flag for flag in _TRACKED_SIMD_FLAGS if flag in raw_flags]
+    numa_nodes = _count_linux_numa_nodes(numa_online_path) if platform.system() == "Linux" else 1
+    # Leave 1 core for GPU dispatch/OS when >= 6 physical cores exist, otherwise use all physical cores
+    recommended_threads = max(1, physical - 1) if physical >= 6 else max(1, physical)
+
+    return CpuInfo(
+        model_name=model_name,
+        arch=arch,
+        physical_cores=max(1, physical),
+        logical_cores=max(1, logical),
+        recommended_threads=recommended_threads,
+        simd_flags=simd_flags,
+        numa_nodes=numa_nodes,
+    )
+
+
+def _check_cublas_major(major: int) -> bool:
+    """Check whether `libcublas.so.<major>` (Linux) or `cublas64_<major>.dll` (Windows) is resolvable."""
+    sys_name = platform.system()
+    if sys_name == "Windows":
+        dll_name = f"cublas64_{major}.dll"
+        if ctypes.util.find_library(f"cublas64_{major}"):
+            return True
+        for raw_dir in os.environ.get("PATH", "").split(os.pathsep):
+            if raw_dir and (Path(raw_dir) / dll_name).is_file():
+                return True
+        return False
+
+    soname = f"libcublas.so.{major}"
+    search_dirs = [
+        Path(f"/usr/local/cuda-{major}/lib64"),
+        Path("/usr/local/cuda/lib64"),
+        Path("/usr/lib/x86_64-linux-gnu"),
+        Path("/usr/lib64"),
+    ]
+    for env_dir in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep):
+        if env_dir:
+            search_dirs.insert(0, Path(env_dir))
+    for directory in search_dirs:
+        if (directory / soname).exists():
+            return True
+    try:
+        proc = subprocess.run(
+            ["ldconfig", "-p"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if proc.returncode == 0 and soname in proc.stdout:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _parse_version_tuple(ver: str | None) -> tuple[int, ...]:
+    if not ver:
+        return ()
+    parts: list[int] = []
+    for seg in ver.split("."):
+        digits = "".join(ch for ch in seg if ch.isdigit())
+        if not digits:
+            break
+        parts.append(int(digits))
+    return tuple(parts)
+
+
+def build_readiness_warnings(
+    *,
+    os_name: str,
+    driver_version: str | None,
+    cuda_version: str | None,
+    gpus: list[GpuInfo],
+    cpu: CpuInfo | None,
+    readiness: RuntimeReadiness,
+) -> list[str]:
+    """Synthesize concise, actionable hardware & runtime optimization warnings."""
+    warnings: list[str] = []
+
+    for gpu in gpus:
+        if gpu.rebar_enabled is False:
+            warnings.append(
+                f"{gpu.pool.upper()} ({gpu.name}): Resizable BAR appears disabled "
+                f"(BAR1={gpu.bar1_total_mib} MiB < VRAM={gpu.vram_total_mib} MiB); "
+                "enable Above 4G Decoding + ReBAR in BIOS for faster P2P and host-mapped MoE/embedding transfers."
+            )
+        if gpu.pcie_width is not None and gpu.pcie_width <= 4:
+            warnings.append(
+                f"{gpu.pool.upper()} ({gpu.name}): PCIe link width is x{gpu.pcie_width} "
+                f"(Gen{gpu.pcie_gen or '?'}); MoE RAM offload and multi-GPU transfers will be PCIe-bottlenecked."
+            )
+        if os_name == "Linux" and gpu.persistence_mode is False:
+            warnings.append(
+                f"{gpu.pool.upper()} ({gpu.name}): NVIDIA Persistence Mode is OFF; "
+                "enable `nvidia-persistenced` or `nvidia-smi -pm 1` to avoid cold-start latency and power-cap resets."
+            )
+
+    if os_name == "Linux":
+        if (
+            not readiness.memlock_unlimited
+            and readiness.memlock_limit_mib is not None
+            and readiness.memlock_limit_mib < 1024
+        ):
+            warnings.append(
+                f"Low Linux RLIMIT_MEMLOCK ({readiness.memlock_limit_mib} MiB): "
+                "raise `memlock` in /etc/security/limits.conf so llamAmpere (--moe-ram-mib/--embd-host) "
+                "and Basalt (resident-experts) can pin host RAM without falling back to slower mmap."
+            )
+        if readiness.glibc_version:
+            gv = _parse_version_tuple(readiness.glibc_version)
+            if gv and gv < (2, 38):
+                warnings.append(
+                    f"glibc {readiness.glibc_version} detected (< 2.38): prebuilt Basalt-Ampere Linux archives "
+                    "require glibc >= 2.38 (build from source on Ubuntu 22.04; llamAmpere requires >= 2.35)."
+                )
+
+    if cpu is not None and cpu.arch in {"x86_64", "amd64"} and cpu.simd_flags and "avx2" not in cpu.simd_flags:
+        warnings.append(
+            "CPU lacks AVX2 SIMD support: Basalt / Basalt-Ampere require AVX2 and MoE CPU offload will be slow."
+        )
+
+    if gpus and cuda_version:
+        cuda_major = _parse_version_tuple(cuda_version)
+        if cuda_major and cuda_major[0] >= 13 and readiness.cublas_13_available is False:
+            warnings.append(
+                f"Driver supports CUDA {cuda_version} but CUDA 13 cuBLAS runtime (libcublas.so.13) was not found; "
+                "Basalt / Basalt-Ampere require CUDA 13 cuBLAS at runtime."
+            )
+
+    if gpus and driver_version:
+        drv_major = _parse_version_tuple(driver_version)
+        if drv_major and drv_major[0] < 550:
+            warnings.append(
+                f"NVIDIA driver {driver_version} is older than R550; upgrade to R550+ for llamAmpere or R580+ for Basalt."
+            )
+
+    return warnings
+
+
+def probe_runtime_readiness(
+    *,
+    os_name: str | None = None,
+    driver_version: str | None = None,
+    cuda_version: str | None = None,
+    gpus: list[GpuInfo] | None = None,
+    cpu: CpuInfo | None = None,
+) -> RuntimeReadiness:
+    """Probe OS ABI, CUDA cuBLAS runtimes, memlock/shm limits, and Linux isolation tools."""
+    resolved_os = os_name or platform.system()
+    glibc_version: str | None = None
+    memlock_unlimited = False
+    memlock_limit_mib: int | None = None
+    dev_shm_mib: int | None = None
+    bwrap_available = False
+    systemd_user_available = False
+
+    if resolved_os == "Linux":
+        libc_name, libc_ver = platform.libc_ver()
+        if libc_name.lower() == "glibc" and libc_ver:
+            glibc_version = libc_ver
+
+        try:
+            import resource
+
+            soft, _hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
+            if soft == resource.RLIM_INFINITY or soft < 0:
+                memlock_unlimited = True
+            else:
+                memlock_limit_mib = int(soft // MIB)
+        except Exception:
+            pass
+
+        shm_path = Path("/dev/shm")
+        if shm_path.is_dir():
+            with contextlib.suppress(Exception):
+                dev_shm_mib = int(shutil.disk_usage(shm_path).total // MIB)
+
+        bwrap_available = shutil.which("bwrap") is not None
+        xdg_runtime = os.environ.get("XDG_RUNTIME_DIR")
+        systemd_user_available = bool(
+            shutil.which("systemd-run")
+            and xdg_runtime
+            and (Path(xdg_runtime) / "bus").exists()
+        )
+
+    cublas_13 = _check_cublas_major(13)
+    cublas_12 = _check_cublas_major(12)
+
+    readiness = RuntimeReadiness(
+        glibc_version=glibc_version,
+        cublas_13_available=cublas_13,
+        cublas_12_available=cublas_12,
+        memlock_unlimited=memlock_unlimited,
+        memlock_limit_mib=memlock_limit_mib,
+        dev_shm_mib=dev_shm_mib,
+        bwrap_available=bwrap_available,
+        systemd_user_available=systemd_user_available,
+    )
+    readiness.warnings = build_readiness_warnings(
+        os_name=resolved_os,
+        driver_version=driver_version,
+        cuda_version=cuda_version,
+        gpus=gpus or [],
+        cpu=cpu,
+        readiness=readiness,
+    )
+    return readiness
+
+
 def _load_default_nvml() -> Any | None:
     try:
         import pynvml  # type: ignore[import-untyped]
@@ -101,14 +404,18 @@ def probe_hardware(
     *,
     nvml_backend: Any | None = None,
     host_memory_reader: Callable[[], HostMemoryInfo] | None = None,
+    cpu_reader: Callable[[], CpuInfo] | None = None,
+    readiness_reader: Callable[..., RuntimeReadiness] | None = None,
 ) -> HardwareProfile:
-    """Discover host OS, physical RAM, 0..N NVIDIA GPUs, display attachment, and P2P links."""
+    """Discover host OS, CPU/SIMD, physical RAM, 0..N NVIDIA GPUs, P2P/NVLink, and runtime readiness."""
     cfg = settings or SettingsConfig()
+    os_name = platform.system()
     host_memory = (
         host_memory_reader()
         if host_memory_reader is not None
         else probe_host_memory(ram_reserve_mib=cfg.host_ram_reserve_mib)
     )
+    cpu = cpu_reader() if cpu_reader is not None else probe_cpu()
 
     nvml = nvml_backend if nvml_backend is not None else _load_default_nvml()
     gpus: list[GpuInfo] = []
@@ -131,6 +438,7 @@ def probe_hardware(
 
             count = int(_safe_nvml_call(nvml.nvmlDeviceGetCount, default=0) or 0)
             handles: list[Any] = []
+            clock_mem = getattr(nvml, "NVML_CLOCK_MEM", NVML_CLOCK_MEM)
 
             for idx in range(count):
                 handle = nvml.nvmlDeviceGetHandleByIndex(idx)
@@ -155,6 +463,11 @@ def probe_hardware(
                     if bar1_info is not None and getattr(bar1_info, "bar1Total", None) is not None
                     else None
                 )
+                rebar_enabled: bool | None = (
+                    bar1_total_mib >= vram_total_mib
+                    if bar1_total_mib is not None and vram_total_mib > 0
+                    else None
+                )
 
                 disp_active = _safe_nvml_call(nvml.nvmlDeviceGetDisplayActive, handle, default=0)
                 disp_mode = _safe_nvml_call(nvml.nvmlDeviceGetDisplayMode, handle, default=0)
@@ -166,12 +479,14 @@ def probe_hardware(
                 )
                 vram_usable_mib = max(0, vram_total_mib - headroom_mib)
 
-                pcie_gen = _safe_nvml_call(nvml.nvmlDeviceGetCurrPcieLinkGeneration, handle)
-                if pcie_gen is None:
-                    pcie_gen = _safe_nvml_call(nvml.nvmlDeviceGetMaxPcieLinkGeneration, handle)
-                pcie_width = _safe_nvml_call(nvml.nvmlDeviceGetCurrPcieLinkWidth, handle)
-                if pcie_width is None:
-                    pcie_width = _safe_nvml_call(nvml.nvmlDeviceGetMaxPcieLinkWidth, handle)
+                # Query MAX link capability first so idle ASPM (Gen 1) never misreports slot speed
+                pcie_max_gen = _safe_nvml_call(nvml.nvmlDeviceGetMaxPcieLinkGeneration, handle)
+                pcie_curr_gen = _safe_nvml_call(nvml.nvmlDeviceGetCurrPcieLinkGeneration, handle)
+                pcie_gen = pcie_max_gen if pcie_max_gen is not None else pcie_curr_gen
+
+                pcie_max_width = _safe_nvml_call(nvml.nvmlDeviceGetMaxPcieLinkWidth, handle)
+                pcie_curr_width = _safe_nvml_call(nvml.nvmlDeviceGetCurrPcieLinkWidth, handle)
+                pcie_width = pcie_max_width if pcie_max_width is not None else pcie_curr_width
 
                 power_constraints = _safe_nvml_call(
                     nvml.nvmlDeviceGetPowerManagementLimitConstraints, handle
@@ -191,6 +506,33 @@ def probe_hardware(
                     else None
                 )
 
+                raw_pm = (
+                    _safe_nvml_call(nvml.nvmlDeviceGetPersistenceMode, handle)
+                    if hasattr(nvml, "nvmlDeviceGetPersistenceMode")
+                    else None
+                )
+                persistence_mode = bool(raw_pm) if raw_pm is not None else None
+
+                driver_model: str | None = None
+                if hasattr(nvml, "nvmlDeviceGetDriverModel"):
+                    dm = _safe_nvml_call(nvml.nvmlDeviceGetDriverModel, handle)
+                    if isinstance(dm, (tuple, list)) and dm:
+                        driver_model = "tcc" if int(dm[0]) == 1 else "wddm"
+                    elif isinstance(dm, int):
+                        driver_model = "tcc" if dm == 1 else "wddm"
+
+                bus_width = (
+                    _safe_nvml_call(nvml.nvmlDeviceGetMemoryBusWidth, handle)
+                    if hasattr(nvml, "nvmlDeviceGetMemoryBusWidth")
+                    else None
+                )
+                mem_max_clk = (
+                    _safe_nvml_call(nvml.nvmlDeviceGetMaxClockInfo, handle, clock_mem)
+                    if hasattr(nvml, "nvmlDeviceGetMaxClockInfo")
+                    else None
+                )
+                numa_node = _read_gpu_numa_node(pci_bus_id) if os_name == "Linux" else None
+
                 gpus.append(
                     GpuInfo(
                         index=idx,
@@ -207,18 +549,28 @@ def probe_hardware(
                         reserved_headroom_mib=headroom_mib,
                         pcie_gen=int(pcie_gen) if pcie_gen is not None else None,
                         pcie_width=int(pcie_width) if pcie_width is not None else None,
+                        pcie_curr_gen=int(pcie_curr_gen) if pcie_curr_gen is not None else None,
+                        pcie_curr_width=int(pcie_curr_width) if pcie_curr_width is not None else None,
                         power_min_w=power_min_w,
                         power_max_w=power_max_w,
                         power_default_w=power_default_w,
                         bar1_total_mib=bar1_total_mib,
+                        rebar_enabled=rebar_enabled,
+                        persistence_mode=persistence_mode,
+                        driver_model=driver_model,
+                        numa_node=numa_node,
+                        memory_bus_width_bits=int(bus_width) if bus_width is not None else None,
+                        mem_max_clock_mhz=int(mem_max_clk) if mem_max_clk is not None else None,
                     )
                 )
 
-            # Probe pairwise P2P BAR1 accessibility
+            # Probe pairwise P2P BAR1 + NVLink + PCIe topology ancestor
             caps_read = getattr(nvml, "NVML_P2P_CAPS_INDEX_READ", NVML_P2P_CAPS_INDEX_READ)
             caps_write = getattr(nvml, "NVML_P2P_CAPS_INDEX_WRITE", NVML_P2P_CAPS_INDEX_WRITE)
+            caps_nvlink = getattr(nvml, "NVML_P2P_CAPS_INDEX_NVLINK", NVML_P2P_CAPS_INDEX_NVLINK)
             caps_atomics = getattr(nvml, "NVML_P2P_CAPS_INDEX_ATOMICS", NVML_P2P_CAPS_INDEX_ATOMICS)
             status_ok = getattr(nvml, "NVML_P2P_STATUS_OK", NVML_P2P_STATUS_OK)
+            has_topo = hasattr(nvml, "nvmlDeviceGetTopologyCommonAncestor")
 
             for i in range(len(handles)):
                 for j in range(i + 1, len(handles)):
@@ -228,12 +580,27 @@ def probe_hardware(
                     write_st = _safe_nvml_call(
                         nvml.nvmlDeviceGetP2PStatus, handles[i], handles[j], caps_write
                     )
+                    nvlink_st = _safe_nvml_call(
+                        nvml.nvmlDeviceGetP2PStatus, handles[i], handles[j], caps_nvlink
+                    )
                     atomics_st = _safe_nvml_call(
                         nvml.nvmlDeviceGetP2PStatus, handles[i], handles[j], caps_atomics
                     )
                     read_ok = read_st == status_ok
                     write_ok = write_st == status_ok
+                    nvlink_ok = nvlink_st == status_ok
                     atomics_ok = atomics_st == status_ok
+
+                    topology_level: str | None = "nvlink" if nvlink_ok else None
+                    if topology_level is None and has_topo:
+                        raw_topo = _safe_nvml_call(
+                            nvml.nvmlDeviceGetTopologyCommonAncestor, handles[i], handles[j]
+                        )
+                        if isinstance(raw_topo, int):
+                            topology_level = _NVML_TOPOLOGY_LEVELS.get(raw_topo, str(raw_topo))
+                        elif isinstance(raw_topo, str):
+                            topology_level = raw_topo.lower()
+
                     if read_st is None and write_st is None:
                         link_status = "error"
                     elif read_ok and write_ok:
@@ -249,6 +616,8 @@ def probe_hardware(
                             p2p_read_supported=read_ok,
                             p2p_write_supported=write_ok,
                             p2p_atomic_supported=atomics_ok,
+                            nvlink_supported=nvlink_ok,
+                            topology_level=topology_level,
                             status=link_status,
                         )
                     )
@@ -260,9 +629,26 @@ def probe_hardware(
                 _safe_nvml_call(nvml.nvmlShutdown)
 
     p2p_ready = bool(p2p_links) and all(link.status == "ok" for link in p2p_links)
+    readiness = (
+        readiness_reader(
+            os_name=os_name,
+            driver_version=driver_version,
+            cuda_version=cuda_version,
+            gpus=gpus,
+            cpu=cpu,
+        )
+        if readiness_reader is not None
+        else probe_runtime_readiness(
+            os_name=os_name,
+            driver_version=driver_version,
+            cuda_version=cuda_version,
+            gpus=gpus,
+            cpu=cpu,
+        )
+    )
 
     return HardwareProfile(
-        os_name=platform.system(),
+        os_name=os_name,
         os_release=platform.release(),
         driver_version=driver_version,
         cuda_version=cuda_version,
@@ -270,4 +656,6 @@ def probe_hardware(
         p2p_links=p2p_links,
         p2p_ready=p2p_ready,
         host_memory=host_memory,
+        cpu=cpu,
+        runtime_readiness=readiness,
     )

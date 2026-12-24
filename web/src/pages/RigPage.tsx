@@ -266,6 +266,8 @@ export function RigPage({
                       {g.sm_arch} · {g.pci_bus_id}
                       {g.display_attached ? " · Display" : " · Headless"}
                       {g.pcie_gen ? ` · PCIe Gen${g.pcie_gen}×${g.pcie_width ?? "?"}` : ""}
+                      {g.rebar_enabled != null ? ` · ReBAR ${g.rebar_enabled ? "ON" : "OFF"}` : ""}
+                      {g.numa_node != null ? ` · NUMA ${g.numa_node}` : ""}
                     </div>
                   </div>
                   <div className="text-right text-xs font-mono shrink-0">

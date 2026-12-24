@@ -29,6 +29,8 @@ class FakeGpuState:
     display_mode: int = 0
     pcie_gen: int = 4
     pcie_width: int = 16
+    pcie_curr_gen: int | None = None
+    pcie_curr_width: int | None = None
     power_min_w: float = 100.0
     power_max_w: float = 350.0
     power_default_w: float = 350.0
@@ -38,6 +40,9 @@ class FakeGpuState:
     fan_pct: int = 30
     sm_clock_mhz: int = 1695
     mem_clock_mhz: int = 9751
+    mem_max_clock_mhz: int = 9751
+    memory_bus_width_bits: int = 384
+    persistence_mode: int = 1
     throttle_mask: int = 0
     compute_procs: list[FakeRunningProcess] = field(default_factory=list)
     graphics_procs: list[FakeRunningProcess] = field(default_factory=list)
@@ -63,12 +68,16 @@ class FakeNVML:
         driver_version: str = "570.124.04",
         cuda_driver_version: int = 12080,
         p2p_ok: bool = True,
+        nvlink_ok: bool = False,
+        topology_level: int = 30,
         p2p_overrides: dict[tuple[int, int], tuple[int, int, int]] | None = None,
     ) -> None:
         self.gpus = gpus
         self.driver_version = driver_version
         self.cuda_driver_version = cuda_driver_version
         self.p2p_ok = p2p_ok
+        self.nvlink_ok = nvlink_ok
+        self.topology_level = topology_level
         self.p2p_overrides = p2p_overrides or {}
         self.init_count = 0
         self.shutdown_count = 0
@@ -131,16 +140,33 @@ class FakeNVML:
         return self.gpus[handle].display_mode
 
     def nvmlDeviceGetCurrPcieLinkGeneration(self, handle: int) -> int:
-        return self.gpus[handle].pcie_gen
+        g = self.gpus[handle]
+        return g.pcie_curr_gen if g.pcie_curr_gen is not None else g.pcie_gen
 
     def nvmlDeviceGetMaxPcieLinkGeneration(self, handle: int) -> int:
         return self.gpus[handle].pcie_gen
 
     def nvmlDeviceGetCurrPcieLinkWidth(self, handle: int) -> int:
-        return self.gpus[handle].pcie_width
+        g = self.gpus[handle]
+        return g.pcie_curr_width if g.pcie_curr_width is not None else g.pcie_width
 
     def nvmlDeviceGetMaxPcieLinkWidth(self, handle: int) -> int:
         return self.gpus[handle].pcie_width
+
+    def nvmlDeviceGetPersistenceMode(self, handle: int) -> int:
+        return self.gpus[handle].persistence_mode
+
+    def nvmlDeviceGetMemoryBusWidth(self, handle: int) -> int:
+        return self.gpus[handle].memory_bus_width_bits
+
+    def nvmlDeviceGetMaxClockInfo(self, handle: int, clock_type: int) -> int:
+        g = self.gpus[handle]
+        if clock_type == self.NVML_CLOCK_MEM:
+            return g.mem_max_clock_mhz
+        return g.sm_clock_mhz
+
+    def nvmlDeviceGetTopologyCommonAncestor(self, _handle1: int, _handle2: int) -> int:
+        return self.topology_level
 
     def nvmlDeviceGetPowerManagementLimitConstraints(self, handle: int) -> tuple[int, int]:
         g = self.gpus[handle]
@@ -171,6 +197,8 @@ class FakeNVML:
         return self.gpus[handle].throttle_mask
 
     def nvmlDeviceGetP2PStatus(self, handle1: int, handle2: int, caps_index: int) -> int:
+        if caps_index == self.NVML_P2P_CAPS_INDEX_NVLINK:
+            return self.NVML_P2P_STATUS_OK if self.nvlink_ok else self.NVML_P2P_STATUS_NOT_SUPPORTED
         key = (min(handle1, handle2), max(handle1, handle2))
         if key in self.p2p_overrides:
             read_st, write_st, atomic_st = self.p2p_overrides[key]

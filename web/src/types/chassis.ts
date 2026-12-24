@@ -15,9 +15,18 @@ export interface GpuInfo {
   reserved_headroom_mib: number;
   pcie_gen: number | null;
   pcie_width: number | null;
+  pcie_curr_gen?: number | null;
+  pcie_curr_width?: number | null;
   power_min_w: number | null;
   power_max_w: number | null;
   power_default_w: number | null;
+  bar1_total_mib?: number | null;
+  rebar_enabled?: boolean | null;
+  persistence_mode?: boolean | null;
+  driver_model?: string | null;
+  numa_node?: number | null;
+  memory_bus_width_bits?: number | null;
+  mem_max_clock_mhz?: number | null;
 }
 
 export interface P2PLink {
@@ -27,7 +36,31 @@ export interface P2PLink {
   dst_pci_bus_id: string;
   p2p_read_supported: boolean;
   p2p_write_supported: boolean;
+  nvlink_supported?: boolean;
+  topology_level?: string | null;
   status: "ok" | "unsupported" | "error";
+}
+
+export interface CpuInfo {
+  model_name: string;
+  arch: string;
+  physical_cores: number;
+  logical_cores: number;
+  recommended_threads: number;
+  simd_flags: string[];
+  numa_nodes: number;
+}
+
+export interface RuntimeReadiness {
+  glibc_version: string | null;
+  cublas_13_available: boolean | null;
+  cublas_12_available: boolean | null;
+  memlock_unlimited: boolean;
+  memlock_limit_mib: number | null;
+  dev_shm_mib: number | null;
+  bwrap_available: boolean;
+  systemd_user_available: boolean;
+  warnings: string[];
 }
 
 export interface HardwareProfile {
@@ -44,6 +77,8 @@ export interface HardwareProfile {
     ram_available_mib: number;
     swap_total_mib: number;
   };
+  cpu?: CpuInfo | null;
+  runtime_readiness?: RuntimeReadiness | null;
 }
 
 export interface LiveGpuTelemetry {

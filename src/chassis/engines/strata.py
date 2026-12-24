@@ -455,6 +455,34 @@ class BasaltAdapter(StrataAdapter):
             )
         )
 
+        # Verify CUDA 13 cuBLAS runtime library presence when probed
+        readiness = hw.runtime_readiness
+        if cuda13_ok and readiness is not None and readiness.cublas_13_available is False:
+            checks.append(
+                DoctorCheck(
+                    name="cublas13_runtime_lib",
+                    passed=False,
+                    message="CUDA 13 driver detected, but libcublas.so.13 / cublas64_13.dll was not found",
+                    remediation="Install the CUDA 13 cuBLAS runtime package (or NVIDIA libcublas redist).",
+                )
+            )
+
+        # Verify AVX2 on x86_64 CPUs when probed
+        if (
+            hw.cpu is not None
+            and hw.cpu.arch in {"x86_64", "amd64"}
+            and hw.cpu.simd_flags
+            and "avx2" not in hw.cpu.simd_flags
+        ):
+            checks.append(
+                DoctorCheck(
+                    name="cpu_avx2",
+                    passed=False,
+                    message=f"{self.component_id} requires an x86_64 CPU with AVX2 support",
+                    remediation="Run on a host CPU with AVX2 support.",
+                )
+            )
+
         # Invoke native `basalt doctor` diagnostic command when binary is executable
         if binary_path.is_file() and os.access(binary_path, os.X_OK):
             try:

@@ -44,6 +44,8 @@ class P2PLink(BaseModel):
     p2p_read_supported: bool = False
     p2p_write_supported: bool = False
     p2p_atomic_supported: bool = False
+    nvlink_supported: bool = False
+    topology_level: str | None = None
     status: Literal["ok", "unsupported", "error"] = "unsupported"
 
     @field_validator("src_pci_bus_id", "dst_pci_bus_id", mode="before")
@@ -67,10 +69,18 @@ class GpuInfo(BaseModel):
     reserved_headroom_mib: int = 256
     pcie_gen: int | None = None
     pcie_width: int | None = None
+    pcie_curr_gen: int | None = None
+    pcie_curr_width: int | None = None
     power_min_w: float | None = None
     power_max_w: float | None = None
     power_default_w: float | None = None
     bar1_total_mib: int | None = None
+    rebar_enabled: bool | None = None
+    persistence_mode: bool | None = None
+    driver_model: str | None = None  # "wddm" | "tcc" on Windows
+    numa_node: int | None = None
+    memory_bus_width_bits: int | None = None
+    mem_max_clock_mhz: int | None = None
 
     @field_validator("pci_bus_id", mode="before")
     @classmethod
@@ -86,6 +96,28 @@ class HostMemoryInfo(BaseModel):
     zram_total_mib: int = 0
 
 
+class CpuInfo(BaseModel):
+    model_name: str = ""
+    arch: str = ""
+    physical_cores: int = 1
+    logical_cores: int = 1
+    recommended_threads: int = 1
+    simd_flags: list[str] = Field(default_factory=list)
+    numa_nodes: int = 1
+
+
+class RuntimeReadiness(BaseModel):
+    glibc_version: str | None = None
+    cublas_13_available: bool | None = None
+    cublas_12_available: bool | None = None
+    memlock_unlimited: bool = False
+    memlock_limit_mib: int | None = None
+    dev_shm_mib: int | None = None
+    bwrap_available: bool = False
+    systemd_user_available: bool = False
+    warnings: list[str] = Field(default_factory=list)
+
+
 class HardwareProfile(BaseModel):
     schema_version: int = 1
     probed_at: str = Field(default_factory=utc_now_iso)
@@ -97,6 +129,8 @@ class HardwareProfile(BaseModel):
     p2p_links: list[P2PLink] = Field(default_factory=list)
     p2p_ready: bool = False
     host_memory: HostMemoryInfo
+    cpu: CpuInfo | None = None
+    runtime_readiness: RuntimeReadiness | None = None
 
     def gpu_by_uuid(self, uuid: str) -> GpuInfo | None:
         for gpu in self.gpus:

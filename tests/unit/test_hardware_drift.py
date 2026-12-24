@@ -195,3 +195,101 @@ def test_drift_gpu_removed_and_vram_headroom_shrink(tmp_path: Path) -> None:
     assert reloaded is not None
     assert reloaded.status == "needs_recalibration"
     assert any("gpu_missing" in r for r in reloaded.drift_reasons)
+
+
+def test_probe_pcie_max_vs_idle_curr_rebar_nvlink_cpu_and_readiness(tmp_path: Path) -> None:
+    from chassis.core.models import CpuInfo, RuntimeReadiness
+    from chassis.hardware.probe import build_readiness_warnings, probe_cpu
+
+    # 1. Idle GPU drops CurrPcieLinkGeneration to Gen1, while MaxPcieLinkGeneration is Gen4 x16
+    nvml = FakeNVML(
+        gpus=[
+            FakeGpuState(
+                name="NVIDIA GeForce RTX 3090",
+                uuid="GPU-3090-A",
+                pci_bus_id="0000:01:00.0",
+                vram_total_mib=24576,
+                bar1_total_mib=256,  # ReBAR OFF!
+                pcie_gen=4,
+                pcie_width=16,
+                pcie_curr_gen=1,
+                pcie_curr_width=16,
+                persistence_mode=0,
+            ),
+            FakeGpuState(
+                name="NVIDIA GeForce RTX 3090",
+                uuid="GPU-3090-B",
+                pci_bus_id="0000:09:00.0",
+                vram_total_mib=24576,
+                bar1_total_mib=32768,  # ReBAR ON!
+                pcie_gen=4,
+                pcie_width=4,  # x4 slot warning
+                pcie_curr_gen=1,
+                pcie_curr_width=4,
+                persistence_mode=1,
+            ),
+        ],
+        driver_version="580.65.06",
+        cuda_driver_version=13000,
+        p2p_ok=True,
+        nvlink_ok=True,
+    )
+
+    hw = probe_hardware(
+        nvml_backend=nvml,
+        host_memory_reader=_fixed_host_mem,
+        cpu_reader=lambda: CpuInfo(
+            model_name="AMD Ryzen 9 7950X",
+            arch="x86_64",
+            physical_cores=16,
+            logical_cores=32,
+            recommended_threads=15,
+            simd_flags=["avx2", "fma", "f16c", "avx512f", "avx512_vnni"],
+            numa_nodes=1,
+        ),
+    )
+
+    assert hw.gpus[0].pcie_gen == 4
+    assert hw.gpus[0].pcie_curr_gen == 1
+    assert hw.gpus[0].rebar_enabled is False
+    assert hw.gpus[0].persistence_mode is False
+    assert hw.gpus[1].rebar_enabled is True
+    assert hw.gpus[1].pcie_width == 4
+    assert hw.p2p_links[0].nvlink_supported is True
+    assert hw.p2p_links[0].topology_level == "nvlink"
+    assert hw.cpu is not None and "avx512f" in hw.cpu.simd_flags
+
+    # 2. Verify synthetic /proc/cpuinfo + NUMA parsing
+    fake_cpuinfo = tmp_path / "cpuinfo"
+    fake_cpuinfo.write_text(
+        "processor\t: 0\nmodel name\t: Test EPYC\nflags\t\t: fpu avx2 fma f16c avx512f avx512_vnni\n",
+        encoding="utf-8",
+    )
+    fake_numa = tmp_path / "online"
+    fake_numa.write_text("0-1\n", encoding="utf-8")
+    parsed_cpu = probe_cpu(cpuinfo_path=fake_cpuinfo, numa_online_path=fake_numa)
+    assert parsed_cpu.model_name == "Test EPYC"
+    assert "avx2" in parsed_cpu.simd_flags and "avx512_vnni" in parsed_cpu.simd_flags
+
+    # 3. Verify actionable readiness warnings
+    readiness = RuntimeReadiness(
+        glibc_version="2.35",
+        cublas_13_available=False,
+        memlock_unlimited=False,
+        memlock_limit_mib=8,
+    )
+    warns = build_readiness_warnings(
+        os_name="Linux",
+        driver_version="580.65.06",
+        cuda_version="13.0",
+        gpus=hw.gpus,
+        cpu=hw.cpu,
+        readiness=readiness,
+    )
+    joined = "\n".join(warns)
+    assert "Resizable BAR" in joined
+    assert "PCIe link width is x4" in joined
+    assert "Persistence Mode is OFF" in joined
+    assert "RLIMIT_MEMLOCK" in joined
+    assert "glibc 2.35" in joined
+    assert "libcublas.so.13" in joined
