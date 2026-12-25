@@ -7,17 +7,19 @@ from pathlib import Path
 
 import pytest
 import yaml
-from textual.widgets import Button, Input, OptionList, SelectionList, Static
+from textual.widgets import Button, Input, ProgressBar, SelectionList, Static
 from typer.testing import CliRunner
 
 from chassis.cli.main import app as cli_app
 from chassis.cli.wizard.app import ChassisWizardApp, run_plain_wizard, should_use_plain_mode
+from chassis.cli.wizard.screens.hardware_scan import render_readiness_checklist
 from chassis.cli.wizard.state import WizardConfig, apply_wizard_config
 from chassis.cli.wizard.widgets.fit_meter import render_fit_meter
 from chassis.cli.wizard.widgets.hardware_bay_card import HardwareBayCard
 from chassis.core.config_store import ConfigStore
 from chassis.core.secrets import SecretsStore
 from chassis.core.workspace import Workspace
+from chassis.hardware.probe import KERNEL_P2P_UNLOCK_URL, REBAR_GUIDE_URL, probe_hardware
 from chassis.library.hf_downloader import DownloadResult
 from tests.fakes.fake_nvml import make_heterogeneous_dual_nvml
 from tests.fakes.gguf_builder import write_synthetic_gguf
@@ -92,20 +94,32 @@ async def test_textual_wizard_pilot_all_steps_end_to_end(tmp_path: Path) -> None
         no_anim=True,
         nvml_backend=nvml,
         hf_client=fake_hf,
+        provision_local=False,
     )
 
-    async with wizard.run_test(size=(120, 42)) as pilot:
-        # Step 1: Hardware Scan resolves GPUs in background and mounts 2 HardwareBayCards
+    async with wizard.run_test(size=(120, 44)) as pilot:
+        # Step 0: Dedicated Title Screen pre-scans hardware and enables Start button
         await pilot.pause(0.25)
-        cards = list(wizard.screen.query(HardwareBayCard))
-        assert len(cards) == 2
+        assert wizard.screen.__class__.__name__ == "TitleScreen"
         assert wizard.hardware is not None
         assert wizard.hardware.p2p_ready is True
+        await pilot.click("#btn-start")
+        await pilot.pause(0.15)
+
+        # Step 1: Machine Registration & Readiness Audit mounts 2 HardwareBayCards + readiness checklist
+        assert wizard.screen.__class__.__name__ == "HardwareScanScreen"
+        cards = list(wizard.screen.query(HardwareBayCard))
+        assert len(cards) == 2
+        readiness_text = str(wizard.screen.query_one("#readiness-box", Static).render())
+        assert "NVIDIA Driver" in readiness_text
+        assert "Kernel P2P" in readiness_text
 
         # Step 1 -> Step 2 (Workspace + External Roots + optional HF_TOKEN)
         await pilot.click("#btn-next")
         await pilot.pause(0.05)
         assert wizard.screen.__class__.__name__ == "WorkspaceScreen"
+        # Quick-scan hint detects existing local GGUF in external_model_roots
+        assert "1 existing model" in str(wizard.screen.query_one("#ext-scan-hint", Static).render())
         # Inline validation blocks missing external model directory
         wizard.screen.query_one("#input-ext-roots", Input).value = str(tmp_path / "does_not_exist")
         await pilot.click("#btn-next")
@@ -121,15 +135,19 @@ async def test_textual_wizard_pilot_all_steps_end_to_end(tmp_path: Path) -> None
         await pilot.pause(0.05)
         assert wizard.screen.__class__.__name__ == "EnginesScreen"
 
-        # Step 3 -> Step 4 (Starter Models — Skip is pinned #1, filtered to rig VRAM & engines)
+        # Step 3 -> Step 4 (Redesigned Multi-Select Model Selection)
         await pilot.click("#btn-next")
         await pilot.pause(0.05)
         assert wizard.screen.__class__.__name__ == "StarterModelsScreen"
-        assert wizard.wizard_config.selected_starter_model == "skip"
-        await pilot.press("down")
+        assert "Local Models Detected: 1" in str(wizard.screen.query_one("#local-models-banner", Static).render())
+        model_list = wizard.screen.query_one("#model-list", SelectionList)
+        assert list(model_list.selected) == []
+        # Toggle the first starter model via Space (multi-select)
+        await pilot.press("space")
         await pilot.pause(0.05)
-        picked_starter = wizard.wizard_config.selected_starter_model
-        assert picked_starter != "skip"
+        selected_models = list(model_list.selected)
+        assert len(selected_models) == 1
+        picked_starter = str(selected_models[0])
         # No side effects (no downloads or disk writes) before Step 8 commit
         assert fake_hf.downloads == []
         assert not target_home.exists()
@@ -138,13 +156,12 @@ async def test_textual_wizard_pilot_all_steps_end_to_end(tmp_path: Path) -> None
         await pilot.click("#btn-next")
         await pilot.pause(0.05)
         assert wizard.screen.__class__.__name__ == "RolesScreen"
-        # Back-nav check to Step 4 restores previously picked starter model
+        # Back-nav check to Step 4 restores previously checked starter model
         await pilot.click("#btn-back")
         await pilot.pause(0.05)
         assert wizard.screen.__class__.__name__ == "StarterModelsScreen"
-        opt_list = wizard.screen.query_one("#model-list", OptionList)
-        assert opt_list.highlighted is not None and opt_list.highlighted > 0
-        assert wizard.wizard_config.selected_starter_model == picked_starter
+        reloaded_models = wizard.screen.query_one("#model-list", SelectionList)
+        assert picked_starter in list(reloaded_models.selected)
         await pilot.click("#btn-next")
         await pilot.pause(0.05)
         assert wizard.screen.__class__.__name__ == "RolesScreen"
@@ -170,6 +187,9 @@ async def test_textual_wizard_pilot_all_steps_end_to_end(tmp_path: Path) -> None
         await pilot.pause(0.05)
         assert wizard.screen.__class__.__name__ == "PowerSandboxScreen"
 
+        # Progressive disclosure: enable power tuning first so #power-details is visible
+        await pilot.click("#chk-power")
+        await pilot.pause(0.05)
         # Inline validation blocks invalid PSU cap
         wizard.screen.query_one("#input-psu-cap", Input).value = "not-a-number"
         await pilot.click("#btn-next")
@@ -177,8 +197,9 @@ async def test_textual_wizard_pilot_all_steps_end_to_end(tmp_path: Path) -> None
         assert wizard.screen.__class__.__name__ == "PowerSandboxScreen"
         assert "PSU cap" in str(wizard.screen.query_one("#error-banner", Static).render())
 
-        await pilot.click("#chk-power")
         wizard.screen.query_one("#input-psu-cap", Input).value = "650"
+        wizard.screen.query_one("#chk-sandbox").scroll_visible(animate=False)
+        await pilot.pause(0.05)
         await pilot.click("#chk-sandbox")
         await pilot.pause(0.05)
 
@@ -201,17 +222,20 @@ async def test_textual_wizard_pilot_all_steps_end_to_end(tmp_path: Path) -> None
         wizard.screen.query_one("#input-ts-host", Input).value = "myrig.tail123.ts.net"
         await pilot.pause(0.05)
 
-        # Step 7 -> Step 8 (Review, Commit & Explicit Done/Exit)
+        # Step 7 -> Step 8 (Review, Install Manifest, Progress Bar & Explicit Done/Exit)
         await pilot.click("#btn-next")
         await pilot.pause(0.05)
         assert wizard.screen.__class__.__name__ == "SmokeTestScreen"
-        assert picked_starter in str(wizard.screen.query_one("#review-box", Static).render())
-        assert fake_hf.downloads == []  # Still no side effects before clicking Initialize
+        review_text = str(wizard.screen.query_one("#review-box", Static).render())
+        assert picked_starter in review_text
+        assert "Install Manifest" in review_text
+        assert fake_hf.downloads == []  # Still no side effects before clicking Install & Initialize
 
         await pilot.click("#btn-finish")
         await pilot.pause(0.25)
-        # Screen stays open on summary until user explicitly clicks Done / Exit, and Back is disabled
+        # Screen stays open on summary with progress bar at 100% until user clicks Done / Exit
         assert wizard.apply_summary is not None
+        assert wizard.screen.query_one("#install-progress", ProgressBar).progress == 100
         assert wizard.screen.query_one("#btn-back", Button).disabled is True
         await pilot.click("#btn-done")
         await pilot.pause(0.1)
@@ -346,6 +370,18 @@ def test_plain_mode_and_no_color_auto_detection(
     assert summary.gpu_count == 2
     assert "Chassis Setup (Plain Mode)" in text
     assert "AUTO-GATED FALLBACK" in text
-    assert "API Roles: coding, creative, planning, fast" in text
+    assert "API Roles: chatting, coding, research, creative, planning, fast" in text
     assert "Power tuning: enabled" in text
     assert "\x1b[" not in text  # Zero ANSI escapes in plain mode
+
+
+def test_readiness_checklist_surfaces_kernel_p2p_and_rebar_links() -> None:
+    nvml = make_heterogeneous_dual_nvml(p2p_ok=False)
+    hw = probe_hardware(nvml_backend=nvml)
+    # Force ReBAR disabled on GPU0 to verify BIOS guide link appears alongside P2P unlock link
+    hw.gpus[0].rebar_enabled = False
+    checklist = render_readiness_checklist(hw)
+    assert KERNEL_P2P_UNLOCK_URL in checklist
+    assert REBAR_GUIDE_URL in checklist
+    assert "LOCKED" in checklist
+    assert "DISABLED" in checklist

@@ -110,6 +110,14 @@ class RuntimeReadiness(BaseModel):
     glibc_version: str | None = None
     cublas_13_available: bool | None = None
     cublas_12_available: bool | None = None
+    nvcc_version: str | None = None
+    kernel_module_type: str | None = None  # "open" | "proprietary" | "unknown"
+    kernel_p2p_unlocked: bool | None = None
+    uv_available: bool = False
+    git_available: bool = False
+    cmake_available: bool = False
+    go_available: bool = False
+    cargo_available: bool = False
     memlock_unlimited: bool = False
     memlock_limit_mib: int | None = None
     dev_shm_mib: int | None = None
@@ -346,6 +354,15 @@ class PowerProfile(BaseModel):
     limits_w: dict[str, int] = Field(default_factory=dict)
 
 
+class PendingDownload(BaseModel):
+    repo_id: str
+    filename: str | None = None
+    file_pattern: str = "*.gguf"
+    label: str = ""
+    starter_id: str | None = None
+    engine_hint: str | None = None
+
+
 CompanionKind = Literal["mmproj", "vision", "audio", "media", "drafter"]
 
 
@@ -381,11 +398,25 @@ class ModelFamiliesConfig(BaseModel):
 def _default_role_definitions() -> list[RoleDefinition]:
     return [
         RoleDefinition(
+            id="chatting",
+            label="Chatting",
+            color="#38bdf8",
+            api_exposed=True,
+            desc="Everyday conversation, Q&A & general assistant",
+        ),
+        RoleDefinition(
             id="coding",
             label="Coding",
             color="#60a5fa",
             api_exposed=True,
             desc="Code generation, tool calling & agentic harnesses",
+        ),
+        RoleDefinition(
+            id="research",
+            label="Research",
+            color="#f472b6",
+            api_exposed=True,
+            desc="Deep synthesis, document reading & long-context analysis",
         ),
         RoleDefinition(
             id="creative",
@@ -461,6 +492,7 @@ class SettingsConfig(BaseModel):
     temp_crit_c: int = Field(default=80, ge=40, le=105)
     role_definitions: list[RoleDefinition] = Field(default_factory=_default_role_definitions)
     selected_engines: list[str] = Field(default_factory=lambda: ["llama.cpp:baseline"])
+    pending_downloads: list[PendingDownload] = Field(default_factory=list)
     vram_drift_threshold_pct: float = Field(default=10.0, gt=0.0)
 
 

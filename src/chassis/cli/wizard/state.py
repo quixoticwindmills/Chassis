@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import fnmatch
 import json
+import os
 import secrets as py_secrets
 import shutil
 import socket
@@ -15,10 +16,17 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from chassis.cli.wizard.installer import (
+    ProvisionReport,
+    ProvisionTaskResult,
+    clone_and_build_component,
+    ensure_uv_installed,
+)
 from chassis.core.config_store import ConfigStore, read_yaml
 from chassis.core.models import (
     ComponentLock,
     HardwareProfile,
+    PendingDownload,
     PowerProfile,
     RigMode,
     RoleDefinition,
@@ -93,8 +101,45 @@ def detect_tailscale_hostname() -> str | None:
     return None
 
 
+def parse_hf_link(raw: str) -> tuple[str, str | None]:
+    """Parse a Hugging Face repo ID or URL (e.g. `https://huggingface.co/org/repo[/blob/main/file.gguf]`)."""
+    cleaned = raw.strip().rstrip("/")
+    for prefix in ("https://huggingface.co/", "http://huggingface.co/", "huggingface.co/"):
+        if cleaned.lower().startswith(prefix):
+            cleaned = cleaned[len(prefix) :]
+            break
+    parts = [p for p in cleaned.split("/") if p]
+    if len(parts) < 2:
+        raise ValueError(f"Expected 'owner/repo' or a Hugging Face URL, got {raw!r}")
+    repo_id = f"{parts[0]}/{parts[1]}"
+    filename: str | None = None
+    if len(parts) >= 5 and parts[2] in {"blob", "resolve"}:
+        filename = "/".join(parts[4:])
+    return repo_id, filename
+
+
+def quick_scan_model_roots(roots: list[str], *, limit: int = 200) -> list[Path]:
+    """Fast non-hashing scan for existing model files (.gguf/.basalt/.strata/.ninfer) in external roots."""
+    exts = {".gguf", ".basalt", ".strata", ".ninfer"}
+    found: list[Path] = []
+    for raw in roots:
+        root = Path(raw).expanduser()
+        if not root.is_dir():
+            continue
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for fname in filenames:
+                low = fname.lower()
+                if low.startswith("mmproj"):
+                    continue
+                if Path(low).suffix in exts:
+                    found.append(Path(dirpath) / fname)
+                    if len(found) >= limit:
+                        return found
+    return found
+
+
 def build_default_power_profiles(hw: HardwareProfile) -> list[PowerProfile]:
-    """Seed Silent (~70%), Balanced (~85%), and Max Perf (100%) profiles clamped to NVML bounds."""
+    """Seed Silent (~65%), Balanced (~80%), and Max Perf (100%) profiles clamped to NVML bounds."""
     silent: dict[str, int] = {}
     balanced: dict[str, int] = {}
     max_perf: dict[str, int] = {}
@@ -107,8 +152,8 @@ def build_default_power_profiles(hw: HardwareProfile) -> list[PowerProfile]:
         def _clamp(val: float, lo: float = min_w, hi: float = max_w) -> int:
             return int(round(max(lo, min(hi, val))))
 
-        silent[gpu.pci_bus_id] = _clamp(default_w * 0.70)
-        balanced[gpu.pci_bus_id] = _clamp(default_w * 0.85)
+        silent[gpu.pci_bus_id] = _clamp(default_w * 0.65)
+        balanced[gpu.pci_bus_id] = _clamp(default_w * 0.80)
         max_perf[gpu.pci_bus_id] = _clamp(default_w)
 
     return [
@@ -127,16 +172,28 @@ class WizardConfig(BaseModel):
     role_definitions: list[RoleDefinition] = Field(default_factory=_default_role_definitions)
     selected_engines: list[str] = Field(default_factory=lambda: ["llama.cpp:baseline"])
     local_binaries: dict[str, str] = Field(default_factory=dict)
-    selected_starter_model: str = "skip"  # "skip" is always option #1
+    selected_starter_model: str = "skip"  # legacy single-select; merged with selected_starter_models
+    selected_starter_models: list[str] = Field(default_factory=list)
+    custom_hf_url: str | None = None  # legacy single custom HF URL; merged with custom_hf_urls
+    custom_hf_urls: list[str] = Field(default_factory=list)
+    download_models_now: bool = True
+    install_uv: bool = True
+    install_router: bool = True
+    install_engines: bool = True
     sandbox_profile: SandboxProfile = "direct"
     power_enabled: bool = False
     power_psu_cap_w: int | None = None
     power_profiles: list[PowerProfile] | None = None
+    daemon_host: str | None = None
+    router_host: str | None = None
     daemon_port: int = Field(default=8420, ge=1024, le=65535)
     router_port: int = Field(default=8080, ge=1024, le=65535)
     network_mode: Literal["localhost", "lan", "tailscale"] = "localhost"
     lan_enabled: bool | None = None
     allowed_lan_hosts: list[str] = Field(default_factory=list)
+    require_router_api_key: bool | None = None
+    custom_router_api_key: str | None = None
+    custom_admin_token: str | None = None
     tailscale_enabled: bool | None = None
     tailscale_hostname: str | None = None
     display_gpu_headroom_mib: int = 1024
@@ -152,6 +209,30 @@ class WizardConfig(BaseModel):
         if self.tailscale_enabled is not None:
             return self.tailscale_enabled
         return self.network_mode == "tailscale"
+
+    def effective_starter_models(self) -> list[str]:
+        """Return deduplicated list of chosen starter model IDs (excluding 'skip' and 'custom_hf')."""
+        items: list[str] = []
+        for mid in self.selected_starter_models:
+            if mid and mid not in {"skip", "custom_hf"} and mid not in items:
+                items.append(mid)
+        if self.selected_starter_model and self.selected_starter_model not in {"skip", "custom_hf"}:
+            if self.selected_starter_model not in items:
+                items.append(self.selected_starter_model)
+        return items
+
+    def effective_custom_hf_urls(self) -> list[str]:
+        """Return deduplicated list of custom Hugging Face repo IDs or URLs."""
+        items: list[str] = []
+        for url in self.custom_hf_urls:
+            cleaned = url.strip()
+            if cleaned and cleaned not in items:
+                items.append(cleaned)
+        if self.custom_hf_url and self.custom_hf_url.strip():
+            cleaned = self.custom_hf_url.strip()
+            if cleaned not in items:
+                items.append(cleaned)
+        return items
 
     def effective_network_label(self) -> str:
         lan = self.effective_lan_enabled()
@@ -180,8 +261,11 @@ class WizardApplySummary(BaseModel):
     detected_binaries: dict[str, str] = Field(default_factory=dict)
     doctor_results: dict[str, str] = Field(default_factory=dict)
     selected_starter_model: str = "skip"
+    selected_starter_models: list[str] = Field(default_factory=list)
     starter_model_status: str = "skipped"
     starter_model_path: str | None = None
+    downloaded_model_paths: list[str] = Field(default_factory=list)
+    provision_results: list[dict[str, Any]] = Field(default_factory=list)
     sandbox_profile: SandboxProfile = "direct"
     power_enabled: bool = False
     power_profile_names: list[str] = Field(default_factory=list)
@@ -280,15 +364,42 @@ async def apply_wizard_config(
     nvml_backend: Any | None = None,
     hf_client: HuggingFaceClient | None = None,
     download_starter: bool = True,
+    provision_local: bool = False,
     on_status: Callable[[str], None] | None = None,
+    on_progress: Callable[[int, int, str], None] | None = None,
+    on_log: Callable[[str], None] | None = None,
 ) -> WizardApplySummary:
-    """Apply WizardConfig deterministically to `CHASSIS_HOME`, SQLite DB, settings, auth, lockfile & roles."""
+    """Apply WizardConfig deterministically to `CHASSIS_HOME`, optionally provisioning uv/repos/builds/models."""
 
-    def _emit(msg: str) -> None:
+    starter_ids = cfg.effective_starter_models()
+    custom_urls = cfg.effective_custom_hf_urls()
+    should_download_now = download_starter and cfg.download_models_now
+
+    # Compute total progress steps for smooth ProgressBar updates
+    total_steps = 5  # workspace, hardware, settings/db/auth, model handling, artifact scan
+    if provision_local:
+        if cfg.install_uv:
+            total_steps += 1
+        if cfg.install_router:
+            total_steps += 1
+        if cfg.install_engines:
+            total_steps += len(cfg.selected_engines)
+    if cfg.run_smoke_test:
+        total_steps += 1
+    current_step = 0
+
+    def _emit(msg: str, *, advance: bool = False) -> None:
+        nonlocal current_step
+        if advance:
+            current_step = min(total_steps, current_step + 1)
         if on_status is not None:
             on_status(msg)
+        if on_progress is not None:
+            on_progress(current_step, total_steps, msg)
+        if on_log is not None:
+            on_log(f"==> {msg}")
 
-    _emit("Initializing CHASSIS_HOME workspace layout...")
+    _emit("Initializing CHASSIS_HOME workspace layout...", advance=True)
     ws = Workspace(cfg.chassis_home)
     ws.ensure_layout()
     store = ConfigStore(ws)
@@ -298,7 +409,7 @@ async def apply_wizard_config(
     ts_on = cfg.effective_tailscale_enabled()
 
     # 1. Hardware probe first so NVML power bounds can seed clamped Power Profiles
-    _emit("Saving hardware profile...")
+    _emit("Saving hardware profile...", advance=True)
     settings = store.load_settings()
     settings.display_gpu_headroom_mib = cfg.display_gpu_headroom_mib
     settings.headless_gpu_headroom_mib = cfg.headless_gpu_headroom_mib
@@ -324,8 +435,8 @@ async def apply_wizard_config(
     settings.lan_enabled = lan_on
     settings.tailscale_enabled = ts_on
     settings.tailscale_hostname = cfg.tailscale_hostname.strip() if (ts_on and cfg.tailscale_hostname) else None
-    settings.daemon_host = "0.0.0.0" if lan_on else "127.0.0.1"
-    settings.router_host = "0.0.0.0" if lan_on else "127.0.0.1"
+    settings.daemon_host = (cfg.daemon_host or "").strip() or ("0.0.0.0" if lan_on else "127.0.0.1")
+    settings.router_host = (cfg.router_host or "").strip() or ("0.0.0.0" if lan_on else "127.0.0.1")
 
     lan_hosts = [h.strip() for h in cfg.allowed_lan_hosts if h.strip()]
     if lan_on and not lan_hosts:
@@ -354,19 +465,30 @@ async def apply_wizard_config(
         hf_saved = True
 
     # 4. SQLite WAL migrations
-    _emit("Running SQLite WAL database migrations...")
+    _emit("Running SQLite WAL database migrations...", advance=True)
     async with Database(ws.db_path) as db:
         await db.migrate()
 
     # 5. Networking & auth.yaml / admin token generation for LAN or Tailscale exposure
     generated_key: str | None = None
     generated_admin: str | None = None
-    if (lan_on or ts_on) and not secrets.load_auth_keys():
-        generated_key, _hashed = secrets.add_router_api_key()
+    want_router_key = (
+        cfg.require_router_api_key
+        if cfg.require_router_api_key is not None
+        else (lan_on or ts_on)
+    )
+    if want_router_key and not secrets.load_auth_keys():
+        custom_rk = (cfg.custom_router_api_key or "").strip() or None
+        generated_key, _hashed = secrets.add_router_api_key(plaintext_key=custom_rk)
         secrets.set_secret("CHASSIS_ROUTER_API_KEY", generated_key)
-    if lan_on and not secrets.get_secret("CHASSIS_ADMIN_TOKEN"):
-        generated_admin = f"chs_admin_{py_secrets.token_urlsafe(24)}"
-        secrets.set_secret("CHASSIS_ADMIN_TOKEN", generated_admin)
+    if lan_on:
+        custom_adm = (cfg.custom_admin_token or "").strip()
+        if custom_adm:
+            generated_admin = custom_adm
+            secrets.set_secret("CHASSIS_ADMIN_TOKEN", generated_admin)
+        elif not secrets.get_secret("CHASSIS_ADMIN_TOKEN"):
+            generated_admin = f"chs_admin_{py_secrets.token_urlsafe(24)}"
+            secrets.set_secret("CHASSIS_ADMIN_TOKEN", generated_admin)
 
     ts_cmds: list[str] = []
     if ts_on:
@@ -408,8 +530,50 @@ async def apply_wizard_config(
     if recorded_bins:
         store.save_upstream_lock(lock)
 
+    # 7b. Optional real provisioning: uv, llama-swap, and git-clone + local builds for selected engines
+    provision_report = ProvisionReport()
+    if provision_local:
+        if cfg.install_uv:
+            _emit("Setting up uv toolchain...", advance=True)
+            uv_res = await ensure_uv_installed(on_log=on_log)
+            provision_report.tasks.append(uv_res)
+
+        if cfg.install_router:
+            _emit("Setting up llama-swap router...", advance=True)
+            swap_res = await clone_and_build_component(
+                "llama-swap",
+                ws,
+                store,
+                hw,
+                existing_binary=recorded_bins.get("llama-swap"),
+                on_stage=lambda m: _emit(m),
+                on_log=on_log,
+            )
+            provision_report.tasks.append(swap_res)
+            if swap_res.binary_path:
+                recorded_bins["llama-swap"] = swap_res.binary_path
+                provision_report.installed_binaries["llama-swap"] = swap_res.binary_path
+
+        if cfg.install_engines:
+            for comp_id in cfg.selected_engines:
+                _emit(f"Setting up engine {comp_id}...", advance=True)
+                eng_res = await clone_and_build_component(
+                    comp_id,
+                    ws,
+                    store,
+                    hw,
+                    existing_binary=recorded_bins.get(comp_id),
+                    on_stage=lambda m: _emit(m),
+                    on_log=on_log,
+                )
+                provision_report.tasks.append(eng_res)
+                if eng_res.binary_path:
+                    recorded_bins[comp_id] = eng_res.binary_path
+                    provision_report.installed_binaries[comp_id] = eng_res.binary_path
+
     doctor_results: dict[str, str] = {}
     if cfg.run_smoke_test:
+        _emit("Running engine doctor() health checks...", advance=True)
         reg = build_default_registry()
         for comp_id in cfg.selected_engines:
             if comp_id in recorded_bins:
@@ -421,24 +585,66 @@ async def apply_wizard_config(
                 except Exception as exc:
                     doctor_results[comp_id] = f"ERR: {exc}"
 
-    # 8. Optional starter model download (executed only after review commit)
+    # 8. Optional starter model(s) and custom Hugging Face model(s)
     starter_status = "skipped"
     starter_path: str | None = None
-    if cfg.selected_starter_model and cfg.selected_starter_model != "skip":
-        if download_starter:
-            starter_status, starter_path = await _download_starter_model(
-                cfg.selected_starter_model,
+    downloaded_paths: list[str] = []
+    statuses: list[str] = []
+
+    _emit("Processing selected models...", advance=True)
+    for raw_url in custom_urls:
+        repo_id, fname = parse_hf_link(raw_url)
+        pending = PendingDownload(
+            repo_id=repo_id,
+            filename=fname,
+            file_pattern=fname or "*.gguf",
+            label=f"Custom HF: {repo_id}",
+            starter_id="custom_hf",
+            engine_hint=cfg.selected_engines[0] if cfg.selected_engines else None,
+        )
+        if not any(p.repo_id == pending.repo_id and p.filename == pending.filename for p in settings.pending_downloads):
+            settings.pending_downloads.append(pending)
+            store.save_settings(settings)
+        statuses.append(f"queued for Web UI ({repo_id})")
+
+    catalog = load_starter_models(include_upcoming=True)
+    for mid in starter_ids:
+        if should_download_now:
+            st, path = await _download_starter_model(
+                mid,
                 ws,
                 secrets,
                 settings.egress_allowlist,
                 hf_client=hf_client,
-                on_status=on_status,
+                on_status=lambda m: _emit(m),
             )
+            statuses.append(st)
+            if path:
+                downloaded_paths.append(path)
+                if starter_path is None:
+                    starter_path = path
         else:
-            starter_status = "deferred (download disabled)"
+            entry = next((m for m in catalog if str(m.get("id")) == mid), None)
+            if entry and entry.get("hf_repo"):
+                pending = PendingDownload(
+                    repo_id=str(entry["hf_repo"]),
+                    file_pattern=str(entry.get("hf_file_pattern") or "*.gguf"),
+                    label=str(entry.get("name") or mid),
+                    starter_id=mid,
+                    engine_hint=(entry.get("recommended_engines") or [None])[0],
+                )
+                if not any(p.starter_id == pending.starter_id for p in settings.pending_downloads):
+                    settings.pending_downloads.append(pending)
+                    store.save_settings(settings)
+                statuses.append(f"queued for Web UI ({entry['hf_repo']})")
+            else:
+                statuses.append("deferred (download disabled)")
+
+    if statuses:
+        starter_status = statuses[0] if len(statuses) == 1 else "; ".join(statuses)
 
     # 9. Scan managed + zero-copy external model roots (and standalone mmproj/vision/media files)
-    _emit("Scanning local & external model directories...")
+    _emit("Scanning local & external model directories...", advance=True)
     art_reg = ArtifactRegistry(ws, store)
     scanned = art_reg.scan(compute_sha256=False)
     media_companions = art_reg.scan_media_companions()
@@ -468,9 +674,21 @@ async def apply_wizard_config(
         selected_engines=list(cfg.selected_engines),
         detected_binaries=recorded_bins,
         doctor_results=doctor_results,
-        selected_starter_model=cfg.selected_starter_model,
+        selected_starter_model=starter_ids[0] if starter_ids else ("custom_hf" if custom_urls else "skip"),
+        selected_starter_models=starter_ids,
         starter_model_status=starter_status,
         starter_model_path=starter_path,
+        downloaded_model_paths=downloaded_paths,
+        provision_results=[
+            {
+                "task_id": t.task_id,
+                "label": t.label,
+                "status": t.status,
+                "detail": t.detail,
+                "binary_path": t.binary_path,
+            }
+            for t in provision_report.tasks
+        ],
         sandbox_profile=cfg.sandbox_profile,
         power_enabled=cfg.power_enabled,
         power_profile_names=[p.label for p in settings.power_profiles] if cfg.power_enabled else [],

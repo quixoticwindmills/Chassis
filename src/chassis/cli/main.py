@@ -104,7 +104,12 @@ def init(
         typer.echo(text, nl=False)
         return
 
-    wizard = ChassisWizardApp(initial_config=initial_cfg, no_anim=no_anim)
+    wizard = ChassisWizardApp(
+        initial_config=initial_cfg,
+        no_anim=no_anim,
+        download_starter=True,
+        provision_local=True,
+    )
     result = wizard.run()
     if result is not None:
         typer.echo(f"Chassis initialized at {result.chassis_home} ({result.gpu_count} GPU(s)).")

@@ -115,6 +115,15 @@ export interface PowerProfile {
   limits_w: Record<string, number>;
 }
 
+export interface PendingDownload {
+  repo_id: string;
+  filename?: string | null;
+  file_pattern?: string;
+  label?: string;
+  starter_id?: string | null;
+  engine_hint?: string | null;
+}
+
 export interface SettingsConfig {
   schema_version: number;
   daemon_host: string;
@@ -140,6 +149,7 @@ export interface SettingsConfig {
   temp_crit_c: number;
   role_definitions: RoleDefinition[];
   selected_engines?: string[];
+  pending_downloads?: PendingDownload[];
   vram_drift_threshold_pct: number;
 }
 

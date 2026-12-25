@@ -9,26 +9,45 @@ from textual.containers import Horizontal, VerticalScroll
 from textual.screen import Screen
 from textual.widgets import Button, Footer, Header, Input, Static
 
+from chassis.cli.wizard.state import quick_scan_model_roots
+
 
 class WorkspaceScreen(Screen[None]):
     """Step 2/8: Configure confined CHASSIS_HOME, zero-copy external weight roots, and optional HF_TOKEN."""
+
+    BINDINGS = [
+        ("escape", "go_back", "Back"),
+        ("ctrl+n", "go_next", "Next"),
+    ]
 
     def compose(self) -> ComposeResult:
         cfg = self.app.wizard_config  # type: ignore[attr-defined]
         yield Header(show_clock=False)
         with VerticalScroll(classes="wizard-body"):
-            yield Static("Step 2/8 — Workspace, External Model Roots & Hugging Face", classes="step-title")
-            yield Static("CHASSIS_HOME directory (all binaries, venvs, configs, and DB stay confined here):")
+            yield Static("Step 2/8 — Workspace & Existing Models", classes="step-title")
+            yield Static(
+                "Choose where Chassis stores its configs, local engine builds, venvs, and database. "
+                "Everything stays neatly confined inside this one folder.",
+                classes="help-text",
+            )
+            yield Static("Chassis workspace folder (CHASSIS_HOME):")
             yield Input(value=cfg.chassis_home or "~/.chassis", id="input-home")
 
-            yield Static("Optional read-only external model directories (comma-separated, zero-copy; scans mmproj too):")
+            yield Static(
+                "\nAlready have model files on disk? Add their folder(s) below (comma-separated). "
+                "Chassis indexes them zero-copy without moving your weights:"
+            )
             yield Input(
                 value=", ".join(cfg.external_model_roots),
-                placeholder="/mnt/models, /data/gguf",
+                placeholder="/mnt/models, /data/gguf (leave blank if none)",
                 id="input-ext-roots",
             )
+            yield Static("", id="ext-scan-hint", classes="help-text")
 
-            yield Static("Optional Hugging Face token (saved strictly to chmod 0600 secrets.env for gated repos & Xet):")
+            yield Static(
+                "\nOptional Hugging Face token — only needed for gated models (Llama/Gemma) "
+                "or faster Xet transfers. Saved privately with chmod 0600:"
+            )
             yield Input(
                 value=cfg.hf_token or "",
                 placeholder="hf_... (leave blank to skip)",
@@ -37,32 +56,61 @@ class WorkspaceScreen(Screen[None]):
             )
 
             yield Static("", id="error-banner", classes="error-banner")
-
-            with Horizontal(classes="nav-bar"):
-                yield Button("← Back", id="btn-back")
-                yield Button("Next: Engines & Router →", id="btn-next", variant="primary")
+        with Horizontal(classes="nav-bar"):
+            yield Button("← Back [Esc]", id="btn-back")
+            yield Button("Next: Engines & Router [Ctrl+N] →", id="btn-next", variant="primary")
         yield Footer()
 
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        cfg = self.app.wizard_config  # type: ignore[attr-defined]
-        if event.button.id == "btn-back":
-            self.app.pop_screen()
+    def on_mount(self) -> None:
+        self._update_ext_scan_hint()
+
+    def on_input_changed(self, event: Input.Changed) -> None:
+        if event.input.id == "input-ext-roots":
+            self._update_ext_scan_hint()
+
+    def _update_ext_scan_hint(self) -> None:
+        raw = self.query_one("#input-ext-roots", Input).value.strip()
+        hint = self.query_one("#ext-scan-hint", Static)
+        if not raw:
+            hint.update("")
             return
-        if event.button.id == "btn-next":
-            home_val = self.query_one("#input-home", Input).value.strip()
-            raw_roots = self.query_one("#input-ext-roots", Input).value.strip()
-            roots = [r.strip() for r in raw_roots.split(",") if r.strip()]
-            missing = [r for r in roots if not Path(r).expanduser().is_dir()]
-            err_widget = self.query_one("#error-banner", Static)
-            if missing:
-                err_widget.update(
-                    f"External model directory not found: {', '.join(missing)}. "
-                    "Fix the path(s) or remove them to continue."
-                )
-                return
-            err_widget.update("")
-            cfg.chassis_home = home_val or None
-            cfg.external_model_roots = roots
-            tok = self.query_one("#input-hf-token", Input).value.strip()
-            cfg.hf_token = tok or None
-            self.app.push_screen("engines")
+        roots = [r.strip() for r in raw.split(",") if r.strip()]
+        valid = [r for r in roots if Path(r).expanduser().is_dir()]
+        if not valid:
+            hint.update("")
+            return
+        found = quick_scan_model_roots(valid, limit=50)
+        if found:
+            suffix = "+" if len(found) >= 50 else ""
+            hint.update(f"✓ Found {len(found)}{suffix} existing model file(s) in external folder(s).")
+        else:
+            hint.update("• Folder exists (0 .gguf/.basalt/.strata/.ninfer files found yet).")
+
+    def action_go_back(self) -> None:
+        self.app.pop_screen()
+
+    def action_go_next(self) -> None:
+        cfg = self.app.wizard_config  # type: ignore[attr-defined]
+        home_val = self.query_one("#input-home", Input).value.strip()
+        raw_roots = self.query_one("#input-ext-roots", Input).value.strip()
+        roots = [r.strip() for r in raw_roots.split(",") if r.strip()]
+        missing = [r for r in roots if not Path(r).expanduser().is_dir()]
+        err_widget = self.query_one("#error-banner", Static)
+        if missing:
+            err_widget.update(
+                f"External model directory not found: {', '.join(missing)}. "
+                "Fix the path(s) or remove them to continue."
+            )
+            return
+        err_widget.update("")
+        cfg.chassis_home = home_val or None
+        cfg.external_model_roots = roots
+        tok = self.query_one("#input-hf-token", Input).value.strip()
+        cfg.hf_token = tok or None
+        self.app.push_screen("engines")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "btn-back":
+            self.action_go_back()
+        elif event.button.id == "btn-next":
+            self.action_go_next()

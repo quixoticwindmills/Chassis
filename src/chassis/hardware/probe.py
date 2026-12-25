@@ -6,6 +6,7 @@ import contextlib
 import ctypes.util
 import os
 import platform
+import re
 import shutil
 import subprocess
 from collections.abc import Callable
@@ -26,6 +27,12 @@ from chassis.core.models import (
 )
 
 MIB = 1024 * 1024
+
+KERNEL_P2P_UNLOCK_URL = "https://github.com/tinygrad/open-gpu-kernel-modules"
+REBAR_GUIDE_URL = "https://www.nvidia.com/en-us/geforce/news/geforce-rtx-30-series-resizable-bar-support/"
+UV_INSTALL_URL = "https://docs.astral.sh/uv/getting-started/installation/"
+
+_NVCC_VER_RE = re.compile(r"release\s+(\d+\.\d+)", re.IGNORECASE)
 
 # NVML P2P capability index constants (match pynvml definitions)
 NVML_P2P_CAPS_INDEX_READ = 0
@@ -228,6 +235,54 @@ def _check_cublas_major(major: int) -> bool:
     return False
 
 
+def _detect_nvcc_version() -> str | None:
+    """Detect installed CUDA Toolkit (`nvcc`) version if available on PATH or standard CUDA dirs."""
+    nvcc = shutil.which("nvcc")
+    if not nvcc:
+        for candidate in (
+            Path("/usr/local/cuda/bin/nvcc"),
+            Path("/usr/local/cuda-13/bin/nvcc"),
+            Path("/usr/local/cuda-12/bin/nvcc"),
+        ):
+            if candidate.is_file():
+                nvcc = str(candidate)
+                break
+    if not nvcc:
+        return None
+    try:
+        proc = subprocess.run(
+            [nvcc, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if proc.returncode == 0:
+            m = _NVCC_VER_RE.search(proc.stdout)
+            if m:
+                return m.group(1)
+    except Exception:
+        pass
+    return None
+
+
+def _detect_nvidia_kernel_module_type(
+    proc_version_path: Path = Path("/proc/driver/nvidia/version"),
+) -> str | None:
+    """Detect whether the loaded Linux NVIDIA kernel module is open-source or proprietary."""
+    if not proc_version_path.exists():
+        return None
+    try:
+        text = proc_version_path.read_text(encoding="utf-8", errors="ignore").lower()
+        if "open kernel module" in text or "open-gpu-kernel" in text:
+            return "open"
+        if "nvidia" in text:
+            return "proprietary"
+    except Exception:
+        return None
+    return "unknown"
+
+
 def _parse_version_tuple(ver: str | None) -> tuple[int, ...]:
     if not ver:
         return ()
@@ -302,6 +357,12 @@ def build_readiness_warnings(
                 "Basalt / Basalt-Ampere require CUDA 13 cuBLAS at runtime."
             )
 
+    if len(gpus) >= 2 and readiness.kernel_p2p_unlocked is False:
+        warnings.append(
+            f"Multi-GPU P2P BAR1 is locked/unavailable ({len(gpus)} GPUs detected): "
+            f"install patched open kernel modules for P2P unlock ({KERNEL_P2P_UNLOCK_URL})."
+        )
+
     if gpus and driver_version:
         drv_major = _parse_version_tuple(driver_version)
         if drv_major and drv_major[0] < 550:
@@ -319,10 +380,13 @@ def probe_runtime_readiness(
     cuda_version: str | None = None,
     gpus: list[GpuInfo] | None = None,
     cpu: CpuInfo | None = None,
+    p2p_ready: bool = False,
 ) -> RuntimeReadiness:
-    """Probe OS ABI, CUDA cuBLAS runtimes, memlock/shm limits, and Linux isolation tools."""
+    """Probe OS ABI, CUDA cuBLAS/nvcc, kernel P2P unlock, build toolchain, memlock/shm, and isolation."""
     resolved_os = os_name or platform.system()
+    gpu_list = gpus or []
     glibc_version: str | None = None
+    kernel_module_type: str | None = None
     memlock_unlimited = False
     memlock_limit_mib: int | None = None
     dev_shm_mib: int | None = None
@@ -333,6 +397,8 @@ def probe_runtime_readiness(
         libc_name, libc_ver = platform.libc_ver()
         if libc_name.lower() == "glibc" and libc_ver:
             glibc_version = libc_ver
+
+        kernel_module_type = _detect_nvidia_kernel_module_type()
 
         try:
             import resource
@@ -360,11 +426,21 @@ def probe_runtime_readiness(
 
     cublas_13 = _check_cublas_major(13)
     cublas_12 = _check_cublas_major(12)
+    nvcc_version = _detect_nvcc_version()
+    kernel_p2p_unlocked: bool | None = p2p_ready if len(gpu_list) >= 2 else None
 
     readiness = RuntimeReadiness(
         glibc_version=glibc_version,
         cublas_13_available=cublas_13,
         cublas_12_available=cublas_12,
+        nvcc_version=nvcc_version,
+        kernel_module_type=kernel_module_type,
+        kernel_p2p_unlocked=kernel_p2p_unlocked,
+        uv_available=shutil.which("uv") is not None,
+        git_available=shutil.which("git") is not None,
+        cmake_available=shutil.which("cmake") is not None,
+        go_available=shutil.which("go") is not None,
+        cargo_available=shutil.which("cargo") is not None,
         memlock_unlimited=memlock_unlimited,
         memlock_limit_mib=memlock_limit_mib,
         dev_shm_mib=dev_shm_mib,
@@ -375,7 +451,7 @@ def probe_runtime_readiness(
         os_name=resolved_os,
         driver_version=driver_version,
         cuda_version=cuda_version,
-        gpus=gpus or [],
+        gpus=gpu_list,
         cpu=cpu,
         readiness=readiness,
     )
@@ -644,6 +720,7 @@ def probe_hardware(
             cuda_version=cuda_version,
             gpus=gpus,
             cpu=cpu,
+            p2p_ready=p2p_ready,
         )
     )
 

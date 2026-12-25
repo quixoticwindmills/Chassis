@@ -61,7 +61,9 @@ const DEFAULT_SETTINGS: SettingsConfig = {
   temp_warn_c: 65,
   temp_crit_c: 80,
   role_definitions: [
+    { id: "chatting", label: "Chatting", color: "#38bdf8", api_exposed: true, desc: "Everyday conversation & Q&A" },
     { id: "coding", label: "Coding", color: "#60a5fa", api_exposed: true, desc: "Code generation & harnesses" },
+    { id: "research", label: "Research", color: "#f472b6", api_exposed: true, desc: "Deep synthesis & document reading" },
     { id: "creative", label: "Creative", color: "#f59e0b", api_exposed: true, desc: "Long-form prose & editing" },
     { id: "planning", label: "Planning", color: "#a78bfa", api_exposed: true, desc: "Deep reasoning & architecture" },
     { id: "fast", label: "Fast", color: "#2dd4bf", api_exposed: true, desc: "Low-latency utility & routing" },
@@ -482,6 +484,69 @@ export function App() {
         />
 
         <main className="flex-1 min-w-0 px-4 sm:px-7 py-5 sm:py-6 max-w-6xl w-full mx-auto">
+          {(settings.pending_downloads ?? []).length > 0 && (
+            <div className="mb-4 ch-card rounded-xl p-3.5 text-xs flex flex-wrap items-center justify-between gap-3 border ch-divider">
+              <div className="space-y-0.5">
+                <div className="font-semibold">Queued Model Downloads from Setup</div>
+                <div className="text-[var(--ch-muted)]">
+                  {(settings.pending_downloads ?? [])
+                    .map((d) => d.label || d.repo_id)
+                    .join(" · ")}
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const queued = [...(settings.pending_downloads ?? [])];
+                    for (const item of queued) {
+                      try {
+                        let fname = item.filename ?? "";
+                        if (!fname) {
+                          const [owner, repo] = item.repo_id.split("/", 2);
+                          if (owner && repo) {
+                            const filesRes = await api.getHfFiles(owner, repo);
+                            const match = filesRes.files.find(
+                              (f) =>
+                                f.path.toLowerCase().endsWith(".gguf") ||
+                                f.path.toLowerCase().endsWith(".basalt"),
+                            );
+                            fname = match?.path ?? filesRes.files[0]?.path ?? "";
+                          }
+                        }
+                        if (fname) {
+                          showToast(`Downloading ${item.repo_id}/${fname}...`);
+                          await api.downloadHf(item.repo_id, fname);
+                        }
+                      } catch (err) {
+                        showToast(
+                          `Download failed for ${item.repo_id}: ${err instanceof Error ? err.message : String(err)}`,
+                        );
+                      }
+                    }
+                    const next = { ...settings, pending_downloads: [] };
+                    await handleSaveSettings(next);
+                    await api.scanArtifacts().catch(() => {});
+                    await loadAll();
+                    showToast("Queued model downloads complete");
+                  }}
+                  className="px-3 py-1.5 rounded-lg ch-btn-primary font-medium"
+                >
+                  Download Now
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const next = { ...settings, pending_downloads: [] };
+                    await handleSaveSettings(next);
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg ch-btn"
+                >
+                  Dismiss
+                </button>
+              </div>
+            </div>
+          )}
           {activeTab === "launchpad" && (
             <LaunchpadPage
               slots={slots}

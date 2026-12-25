@@ -198,9 +198,14 @@ async def update_settings(body: SettingsConfig, request: Request) -> dict[str, A
     if request.scope.get("chassis_auth_scopes") is not None:
         raise HTTPException(status_code=403, detail="Plugins cannot modify global settings")
     state = request.app.state.chassis
-    if "selected_engines" not in body.model_fields_set:
+    if "selected_engines" not in body.model_fields_set or "pending_downloads" not in body.model_fields_set:
         existing = state.config_store.load_settings()
-        body = body.model_copy(update={"selected_engines": existing.selected_engines})
+        updates: dict[str, Any] = {}
+        if "selected_engines" not in body.model_fields_set:
+            updates["selected_engines"] = existing.selected_engines
+        if "pending_downloads" not in body.model_fields_set:
+            updates["pending_downloads"] = existing.pending_downloads
+        body = body.model_copy(update=updates)
     state.config_store.save_settings(body)
     await state.audit_repo.record(
         category="router",
