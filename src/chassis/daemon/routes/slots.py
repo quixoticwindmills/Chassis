@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+from typing import Any
+
 from fastapi import APIRouter, HTTPException, Request
 
 from chassis.core.models import SlotConfig
@@ -49,6 +52,10 @@ async def upsert_slot(slot_id: str, slot: SlotConfig, request: Request) -> dict:
     if slot.slot_id != slot_id:
         raise HTTPException(status_code=400, detail="Path slot_id does not match payload slot_id")
     state = request.app.state.chassis
+    if "virtual_aliases" not in slot.model_fields_set:
+        existing = state.config_store.load_slot(slot_id)
+        if existing is not None and existing.virtual_aliases:
+            slot = slot.model_copy(update={"virtual_aliases": existing.virtual_aliases})
     state.config_store.save_slot(slot)
     await state.audit_repo.record(
         category="router",
@@ -73,3 +80,60 @@ async def delete_slot(slot_id: str, request: Request) -> dict:
         target=slot_id,
     )
     return {"deleted": True, "slot_id": slot_id}
+
+
+@router.post("/{slot_id}/recalibrate", status_code=202)
+async def recalibrate_slot(slot_id: str, request: Request) -> dict[str, Any]:
+    """Queue a pause-isolated `quick` calibration run for a slot and clear stale drift flags."""
+    require_scope(request, "slots:write")
+    state = request.app.state.chassis
+    slot = state.config_store.load_slot(slot_id)
+    if slot is None:
+        raise HTTPException(status_code=404, detail=f"Slot {slot_id!r} not found")
+    artifact = state.artifact_registry.get_artifact(slot.artifact_id)
+    if artifact is None:
+        raise HTTPException(status_code=404, detail=f"Artifact {slot.artifact_id!r} not found")
+
+    slot.status = "uncalibrated"
+    slot.drift_reasons = []
+    state.config_store.save_slot(slot)
+
+    lock = state.config_store.load_upstream_lock()
+    comp_lock = lock.components.get(slot.engine_component)
+    engine_ver = comp_lock.active_version if comp_lock and comp_lock.active_version else "local"
+
+    run_id = await state.benchmark_runner.create_sweep_run(
+        slot=slot,
+        artifact=artifact,
+        engine_version=engine_ver,
+        mode="probe",
+        profile_name="quick",
+    )
+
+    try:
+        binary_path = state.workspace.resolve_component_binary(lock, slot.engine_component)
+        adapter = state.registry.get(slot.engine_component)
+        task = asyncio.create_task(
+            state.benchmark_runner.execute_run(
+                run_id=run_id,
+                slot=slot,
+                artifact=artifact,
+                adapter=adapter,
+                binary_path=binary_path,
+                hw=state.hardware,
+            ),
+            name=f"chassis-recal-{run_id}",
+        )
+        state.background_tasks.add(task)
+        task.add_done_callback(state.background_tasks.discard)
+    except Exception:
+        pass
+
+    await state.audit_repo.record(
+        category="drift",
+        actor=request.scope.get("chassis_auth_actor", "user"),
+        action="slot_recalibration_started",
+        target=slot_id,
+        details={"run_id": run_id},
+    )
+    return {"slot_id": slot_id, "run_id": run_id, "status": "queued"}

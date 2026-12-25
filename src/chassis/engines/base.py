@@ -7,7 +7,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, Field
 
-from chassis.core.models import HardwareProfile, ModelArtifact, SlotConfig
+from chassis.core.models import ArtifactFormat, HardwareProfile, ModelArtifact, SlotConfig
 
 
 class LaunchSpec(BaseModel):
@@ -43,6 +43,7 @@ class EngineTimings(BaseModel):
 class EngineAdapter(Protocol):
     family: str  # "llama.cpp" | "strata" | "ninfer" | "exllamav3"
     variant: str  # "baseline" | "llamAmpere" | "basalt" | ...
+    supported_formats: tuple[ArtifactFormat, ...]
     protocols: tuple[Literal["openai", "anthropic"], ...]
     lora_capability: Literal["none", "per_request", "stateful_exclusive", "static_slot_only"]
     requires_integer_cuda_mask: bool  # False -> CUDA_VISIBLE_DEVICES=GPU-<uuid>

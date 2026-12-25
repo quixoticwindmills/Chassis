@@ -43,6 +43,9 @@ class NInferAdapter:
 
     family: str = "ninfer"
     variant: str = "official"
+    supported_formats: tuple[Literal["gguf", "basalt", "ninfer", "strata", "exl3", "safetensors"], ...] = (
+        "ninfer",
+    )
     protocols: tuple[Literal["openai", "anthropic"], ...] = ("openai", "anthropic")
     lora_capability: Literal["none", "per_request", "stateful_exclusive", "static_slot_only"] = "none"
     requires_integer_cuda_mask: bool = False
@@ -50,6 +53,7 @@ class NInferAdapter:
 
     def __init__(self, variant: str = "official") -> None:
         self.variant = variant
+        self.supported_formats = ("ninfer", "gguf") if variant != "official" else ("ninfer",)
 
     @property
     def component_id(self) -> str:

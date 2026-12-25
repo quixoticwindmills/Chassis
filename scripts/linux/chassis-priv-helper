@@ -9,11 +9,38 @@ Strictly rejects arbitrary flags, non-PCI bus IDs, and wattage values outside NV
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 import sys
+from pathlib import Path
+from typing import Any
 
 _PCI_RE = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]$")
+DEFAULT_POLICY_PATH = Path("/etc/chassis/power-policy.json")
+
+
+def _load_psu_cap_w(policy_path: Path = DEFAULT_POLICY_PATH) -> int | None:
+    """Read optional root-owned combined-rig `psu_cap_w` policy if present."""
+    if not policy_path.is_file():
+        return None
+    try:
+        data = json.loads(policy_path.read_text(encoding="utf-8"))
+        val = data.get("psu_cap_w")
+        if val is not None:
+            cap = int(val)
+            return cap if cap > 0 else None
+    except Exception as exc:
+        raise ValueError(f"Invalid power policy file {policy_path}: {exc}") from exc
+    return None
+
+
+def _norm_pci(raw: str | bytes) -> str:
+    text = raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else str(raw)
+    text = text.strip().rstrip("\x00").lower()
+    if len(text) > 12 and text.startswith("00000000:"):
+        text = text[4:]
+    return text
 
 
 def validate_args(argv: list[str]) -> tuple[str, int]:
@@ -31,27 +58,62 @@ def validate_args(argv: list[str]) -> tuple[str, int]:
     return pci_id, watts
 
 
-def apply_power_limit(pci_id: str, watts: int) -> None:
-    """Clamp wattage to live NVML hardware constraints and apply."""
-    try:
-        import pynvml  # type: ignore[import-untyped]
-
-        pynvml.nvmlInit()
+def apply_power_limit(
+    pci_id: str,
+    watts: int,
+    *,
+    policy_path: Path = DEFAULT_POLICY_PATH,
+    nvml_module: Any | None = None,
+) -> None:
+    """Clamp wattage to live NVML hardware constraints and optional root-owned PSU cap, then apply."""
+    psu_cap_w = _load_psu_cap_w(policy_path)
+    nvml = nvml_module
+    if nvml is None:
         try:
-            handle = pynvml.nvmlDeviceGetHandleByPciBusId(pci_id.encode("ascii"))
-            min_mw, max_mw = pynvml.nvmlDeviceGetPowerManagementLimitConstraints(handle)
+            import pynvml  # type: ignore[import-untyped]
+
+            nvml = pynvml
+        except ImportError:
+            nvml = None
+
+    if nvml is not None:
+        nvml.nvmlInit()
+        try:
+            handle = nvml.nvmlDeviceGetHandleByPciBusId(pci_id.encode("ascii"))
+            min_mw, max_mw = nvml.nvmlDeviceGetPowerManagementLimitConstraints(handle)
             target_mw = watts * 1000
             if target_mw < min_mw or target_mw > max_mw:
                 raise ValueError(
                     f"Requested {watts}W outside GPU hardware bounds "
                     f"[{min_mw // 1000}W, {max_mw // 1000}W]"
                 )
-            pynvml.nvmlDeviceSetPowerManagementLimit(handle, target_mw)
+            if psu_cap_w is not None:
+                count = int(nvml.nvmlDeviceGetCount())
+                total_w = 0
+                matched_target = False
+                for idx in range(count):
+                    dev = nvml.nvmlDeviceGetHandleByIndex(idx)
+                    pci_info = nvml.nvmlDeviceGetPciInfo(dev)
+                    dev_pci = _norm_pci(getattr(pci_info, "busId", ""))
+                    if dev_pci == pci_id:
+                        total_w += watts
+                        matched_target = True
+                    else:
+                        cur_mw = int(nvml.nvmlDeviceGetPowerManagementLimit(dev))
+                        total_w += cur_mw // 1000
+                if not matched_target:
+                    total_w += watts
+                if total_w > psu_cap_w:
+                    raise ValueError(
+                        f"Combined GPU power limits ({total_w}W) exceed root PSU cap ({psu_cap_w}W)"
+                    )
+            nvml.nvmlDeviceSetPowerManagementLimit(handle, target_mw)
             return
         finally:
-            pynvml.nvmlShutdown()
-    except ImportError:
-        pass
+            nvml.nvmlShutdown()
+
+    if psu_cap_w is not None and watts > psu_cap_w:
+        raise ValueError(f"Requested {watts}W exceeds root PSU cap ({psu_cap_w}W)")
 
     # Fallback to nvidia-smi if pynvml isn't installed in root's system python
     proc = subprocess.run(

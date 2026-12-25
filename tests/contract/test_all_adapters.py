@@ -338,6 +338,26 @@ async def test_basalt_ampere_predicate_and_strict_v010_schema(tmp_path: Path) ->
     assert cfg["engine"]["resident-budget-gib"] == 16
     assert "offload-strategy" not in cfg["engine"]
 
+    # Verify Blackwell strata:basalt enforces the exact same strict v0.10.0 schema & forbidden keys
+    bw_spec = basalt_bw.build_launch_spec(
+        slot=slot.model_copy(update={"engine_component": "strata:basalt"}),
+        artifact=artifact,
+        binary_path=tmp_path / "basalt",
+        port=18091,
+        hw=hw_sm120,
+        synth_dir=tmp_path / "synth_bw",
+        template_path=None,
+        lora_paths={},
+    )
+    bw_cfg = json.loads(bw_spec.synthesized_files["engine_config.json"])
+    bw_m0 = bw_cfg["models"][0]
+    assert bw_m0["temperature"] == 0.6
+    assert bw_m0["reasoning-effort"] == "high"
+    for forbidden in ("parallel", "sampling", "reasoning", "thinking-loop-guard", "chat-template-file", "mmproj", "lora"):
+        assert forbidden not in bw_m0
+    assert "offload-strategy" not in bw_cfg["engine"]
+    assert "quant:nvfp4" in basalt_bw.active_quality_shortcuts(slot)
+
     shortcuts = basalt_amp.active_quality_shortcuts(slot)
     assert "kv_quant:k8v4" in shortcuts
     assert "relaxed_drafting" in shortcuts

@@ -149,7 +149,8 @@ class FakeRouterState:
         elif isinstance(auth_data.get("apiKeys"), list):
             keys = [str(k) for k in auth_data["apiKeys"]]
         if not keys:
-            return True
+            # Fail closed when authFile is configured with an empty key list
+            return False
         if not auth_header.lower().startswith("bearer "):
             return False
         raw = auth_header[7:].strip()

@@ -190,3 +190,65 @@ def test_power_clamping_psu_cap_and_priv_helper_validation() -> None:
         helper_mod.validate_args(["set-power", "not-a-pci-id", "250"])
     with pytest.raises(ValueError):
         helper_mod.validate_args(["set-power", "0000:09:00.0", "9999"])
+
+
+def test_priv_helper_enforces_root_psu_cap_policy(tmp_path: Path) -> None:
+    """Root helper must reject combined GPU wattage exceeding /etc/chassis/power-policy.json."""
+    loader = SourceFileLoader("chassis_priv_helper_psu", str(HELPER_SCRIPT))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    assert spec is not None
+    helper_mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(helper_mod)
+
+    policy = tmp_path / "power-policy.json"
+    policy.write_text('{"psu_cap_w": 550}\n', encoding="utf-8")
+
+    class _Pci:
+        def __init__(self, bus_id: str) -> None:
+            self.busId = bus_id.encode("ascii")
+
+    class _FakePrivNvml:
+        def __init__(self) -> None:
+            self.limits = {"0000:09:00.0": 350_000, "0000:0a:00.0": 350_000}
+            self.order = ["0000:09:00.0", "0000:0a:00.0"]
+
+        def nvmlInit(self) -> None:
+            pass
+
+        def nvmlShutdown(self) -> None:
+            pass
+
+        def nvmlDeviceGetCount(self) -> int:
+            return len(self.order)
+
+        def nvmlDeviceGetHandleByIndex(self, idx: int) -> str:
+            return self.order[idx]
+
+        def nvmlDeviceGetHandleByPciBusId(self, pci_b: bytes) -> str:
+            return pci_b.decode("ascii")
+
+        def nvmlDeviceGetPciInfo(self, handle: str) -> _Pci:
+            return _Pci(handle)
+
+        def nvmlDeviceGetPowerManagementLimitConstraints(self, _handle: str) -> tuple[int, int]:
+            return (100_000, 350_000)
+
+        def nvmlDeviceGetPowerManagementLimit(self, handle: str) -> int:
+            return self.limits[handle]
+
+        def nvmlDeviceSetPowerManagementLimit(self, handle: str, limit_mw: int) -> None:
+            self.limits[handle] = limit_mw
+
+    fake_nvml = _FakePrivNvml()
+    # Other GPU is at 350W, requesting 250W -> 600W > 550W PSU cap MUST fail!
+    with pytest.raises(ValueError, match="root PSU cap"):
+        helper_mod.apply_power_limit(
+            "0000:09:00.0", 250, policy_path=policy, nvml_module=fake_nvml
+        )
+    assert fake_nvml.limits["0000:09:00.0"] == 350_000
+
+    # Lowering GPU0 to 200W -> 200 + 350 = 550W <= 550W PSU cap MUST succeed!
+    helper_mod.apply_power_limit(
+        "0000:09:00.0", 200, policy_path=policy, nvml_module=fake_nvml
+    )
+    assert fake_nvml.limits["0000:09:00.0"] == 200_000

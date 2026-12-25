@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   createColumnHelper,
   flexRender,
@@ -62,6 +62,37 @@ export function BenchmarksPage({
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [importText, setImportText] = useState("");
   const [importFmt, setImportFmt] = useState<"csv" | "tsv" | "jsonl">("csv");
+  const [activeRuns, setActiveRuns] = useState<
+    { run_id: string; status: string; profile_name: string; slot_id: string | null }[]
+  >([]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let timer: number | null = null;
+    const poll = async () => {
+      try {
+        const runs = await api.getBenchmarkRuns(10);
+        if (cancelled) return;
+        const live = runs.filter((r) => r.status === "queued" || r.status === "running");
+        setActiveRuns((prev) => {
+          if (prev.length > 0 && live.length === 0) {
+            void onRefreshAll();
+          }
+          return live;
+        });
+        if (live.length > 0) {
+          timer = window.setTimeout(poll, 2500);
+        }
+      } catch {
+        // ignore transient poll errors
+      }
+    };
+    void poll();
+    return () => {
+      cancelled = true;
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [onRefreshAll]);
 
   const combined = useMemo(() => {
     const localTagged = rows.map((r) => ({ ...r, source: "local" as const }));
@@ -217,6 +248,45 @@ export function BenchmarksPage({
 
   return (
     <div className="space-y-5">
+      {/* Active Benchmark Runs Banner */}
+      {activeRuns.length > 0 && (
+        <div className="ch-card rounded-xl p-3.5 space-y-2 text-xs">
+          <div className="font-semibold">Active Benchmark Runs</div>
+          {activeRuns.map((run) => (
+            <div
+              key={run.run_id}
+              className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg ch-surface"
+            >
+              <div className="flex items-center gap-2">
+                <span className="px-2 py-0.5 rounded-full text-[11px] ch-pill-warn font-medium">
+                  {run.status}
+                </span>
+                <span className="font-mono">{run.run_id}</span>
+                <span className="text-[var(--ch-muted)]">
+                  {run.slot_id ?? "slot"} · {run.profile_name}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await api.cancelBenchmarkRun(run.run_id);
+                    onToast(`Cancel requested for ${run.run_id}`);
+                    const runs = await api.getBenchmarkRuns(10);
+                    setActiveRuns(runs.filter((r) => r.status === "queued" || r.status === "running"));
+                  } catch (err) {
+                    onToast(`Cancel failed: ${err instanceof Error ? err.message : String(err)}`);
+                  }
+                }}
+                className="px-2.5 py-1 rounded-lg ch-btn text-red-400"
+              >
+                Cancel
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>

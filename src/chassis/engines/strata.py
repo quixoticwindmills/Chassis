@@ -29,6 +29,10 @@ class StrataAdapter:
 
     family: str = "strata"
     variant: str = "baseline"
+    supported_formats: tuple[Literal["gguf", "basalt", "ninfer", "strata", "exl3", "safetensors"], ...] = (
+        "strata",
+        "gguf",
+    )
     protocols: tuple[Literal["openai", "anthropic"], ...] = ("openai", "anthropic")
     lora_capability: Literal["none", "per_request", "stateful_exclusive", "static_slot_only"] = (
         "static_slot_only"
@@ -271,6 +275,9 @@ class BasaltAdapter(StrataAdapter):
     Emits strict Basalt v0.10.0 `basalt_config.json` (`version: 2`, `unevaluatedProperties: false`).
     """
 
+    supported_formats: tuple[Literal["gguf", "basalt", "ninfer", "strata", "exl3", "safetensors"], ...] = (
+        "basalt",
+    )
     protocols: tuple[Literal["openai", "anthropic"], ...] = ("openai", "anthropic")
     lora_capability: Literal["none", "per_request", "stateful_exclusive", "static_slot_only"] = "none"
 

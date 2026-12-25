@@ -150,20 +150,32 @@ class ControlPlaneSecurityMiddleware:
                 await self._reject(scope, receive, send, 403, f"Forbidden cross-origin request: {origin!r}")
                 return
 
-        # 3. Authentication (Bearer token or loopback-verified Tailscale Serve identity header)
+        # 3. Authentication (Bearer token, WS subprotocol token, or loopback-verified Tailscale Serve identity)
         auth_header = _header_value(scope, b"authorization")
         ts_user = _header_value(scope, b"tailscale-user-login")
         scope["chassis_auth_actor"] = "user"
         scope["chassis_auth_scopes"] = None  # None => full local admin access
 
+        bearer_token: str | None = None
         if auth_header.lower().startswith("bearer "):
-            token = auth_header[7:].strip()
+            bearer_token = auth_header[7:].strip()
+        elif scope["type"] == "websocket":
+            # Browsers cannot set custom Authorization headers on WebSocket; accept `chassis-auth.<token>` subprotocol
+            ws_protos = _header_value(scope, b"sec-websocket-protocol")
+            for raw_proto in ws_protos.split(","):
+                proto = raw_proto.strip()
+                if proto.startswith("chassis-auth.") and len(proto) > len("chassis-auth."):
+                    bearer_token = proto[len("chassis-auth.") :]
+                    scope["chassis_ws_subprotocol"] = proto
+                    break
+
+        if bearer_token is not None:
             admin_token = self.secrets_store.get_secret("CHASSIS_ADMIN_TOKEN")
-            if admin_token and hmac.compare_digest(token, admin_token):
+            if admin_token and hmac.compare_digest(bearer_token, admin_token):
                 scope["chassis_auth_actor"] = "admin_token"
                 scope["chassis_auth_scopes"] = None
             elif self.plugin_token_lookup is not None and (
-                plugin_scopes := self.plugin_token_lookup(token)
+                plugin_scopes := self.plugin_token_lookup(bearer_token)
             ) is not None:
                 scope["chassis_auth_actor"] = "plugin"
                 scope["chassis_auth_scopes"] = plugin_scopes
@@ -171,6 +183,16 @@ class ControlPlaneSecurityMiddleware:
                 await self._reject(scope, receive, send, 401, "Invalid Bearer token")
                 return
         elif hostname not in _LOCAL_HOSTS:
+            path = str(scope.get("path", ""))
+            is_lan_spa_asset = (
+                settings.lan_enabled
+                and not self._is_tailscale_host(hostname, settings)
+                and scope["type"] == "http"
+                and method in {"GET", "HEAD"}
+                and bool(path)
+                and not path.startswith("/api/")
+                and not path.startswith("/plugins/")
+            )
             # Tailscale-User-Login is ONLY trusted when delivered from a local loopback Tailscale Serve proxy
             # matching the configured tailnet hostname!
             if (
@@ -179,6 +201,9 @@ class ControlPlaneSecurityMiddleware:
                 and _client_is_loopback(scope)
             ):
                 scope["chassis_auth_actor"] = f"tailscale:{ts_user}"
+            elif is_lan_spa_asset:
+                # Allow the static Web SPA bundle to load on allowed LAN hosts so the UI can prompt for Bearer auth
+                scope["chassis_auth_actor"] = "anonymous_spa"
             else:
                 await self._reject(scope, receive, send, 401, "Authentication required for remote access")
                 return

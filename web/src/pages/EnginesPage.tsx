@@ -53,6 +53,17 @@ export function EnginesPage({
     Record<string, { ok: boolean; summary: string; checks: string[]; remediation?: string | null }>
   >({});
   const [runningDoctor, setRunningDoctor] = useState<string | null>(null);
+  const [assessOpen, setAssessOpen] = useState(false);
+  const [assessVersion, setAssessVersion] = useState("");
+  const [assessSource, setAssessSource] = useState("");
+  const [assessRelpath, setAssessRelpath] = useState("");
+  const [assessSha, setAssessSha] = useState("");
+  const [assessing, setAssessing] = useState(false);
+  const [assessResult, setAssessResult] = useState<{
+    verdict: string;
+    warnings: string[];
+    errors: string[];
+  } | null>(null);
 
   const lockComponents = updates?.upstream_lock.components ?? {};
   const routerLock = lockComponents["llama-swap"];
@@ -120,7 +131,7 @@ export function EnginesPage({
     const assocVariants = !isRouter
       ? families.flatMap((fam) =>
           fam.variants
-            .filter((v) => compatibleEnginesForFormat(v.format).includes(selectedEngineId))
+            .filter((v) => compatibleEnginesForFormat(v.format, updates?.adapters).includes(selectedEngineId))
             .map((v) => ({ family: fam, variant: v })),
         )
       : [];
@@ -197,6 +208,94 @@ export function EnginesPage({
         </div>
 
         {/* Status, Update, & Perf Summary */}
+        {assessOpen && (
+          <div className="ch-card rounded-xl p-4 space-y-3 text-xs">
+            <div className="font-semibold">Stage &amp; Assess Candidate Release ({selectedEngineId})</div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <input
+                type="text"
+                placeholder="Candidate version (e.g. v0.9.4)"
+                value={assessVersion}
+                onChange={(e) => setAssessVersion(e.target.value)}
+                className="px-2.5 py-1.5 rounded-lg ch-btn font-mono"
+              />
+              <input
+                type="text"
+                placeholder="Binary relpath (e.g. bin/llama-server)"
+                value={assessRelpath}
+                onChange={(e) => setAssessRelpath(e.target.value)}
+                className="px-2.5 py-1.5 rounded-lg ch-btn font-mono"
+              />
+              <input
+                type="text"
+                placeholder="Release URL or local archive path"
+                value={assessSource}
+                onChange={(e) => setAssessSource(e.target.value)}
+                className="sm:col-span-2 px-2.5 py-1.5 rounded-lg ch-btn font-mono"
+              />
+              <input
+                type="text"
+                placeholder="Expected SHA-256 (optional)"
+                value={assessSha}
+                onChange={(e) => setAssessSha(e.target.value)}
+                className="sm:col-span-2 px-2.5 py-1.5 rounded-lg ch-btn font-mono"
+              />
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={assessing || !assessVersion.trim() || !assessSource.trim() || !assessRelpath.trim()}
+                onClick={async () => {
+                  setAssessing(true);
+                  try {
+                    const res = await api.assessUpdate(selectedEngineId, {
+                      candidate_version: assessVersion.trim(),
+                      source: assessSource.trim(),
+                      binary_relpath: assessRelpath.trim(),
+                      expected_sha256: assessSha.trim() || null,
+                    });
+                    setAssessResult({
+                      verdict: res.verdict,
+                      warnings: res.warnings,
+                      errors: res.errors,
+                    });
+                    onToast(`Assessment verdict: ${res.verdict.toUpperCase()}`);
+                    await onRefreshAll();
+                  } catch (err) {
+                    onToast(`Assessment failed: ${err instanceof Error ? err.message : String(err)}`);
+                  } finally {
+                    setAssessing(false);
+                  }
+                }}
+                className="px-3 py-1.5 rounded-lg ch-btn-primary font-medium"
+              >
+                {assessing ? "Assessing..." : "Run Assessment"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setAssessOpen(false)}
+                className="px-3 py-1.5 rounded-lg ch-btn"
+              >
+                Close
+              </button>
+            </div>
+            {assessResult && (
+              <div className="p-2.5 rounded-lg ch-surface space-y-1 font-mono">
+                <div>Verdict: {assessResult.verdict.toUpperCase()}</div>
+                {assessResult.warnings.map((w, i) => (
+                  <div key={`w-${i}`} className="text-amber-400">
+                    WARN: {w}
+                  </div>
+                ))}
+                {assessResult.errors.map((e, i) => (
+                  <div key={`e-${i}`} className="text-red-400">
+                    ERR: {e}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 text-xs">
           <div className="ch-card rounded-xl p-4 space-y-2">
             <div className="font-semibold">Version &amp; Rollback</div>
@@ -206,6 +305,16 @@ export function EnginesPage({
               Previous: {lock?.previous_version ?? "—"}
             </div>
             <div className="flex flex-wrap gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setAssessResult(null);
+                  setAssessOpen((v) => !v);
+                }}
+                className="px-2.5 py-1 rounded-lg ch-btn font-medium"
+              >
+                Assess Candidate
+              </button>
               {stagedVer && (
                 <button
                   type="button"
@@ -444,7 +553,7 @@ export function EnginesPage({
           const perf = computeEngineRelativePerf(a.component, matrixRows, families);
           const compatQuants = families.reduce(
             (acc, f) =>
-              acc + f.variants.filter((v) => compatibleEnginesForFormat(v.format).includes(a.component)).length,
+              acc + f.variants.filter((v) => compatibleEnginesForFormat(v.format, updates?.adapters).includes(a.component)).length,
             0,
           );
           const cfgCount = slots.filter((s) => s.engine_component === a.component).length;

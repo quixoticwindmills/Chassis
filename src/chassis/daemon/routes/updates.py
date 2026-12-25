@@ -90,6 +90,7 @@ async def list_updates(request: Request) -> dict[str, Any]:
                 "component": f"{a.family}:{a.variant}",
                 "family": a.family,
                 "variant": a.variant,
+                "supported_formats": list(getattr(a, "supported_formats", ())),
                 "protocols": list(a.protocols),
                 "lora_capability": a.lora_capability,
                 "matches_hardware": a.matches_hardware(state.hardware),

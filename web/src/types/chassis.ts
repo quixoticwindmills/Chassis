@@ -139,6 +139,7 @@ export interface SettingsConfig {
   temp_warn_c: number;
   temp_crit_c: number;
   role_definitions: RoleDefinition[];
+  selected_engines?: string[];
   vram_drift_threshold_pct: number;
 }
 
@@ -210,6 +211,12 @@ export interface SamplerSettings {
   seed: number | null;
 }
 
+export interface VirtualAlias {
+  alias_id: string;
+  strip_params?: string[];
+  set_params: Record<string, unknown>;
+}
+
 export interface SlotConfig {
   schema_version: number;
   slot_id: string;
@@ -250,6 +257,7 @@ export interface SlotConfig {
     engine_config_overrides: Record<string, unknown>;
     extra_env: Record<string, string>;
   };
+  virtual_aliases?: VirtualAlias[];
   drift_reasons: string[];
   tight_headroom_warning: boolean;
 }
@@ -288,6 +296,7 @@ export interface AdapterMeta {
   component: string;
   family: string;
   variant: string;
+  supported_formats?: ModelArtifact["format"][];
   protocols: string[];
   lora_capability: string;
   matches_hardware: boolean;
@@ -395,10 +404,12 @@ export interface SystemStatus {
   active_power_profile: string | null;
   boot_drift: {
     drifted: boolean;
-    driver_changed?: boolean;
+    driver_changed?: [string | null, string | null] | null;
     gpus_added?: string[];
     gpus_removed?: string[];
-    affected_slots?: string[];
+    pci_bus_shifts?: Record<string, [string, string]>;
+    p2p_changed?: [boolean, boolean] | null;
+    affected_slots?: Record<string, string[]>;
   } | null;
   boot_recovery: {
     was_dirty: boolean;

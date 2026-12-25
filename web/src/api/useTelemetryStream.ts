@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { LiveGpuTelemetry, LiveHostTelemetry, RouterStatus } from "../types/chassis";
+import { getAdminToken } from "./client";
 
 export interface TelemetryStreamState {
   connected: boolean;
@@ -9,7 +10,7 @@ export interface TelemetryStreamState {
   pendingStaged: boolean | null;
 }
 
-export function useTelemetryStream(): TelemetryStreamState {
+export function useTelemetryStream(authRevision = 0): TelemetryStreamState {
   const [state, setState] = useState<TelemetryStreamState>({
     connected: false,
     host: null,
@@ -27,8 +28,9 @@ export function useTelemetryStream(): TelemetryStreamState {
       if (closed) return;
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
       const url = `${proto}//${window.location.host}/api/v1/stream`;
+      const token = getAdminToken();
       try {
-        ws = new WebSocket(url);
+        ws = token ? new WebSocket(url, [`chassis-auth.${token}`]) : new WebSocket(url);
       } catch {
         retryTimer = window.setTimeout(connect, 2500);
         return;
@@ -89,7 +91,7 @@ export function useTelemetryStream(): TelemetryStreamState {
       if (retryTimer !== null) window.clearTimeout(retryTimer);
       ws?.close();
     };
-  }, []);
+  }, [authRevision]);
 
   return state;
 }

@@ -19,14 +19,69 @@ import type {
   UpdatesPayload,
 } from "../types/chassis";
 
+const ADMIN_TOKEN_STORAGE_KEY = "chassis_admin_token";
+
+type AuthRequiredListener = () => void;
+const authRequiredListeners = new Set<AuthRequiredListener>();
+
+export function getAdminToken(): string | null {
+  try {
+    return window.sessionStorage.getItem(ADMIN_TOKEN_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setAdminToken(token: string): void {
+  const trimmed = token.trim();
+  try {
+    if (trimmed) {
+      window.sessionStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, trimmed);
+    } else {
+      window.sessionStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearAdminToken(): void {
+  setAdminToken("");
+}
+
+export function onAuthRequired(listener: AuthRequiredListener): () => void {
+  authRequiredListeners.add(listener);
+  return () => {
+    authRequiredListeners.delete(listener);
+  };
+}
+
+function authHeaders(extra?: HeadersInit): Record<string, string> {
+  const headers: Record<string, string> = {};
+  const token = getAdminToken();
+  if (token) {
+    headers["Authorization"] = `Bearer ${token}`;
+  }
+  if (extra) {
+    const incoming = new Headers(extra);
+    incoming.forEach((v, k) => {
+      headers[k] = v;
+    });
+  }
+  return headers;
+}
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
     headers: {
       "Content-Type": "application/json",
-      ...(init?.headers ?? {}),
+      ...authHeaders(init?.headers),
     },
   });
+  if (res.status === 401) {
+    authRequiredListeners.forEach((fn) => fn());
+  }
   if (!res.ok) {
     let detail = `${res.status} ${res.statusText}`;
     try {
@@ -68,6 +123,11 @@ export const api = {
     req<{ deleted: boolean }>(`/api/v1/slots/${encodeURIComponent(slotId)}`, {
       method: "DELETE",
     }),
+  recalibrateSlot: (slotId: string) =>
+    req<{ slot_id: string; run_id: string; status: string }>(
+      `/api/v1/slots/${encodeURIComponent(slotId)}/recalibrate`,
+      { method: "POST" },
+    ),
 
   getRoles: () => req<RolesConfig>("/api/v1/roles"),
   updateRoles: (roles: RolesConfig) =>
@@ -136,8 +196,49 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  getTemplates: () => req<{ templates: ChatTemplateRecord[] }>("/api/v1/templates"),
-  getLoras: () => req<{ loras: LoraRecord[] }>("/api/v1/loras"),
+  getTemplates: async (): Promise<{ templates: ChatTemplateRecord[] }> => {
+    const data = await req<ChatTemplateRecord[] | { templates: ChatTemplateRecord[] }>(
+      "/api/v1/templates",
+    );
+    return Array.isArray(data) ? { templates: data } : data;
+  },
+  validateTemplate: (jinja_source: string) =>
+    req<{ minja_ok: boolean; jinja2_ok: boolean; errors: string[]; warnings: string[] }>(
+      "/api/v1/templates/validate",
+      { method: "POST", body: JSON.stringify({ jinja_source }) },
+    ),
+  importTemplate: (payload: {
+    template_id?: string;
+    jinja_source?: string;
+    local_path?: string;
+    hf_repo?: string;
+    filename?: string;
+    strict?: boolean;
+  }) =>
+    req<ChatTemplateRecord>("/api/v1/templates", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteTemplate: (templateId: string) =>
+    req<{ deleted: boolean; template_id: string }>(
+      `/api/v1/templates/${encodeURIComponent(templateId)}`,
+      { method: "DELETE" },
+    ),
+
+  getLoras: async (): Promise<{ loras: LoraRecord[] }> => {
+    const data = await req<LoraRecord[] | { loras: LoraRecord[] }>("/api/v1/loras");
+    return Array.isArray(data) ? { loras: data } : data;
+  },
+  importLora: (payload: { path: string; lora_id?: string; copy_into_workspace?: boolean }) =>
+    req<LoraRecord>("/api/v1/loras", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteLora: (loraId: string) =>
+    req<{ deleted: boolean; lora_id: string }>(
+      `/api/v1/loras/${encodeURIComponent(loraId)}`,
+      { method: "DELETE" },
+    ),
 
   getHfTokenStatus: () => req<{ configured: boolean }>("/api/v1/hf/token/status"),
   setHfToken: (token: string) =>
@@ -158,7 +259,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ repo_id, filename }),
     }),
-  getEgressEvents: () => req<{ events: AuditEvent[] }>("/api/v1/egress/events"),
+  getEgressEvents: async (): Promise<{ events: AuditEvent[] }> => {
+    const data = await req<{ events?: AuditEvent[]; audit?: AuditEvent[] }>("/api/v1/egress/events");
+    return { events: data.events ?? data.audit ?? [] };
+  },
 
   getUpdates: () => req<UpdatesPayload>("/api/v1/updates"),
   runEngineDoctor: (component: string) =>
@@ -166,6 +270,29 @@ export const api = {
       `/api/v1/updates/${encodeURIComponent(component)}/doctor`,
       { method: "POST" },
     ),
+  assessUpdate: (
+    component: string,
+    payload: {
+      candidate_version: string;
+      source: string;
+      binary_relpath: string;
+      expected_sha256?: string | null;
+      platform?: string;
+      canary_slot_id?: string | null;
+    },
+  ) =>
+    req<{
+      component: string;
+      candidate_version: string;
+      verdict: "pass" | "warn" | "fail";
+      warnings: string[];
+      errors: string[];
+      report_json_path?: string | null;
+      report_md_path?: string | null;
+    }>(`/api/v1/updates/${encodeURIComponent(component)}/assess`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
   promoteUpdate: (component: string, version: string) =>
     req<Record<string, unknown>>(`/api/v1/updates/${encodeURIComponent(component)}/promote`, {
       method: "POST",
@@ -178,12 +305,14 @@ export const api = {
 
   getMatrix: () => req<{ rows: MatrixRow[]; count: number }>("/api/v1/matrix?format=json"),
   getMatrixTsv: async () => {
-    const res = await fetch("/api/v1/matrix?format=tsv");
+    const res = await fetch("/api/v1/matrix?format=tsv", { headers: authHeaders() });
+    if (res.status === 401) authRequiredListeners.forEach((fn) => fn());
     if (!res.ok) throw new Error("Failed to export TSV");
     return res.text();
   },
   getMatrixCsv: async () => {
-    const res = await fetch("/api/v1/matrix?format=csv");
+    const res = await fetch("/api/v1/matrix?format=csv", { headers: authHeaders() });
+    if (res.status === 401) authRequiredListeners.forEach((fn) => fn());
     if (!res.ok) throw new Error("Failed to export CSV");
     return res.text();
   },
@@ -197,6 +326,27 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ slot_id, profile_name, mode }),
     }),
+  getBenchmarkRuns: (limit = 20) =>
+    req<
+      {
+        run_id: string;
+        status: string;
+        mode: string;
+        profile_name: string;
+        slot_id: string | null;
+        created_at: string;
+        updated_at: string;
+      }[]
+    >(`/api/v1/benchmarks/runs?limit=${limit}`),
+  getBenchmarkRun: (runId: string) =>
+    req<{ run: Record<string, unknown>; trials: Record<string, unknown>[] }>(
+      `/api/v1/benchmarks/runs/${encodeURIComponent(runId)}`,
+    ),
+  cancelBenchmarkRun: (runId: string) =>
+    req<{ run_id: string; cancel_requested: boolean }>(
+      `/api/v1/benchmarks/runs/${encodeURIComponent(runId)}/cancel`,
+      { method: "POST" },
+    ),
   simulateMemory: (payload: {
     artifact_id: string;
     gpu_pools: string[];
@@ -218,4 +368,40 @@ export const api = {
     ),
 
   getPlugins: () => req<{ plugins: PluginDescriptor[] }>("/api/v1/plugins"),
+  installPlugin: (manifest: Record<string, unknown>) =>
+    req<{ plugin: PluginDescriptor; token: string }>("/api/v1/plugins", {
+      method: "POST",
+      body: JSON.stringify(manifest),
+    }),
+  uninstallPlugin: (pluginId: string) =>
+    req<{ deleted: boolean; plugin_id: string }>(
+      `/api/v1/plugins/${encodeURIComponent(pluginId)}`,
+      { method: "DELETE" },
+    ),
+
+  getLeases: () => req<{ leases: Record<string, unknown>[] }>("/api/v1/leases"),
+  acquireLease: (payload: {
+    mode?: "router_exclusive" | "ephemeral_worker";
+    target_slot_id: string;
+    ttl_seconds?: number;
+    restrict_router_auth?: boolean;
+    power_limits_w?: Record<string, number> | null;
+  }) =>
+    req<Record<string, unknown>>("/api/v1/leases", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  renewLease: (leaseId: string, extend_seconds = 300) =>
+    req<Record<string, unknown>>(`/api/v1/leases/${encodeURIComponent(leaseId)}/renew`, {
+      method: "POST",
+      body: JSON.stringify({ extend_seconds }),
+    }),
+  releaseLease: (leaseId: string) =>
+    req<{ released: boolean; lease_id: string }>(
+      `/api/v1/leases/${encodeURIComponent(leaseId)}`,
+      { method: "DELETE" },
+    ),
+
+  getProvenance: (targetId: string) =>
+    req<Record<string, unknown>>(`/api/v1/provenance/${encodeURIComponent(targetId)}`),
 };

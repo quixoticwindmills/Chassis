@@ -235,15 +235,109 @@ def import_external_matrix(raw_text: str, *, fmt: str = "csv") -> list[dict[str,
     return [{col: row.get(col, "") for col in MATRIX_COLUMNS} for row in reader]
 
 
+_MODEL_SHA_RE = re.compile(r"\(([0-9a-fA-F]{8,64})\)\s*$")
+
+
+def _to_float_or_none(val: Any) -> float | None:
+    if val is None or val == "":
+        return None
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return None
+
+
+def _to_int_or_none(val: Any) -> int | None:
+    if val is None or val == "":
+        return None
+    try:
+        return int(float(val))
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_sanity_pass(val: Any) -> bool | None:
+    if isinstance(val, bool):
+        return val
+    if val in (1, "1"):
+        return True
+    if val in (0, "0"):
+        return False
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in {"pass", "true", "yes"}:
+            return True
+        if low in {"fail", "false", "no"}:
+            return False
+    return None
+
+
+def normalize_matrix_row_for_ui(
+    row: dict[str, Any],
+    *,
+    source: str = "local",
+    artifact_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Return a UI-friendly snake_case MatrixRow dict (while preserving original spreadsheet columns)."""
+    model_raw = str(row.get("model") or row.get("Model (Repo + SHA)") or "")
+    sha = artifact_sha256 or (str(row["artifact_sha256"]) if row.get("artifact_sha256") else "")
+    if not sha:
+        m = _MODEL_SHA_RE.search(model_raw)
+        if m:
+            sha = m.group(1)
+
+    sanity_raw = row["sanity_pass"] if "sanity_pass" in row else row.get("Sanity Pass")
+    return {
+        **row,
+        "model": model_raw,
+        "quant": str(row.get("quant") or row.get("Quant") or ""),
+        "engine": str(row.get("engine") or row.get("Engine & Variant") or ""),
+        "engine_version": str(row.get("engine_version") or row.get("Version") or ""),
+        "gpu": str(row.get("gpu") or row.get("GPU(s)") or ""),
+        "offload_mode": str(row.get("offload_mode") or row.get("Offload Mode") or ""),
+        "n_ctx": _to_int_or_none(row.get("n_ctx") if "n_ctx" in row else row.get("Context (n_ctx)")) or 0,
+        "parallel": _to_int_or_none(row.get("parallel") if "parallel" in row else row.get("Parallel")) or 1,
+        "prompt_fill": _to_int_or_none(
+            row.get("prompt_fill") if "prompt_fill" in row else row.get("Prompt Fill")
+        ) or 0,
+        "kv_quant": str(row.get("kv_quant") or row.get("KV Quant") or ""),
+        "power_cap_w": _to_float_or_none(
+            row.get("power_cap_w") if "power_cap_w" in row else row.get("Power Cap (W)")
+        ),
+        "cold_ttft_ms": _to_float_or_none(
+            row.get("cold_ttft_ms") if "cold_ttft_ms" in row else row.get("Cold TTFT (ms)")
+        ),
+        "prefill_tps": _to_float_or_none(
+            row.get("prefill_tps") if "prefill_tps" in row else row.get("Prefill (tok/s)")
+        ),
+        "decode_tps": _to_float_or_none(
+            row.get("decode_tps") if "decode_tps" in row else row.get("Decode (tok/s)")
+        ),
+        "peak_vram_mib": _to_int_or_none(
+            row.get("peak_vram_mib") if "peak_vram_mib" in row else row.get("Peak VRAM (MiB)")
+        ),
+        "peak_ram_mib": _to_int_or_none(
+            row.get("peak_ram_mib") if "peak_ram_mib" in row else row.get("Peak RAM (MiB)")
+        ),
+        "toks_per_watt": _to_float_or_none(
+            row.get("toks_per_watt") if "toks_per_watt" in row else row.get("tok/s/W")
+        ),
+        "sanity_pass": _parse_sanity_pass(sanity_raw),
+        "quality_shortcuts": str(row.get("quality_shortcuts") or row.get("Quality Shortcuts") or "none"),
+        "source": str(row.get("source") or source),
+        "artifact_sha256": sha,
+    }
+
+
 def export_row_as_recipe(row: dict[str, Any], *, extra_args: list[str] | None = None) -> dict[str, Any]:
     """Export a Performance Matrix row as a shareable `.chassis-recipe.json` recipe."""
-    kv_raw = str(row.get("KV Quant", "q8_0")).strip()
+    kv_raw = str(row.get("KV Quant") or row.get("kv_quant") or "q8_0").strip()
     if "/" in kv_raw:
         kv_k, kv_v = kv_raw.split("/", 1)
     else:
         kv_k = kv_v = kv_raw or "q8_0"
 
-    shortcuts_raw = str(row.get("Quality Shortcuts", "none")).strip()
+    shortcuts_raw = str(row.get("Quality Shortcuts") or row.get("quality_shortcuts") or "none").strip()
     shortcuts = (
         []
         if shortcuts_raw.lower() in {"", "none"}
@@ -253,16 +347,16 @@ def export_row_as_recipe(row: dict[str, Any], *, extra_args: list[str] | None = 
     return {
         "schema_version": 1,
         "type": "chassis_recipe",
-        "engine_component": scrub_text(row.get("Engine & Variant", "llama.cpp:baseline")),
-        "engine_version": scrub_text(row.get("Version", "")),
-        "offload_strategy": scrub_text(row.get("Offload Mode", "vram_only")) or "vram_only",
-        "n_ctx": int(row.get("Context (n_ctx)") or 8192),
-        "parallel": int(row.get("Parallel") or 1),
+        "engine_component": scrub_text(row.get("Engine & Variant") or row.get("engine") or "llama.cpp:baseline"),
+        "engine_version": scrub_text(row.get("Version") or row.get("engine_version") or ""),
+        "offload_strategy": scrub_text(row.get("Offload Mode") or row.get("offload_mode") or "vram_only") or "vram_only",
+        "n_ctx": int(row.get("Context (n_ctx)") or row.get("n_ctx") or 8192),
+        "parallel": int(row.get("Parallel") or row.get("parallel") or 1),
         "kv_quant": {"k": kv_k, "v": kv_v},
         "quality_shortcuts": shortcuts,
         "extra_args": list(extra_args or []),
-        "reference_model": scrub_text(row.get("Model (Repo + SHA)", "")),
-        "reference_quant": scrub_text(row.get("Quant", "")),
+        "reference_model": scrub_text(row.get("Model (Repo + SHA)") or row.get("model") or ""),
+        "reference_quant": scrub_text(row.get("Quant") or row.get("quant") or ""),
     }
 
 

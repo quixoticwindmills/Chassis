@@ -164,9 +164,13 @@ def test_cross_port_localhost_csrf_blocked_and_lan_hosts_from_settings(tmp_path:
         ):
             pass
 
-        # LAN host from settings.json requires Bearer auth (401 without, 200 with admin token)
+        # LAN host from settings.json requires Bearer auth on /api/* (401 without, 200 with admin token)
         lan_no_auth = client.get("/api/v1/health", headers={"Host": "192.168.1.50:8420"})
         assert lan_no_auth.status_code == 401
+
+        # Public SPA shell loads on allowed LAN host so the browser can prompt for CHASSIS_ADMIN_TOKEN
+        lan_spa = client.get("/", headers={"Host": "192.168.1.50:8420"})
+        assert lan_spa.status_code == 200
 
         lan_authed = client.get(
             "/api/v1/health",
@@ -176,6 +180,21 @@ def test_cross_port_localhost_csrf_blocked_and_lan_hosts_from_settings(tmp_path:
             },
         )
         assert lan_authed.status_code == 200
+
+        # LAN WebSocket rejects without auth, succeeds with chassis-auth.<token> subprotocol
+        with pytest.raises(WebSocketDisconnect), client.websocket_connect(
+            "/api/v1/stream",
+            headers={"Host": "192.168.1.50:8420", "Origin": "http://192.168.1.50:8420"},
+        ):
+            pass
+
+        with client.websocket_connect(
+            "/api/v1/stream",
+            headers={"Host": "192.168.1.50:8420", "Origin": "http://192.168.1.50:8420"},
+            subprotocols=["chassis-auth.chs_admin_secret_123"],
+        ) as ws_conn:
+            hello = ws_conn.receive_json()
+            assert hello["type"] == "hello"
 
 
 def test_secrets_unescaping_pci_strict_validation_slot_id_and_local_binary(tmp_path: Path) -> None:

@@ -200,3 +200,117 @@ async def test_engine_and_router_update_assess_promote_and_rollback(tmp_path: Pa
         assert rep_break.verdict == "fail"
         assert rep_break.flag_diff is not None
         assert "--nonexistent-removed-flag" in rep_break.flag_diff["breaking_removed_flags"]
+
+
+@pytest.mark.asyncio
+async def test_promote_llama_swap_restarts_detached_sibling_router(tmp_path: Path) -> None:
+    """Promoting llama-swap with restart_router_if_needed=True must restart the detached sibling process."""
+    import asyncio
+    import socket
+
+    import httpx
+
+    from chassis.core.models import RolesConfig
+    from chassis.router.compiler import compile_llama_swap_config, stage_and_promote_router_config
+    from chassis.router.lifecycle import RouterLifecycleManager
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = int(s.getsockname()[1])
+
+    ws = Workspace(tmp_path / "ws")
+    ws.ensure_layout()
+    store = ConfigStore(ws)
+    nvml = make_single_3090_nvml()
+    hw = probe_hardware(nvml_backend=nvml)
+    store.save_hardware(hw)
+    settings = store.load_settings()
+    settings.router_port = port
+    store.save_settings(settings)
+
+    compiled = compile_llama_swap_config(workspace=ws, hw=hw, slots=[], roles=RolesConfig())
+    stage_and_promote_router_config(workspace=ws, compiled=compiled, validator=validate_llama_swap_yaml)
+
+    swap_v1_tar = _package_tarball(tmp_path, "swap_v285", FAKE_SWAP_SCRIPT, "llama-swap")
+    swap_v2_tar = _package_tarball(tmp_path, "swap_v286", FAKE_SWAP_SCRIPT, "llama-swap")
+
+    lifecycle = RouterLifecycleManager(ws, settings)
+    try:
+        async with Database(ws.db_path) as db:
+            await db.migrate()
+            mgr = UpdateManager(
+                workspace=ws,
+                config_store=store,
+                db=db,
+                recovery=RecoveryJournalManager(ws),
+                registry=build_default_registry(),
+                router_lifecycle=lifecycle,
+                nvml_backend=nvml,
+            )
+
+            await mgr.assess(
+                component="llama-swap",
+                candidate_version="v285",
+                source=swap_v1_tar,
+                binary_relpath="llama-swap",
+                hw=hw,
+            )
+            promo1 = await mgr.promote(
+                component="llama-swap",
+                version="v285",
+                hw=hw,
+                config_validator=validate_llama_swap_yaml,
+                restart_router_if_needed=True,
+            )
+            assert promo1["router_restarted"] is False  # Not yet running
+
+            # Start detached sibling llama-swap v285
+            v1_bin = ws.resolve_component_binary(store.load_upstream_lock(), "llama-swap")
+            lifecycle.ensure_running(v1_bin, ws.llama_swap_yaml)
+            pid_v1 = lifecycle.status().pid
+            assert pid_v1 is not None
+
+            # Wait briefly for v285 to answer /v1/models
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                for _ in range(30):
+                    try:
+                        r = await client.get(f"http://127.0.0.1:{port}/v1/models")
+                        if r.status_code == 200:
+                            break
+                    except Exception:
+                        await asyncio.sleep(0.1)
+                else:
+                    raise AssertionError("v285 FakeLlamaSwap did not become ready")
+
+            # Promote v286 and verify sibling router restarts with a fresh PID
+            await mgr.assess(
+                component="llama-swap",
+                candidate_version="v286",
+                source=swap_v2_tar,
+                binary_relpath="llama-swap",
+                hw=hw,
+            )
+            promo2 = await mgr.promote(
+                component="llama-swap",
+                version="v286",
+                hw=hw,
+                config_validator=validate_llama_swap_yaml,
+                restart_router_if_needed=True,
+            )
+            assert promo2["router_restarted"] is True
+            assert promo2["active_version"] == "v286"
+            pid_v2 = lifecycle.status().pid
+            assert pid_v2 is not None and pid_v2 != pid_v1
+
+            async with httpx.AsyncClient(timeout=2.0) as client:
+                for _ in range(30):
+                    try:
+                        r = await client.get(f"http://127.0.0.1:{port}/v1/models")
+                        if r.status_code == 200:
+                            break
+                    except Exception:
+                        await asyncio.sleep(0.1)
+                else:
+                    raise AssertionError("v286 FakeLlamaSwap did not become ready after restart")
+    finally:
+        lifecycle.stop()

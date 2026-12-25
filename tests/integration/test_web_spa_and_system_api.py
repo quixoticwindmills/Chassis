@@ -323,3 +323,103 @@ def test_adapters_wire_sampler_reasoning_mmproj_and_compiler_filters_non_api_rol
     pins = compiled.config["profiles"]["daily_driver"]["pins"]
     assert pins == {"coding": "qwen3-coding"}
     assert "experimental" not in pins
+
+
+def test_put_preservation_matrix_ui_normalization_and_adapter_formats(tmp_path: Path) -> None:
+    """Regression tests for PUT field preservation, MatrixRow snake_case normalization, and AdapterMeta formats."""
+    from chassis.core.models import VirtualAlias
+
+    ws = Workspace(tmp_path / "ws")
+    ws.ensure_layout()
+    write_synthetic_gguf(ws.models_dir / "Qwen3-27B-Q6_K.gguf", {"general.architecture": "qwen3"})
+
+    app = create_app(
+        workspace=ws,
+        nvml_backend=make_single_3090_nvml(),
+        router_base_url="http://127.0.0.1:1",
+        config_validator=validate_llama_swap_yaml,
+        start_telemetry=False,
+        start_router_sse=False,
+    )
+
+    with TestClient(app, base_url="http://127.0.0.1:8420") as client:
+        # 1. PUT /api/v1/settings without `selected_engines` preserves existing `selected_engines`
+        s_init = client.get("/api/v1/settings").json()
+        s_init["selected_engines"] = ["llama.cpp:llamAmpere", "strata:basalt-ampere"]
+        assert client.put("/api/v1/settings", json=s_init).status_code == 200
+
+        s_partial = dict(s_init)
+        s_partial.pop("selected_engines")
+        s_partial["ui_theme"] = "nord"
+        s_saved = client.put("/api/v1/settings", json=s_partial).json()
+        assert s_saved["ui_theme"] == "nord"
+        assert s_saved["selected_engines"] == ["llama.cpp:llamAmpere", "strata:basalt-ampere"]
+
+        # 2. PUT /api/v1/slots/{id} without `virtual_aliases` preserves existing `virtual_aliases`
+        art_id = client.post("/api/v1/artifacts/scan").json()["artifacts"][0]["artifact_id"]
+        gpu0 = client.get("/api/v1/hardware").json()["gpus"][0]
+        slot = SlotConfig(
+            slot_id="qwen3-va-test",
+            artifact_id=art_id,
+            engine_component="llama.cpp:baseline",
+            placement=SlotPlacement(
+                gpus=[
+                    SlotGpuBinding(
+                        pool=gpu0["pool"],
+                        pci_bus_id=gpu0["pci_bus_id"],
+                        gpu_uuid=gpu0["gpu_uuid"],
+                    )
+                ]
+            ),
+            virtual_aliases=[
+                VirtualAlias(alias_id="qwen3:thinking", set_params={"chat_template_kwargs": {"enable_thinking": True}})
+            ],
+        )
+        assert client.post("/api/v1/slots", json=slot.model_dump(mode="json")).status_code == 201
+
+        slot_payload = slot.model_dump(mode="json")
+        slot_payload.pop("virtual_aliases")
+        slot_payload["starred"] = True
+        updated = client.put("/api/v1/slots/qwen3-va-test", json=slot_payload).json()
+        assert updated["starred"] is True
+        assert len(updated["virtual_aliases"]) == 1
+        assert updated["virtual_aliases"][0]["alias_id"] == "qwen3:thinking"
+
+        # 3. POST /api/v1/matrix/import returns UI snake_case fields alongside spreadsheet columns
+        csv_body = (
+            "GPU(s),VRAM (GiB),System RAM (GiB),PCIe/P2P,OS & Driver,Model (Repo + SHA),Quant,"
+            "Engine & Variant,Version,Offload Mode,Quality Shortcuts,Context (n_ctx),Parallel,"
+            "Prompt Fill,KV Quant,Power Cap (W),Cold TTFT (ms),Prefill (tok/s),Decode (tok/s),"
+            "Peak VRAM (MiB),Peak RAM (MiB),tok/s/W,Sanity Pass\n"
+            "RTX 3090,24.0,64.0,Gen4x16/P2P=no,Linux / 575,Qwen3-27B (abcdef012345),Q6_K,"
+            "llama.cpp:llamAmpere,v0.9.3,vram_only,none,32768,1,16384,sjkvarn4,300,210.5,1420.0,62.4,"
+            "19200,512,0.208,PASS\n"
+        )
+        imp = client.post("/api/v1/matrix/import", json={"content": csv_body, "format": "csv"}).json()
+        assert imp["count"] == 1
+        row = imp["rows"][0]
+        assert row["model"] == "Qwen3-27B (abcdef012345)"
+        assert row["artifact_sha256"] == "abcdef012345"
+        assert row["engine"] == "llama.cpp:llamAmpere"
+        assert row["decode_tps"] == 62.4
+        assert row["prefill_tps"] == 1420.0
+        assert row["sanity_pass"] is True
+        assert row["n_ctx"] == 32768
+
+        # 4. GET /api/v1/updates exposes supported_formats for all adapters including Strata forks
+        adapters = {a["component"]: a for a in client.get("/api/v1/updates").json()["adapters"]}
+        assert "gguf" in adapters["strata:PolyStrata"]["supported_formats"]
+        assert "strata" in adapters["strata:PolyStrata"]["supported_formats"]
+        assert "basalt" in adapters["strata:basalt-ampere"]["supported_formats"]
+        assert "exl3" in adapters["exllamav3:tabbyapi"]["supported_formats"]
+
+        # 5. POST /api/v1/slots/{slot_id}/recalibrate queues a calibration run and clears drift_reasons
+        recal = client.post("/api/v1/slots/qwen3-va-test/recalibrate")
+        assert recal.status_code == 202
+        recal_data = recal.json()
+        assert recal_data["slot_id"] == "qwen3-va-test"
+        assert recal_data["status"] == "queued"
+        assert recal_data["run_id"]
+        slot_after = client.get("/api/v1/slots/qwen3-va-test").json()
+        assert slot_after["status"] == "uncalibrated"
+        assert slot_after["drift_reasons"] == []

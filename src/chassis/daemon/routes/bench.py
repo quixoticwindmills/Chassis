@@ -17,6 +17,7 @@ from chassis.bench.matrix import (
     export_matrix_tsv,
     export_row_as_recipe,
     import_external_matrix,
+    normalize_matrix_row_for_ui,
     query_local_matrix_rows,
 )
 from chassis.core.models import KvQuant, OffloadStrategy
@@ -171,7 +172,8 @@ async def get_matrix(request: Request, format: str = "json", limit: int = 500) -
         return PlainTextResponse(export_matrix_jsonl(rows), media_type="application/x-ndjson")
     if fmt == "markdown":
         return PlainTextResponse(export_matrix_markdown(rows), media_type="text/markdown")
-    return {"rows": rows, "count": len(rows)}
+    ui_rows = [normalize_matrix_row_for_ui(r, source="local") for r in rows]
+    return {"rows": ui_rows, "count": len(ui_rows)}
 
 
 @router.post("/matrix/import")
@@ -180,7 +182,8 @@ async def import_matrix_sheet(body: MatrixImportRequest) -> dict[str, Any]:
         rows = import_external_matrix(body.content, fmt=body.format)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Failed to parse matrix sheet: {exc}") from exc
-    return {"rows": rows, "count": len(rows)}
+    ui_rows = [normalize_matrix_row_for_ui(r, source="community") for r in rows]
+    return {"rows": ui_rows, "count": len(ui_rows)}
 
 
 @router.post("/matrix/recipe")

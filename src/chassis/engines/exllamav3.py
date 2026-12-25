@@ -31,6 +31,9 @@ class ExLlamaV3Adapter:
 
     family: str = "exllamav3"
     variant: str = "tabbyapi"
+    supported_formats: tuple[Literal["gguf", "basalt", "ninfer", "strata", "exl3", "safetensors"], ...] = (
+        "exl3",
+    )
     protocols: tuple[Literal["openai", "anthropic"], ...] = ("openai",)
     lora_capability: Literal["none", "per_request", "stateful_exclusive", "static_slot_only"] = (
         "stateful_exclusive"

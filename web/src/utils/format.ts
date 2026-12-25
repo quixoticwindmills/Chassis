@@ -1,4 +1,5 @@
 import type {
+  AdapterMeta,
   MatrixRow,
   MemorySimulation,
   ModelArtifact,
@@ -47,38 +48,104 @@ export function findRole(roles: RoleDefinition[], roleId: string | null | undefi
   );
 }
 
+const KV_BITS_PER_ELEMENT: Record<string, number> = {
+  f32: 32.0,
+  fp32: 32.0,
+  f16: 16.0,
+  fp16: 16.0,
+  bf16: 16.0,
+  q8_0: 8.5,
+  sjkvarn8: 8.3,
+  int8: 8.2,
+  fp8: 8.0,
+  fp8_e4m3: 8.0,
+  q6_k: 6.6,
+  k8v5: 6.8,
+  sjkvarn6: 6.3,
+  k8v4: 6.2,
+  turbo6: 6.2,
+  tq6: 6.2,
+  q5_1: 5.8,
+  q5_0: 5.5,
+  sjkvarn5: 5.3,
+  turbo5: 5.2,
+  tq5: 5.2,
+  q4_1: 4.8,
+  q4_0: 4.5,
+  nvfp4: 4.5,
+  iq4_nl: 4.5,
+  sjkvarn4: 4.3,
+  turbo4: 4.2,
+  tq4: 4.2,
+  sjkvarn3: 3.3,
+  turbo3: 3.2,
+  tq3: 3.2,
+  sjkvarn2: 2.3,
+  turbo2: 2.2,
+  tq2: 2.2,
+};
+
+function kvBitsForQuant(quantName: string): number {
+  return KV_BITS_PER_ELEMENT[quantName.trim().toLowerCase()] ?? 8.5;
+}
+
 export function estimateClientMemory(
   artifact: ModelArtifact | undefined,
   slot: SlotConfig,
   poolVramMib: number,
   targetRamMib: number,
 ): MemorySimulation {
-  const weightsMib = artifact ? Math.round(artifact.size_bytes / (1024 * 1024)) : 8192;
-  const kvBits = (q: string) => {
-    const s = q.toLowerCase();
-    if (s.includes("f16") || s.includes("bf16")) return 16;
-    if (s.includes("k8v5")) return 6.8;
-    if (s.includes("k8v4")) return 6.2;
-    if (s.includes("q4") || s.includes("int4") || s.includes("nvfp4")) return 4.5;
-    return 8.5;
-  };
-  const nLayer = artifact?.n_layer ?? 40;
+  const weightsMib = artifact ? Math.max(1, Math.round(artifact.size_bytes / (1024 * 1024))) : 8192;
+  const rawAttnLayers = artifact?.metadata?.attention_layer_count;
+  const nLayer =
+    typeof rawAttnLayers === "number" && rawAttnLayers > 0
+      ? rawAttnLayers
+      : (artifact?.n_layer ?? 32);
   const nHeadKv = artifact?.n_head_kv ?? 8;
   const headDim = artifact?.head_dim ?? 128;
-  const bitsPerToken =
-    nLayer * nHeadKv * headDim * (kvBits(slot.runtime.kv_quant.k) + kvBits(slot.runtime.kv_quant.v));
+
+  const kvBytesPerToken =
+    nLayer *
+    nHeadKv *
+    headDim *
+    ((kvBitsForQuant(slot.runtime.kv_quant.k) + kvBitsForQuant(slot.runtime.kv_quant.v)) / 8.0);
+
+  const nCtx = Math.max(1, Math.round(slot.runtime.n_ctx));
+  let effTokens = nCtx;
+  if ((artifact?.arch ?? "").toLowerCase() === "muse-glimmer") {
+    const rawSwa = artifact?.metadata?.sliding_window;
+    const window = typeof rawSwa === "number" && rawSwa > 0 ? rawSwa : 2048;
+    if (nCtx > window) {
+      effTokens = 0.25 * nCtx + 0.75 * window;
+    }
+  }
+
+  const parallel = Math.max(1, Math.round(slot.runtime.parallel));
   const kvCacheMib = Math.max(
-    128,
-    Math.round((bitsPerToken * slot.runtime.n_ctx * slot.runtime.parallel) / (8 * 1024 * 1024)),
+    1,
+    Math.round((kvBytesPerToken * effTokens * parallel) / (1024 * 1024)),
   );
-  const computeOverheadMib = Math.max(512, Math.round(weightsMib * 0.05));
+  const computeOverheadMib = Math.max(512, Math.min(2048, Math.round(weightsMib * 0.05) + 384));
 
   const offload = slot.placement.offload_strategy;
-  const vramWeights =
-    offload === "vram_only" ? weightsMib : Math.round(weightsMib * (offload === "moe_ram_offload" ? 0.65 : 0.45));
-  const ramWeights = weightsMib - vramWeights;
-  const estimatedVram = vramWeights + kvCacheMib + computeOverheadMib;
-  const estimatedRam = ramWeights + 512;
+  let vramWeights = weightsMib;
+  let estimatedVram: number;
+  let estimatedRam: number;
+
+  if (offload === "vram_only") {
+    estimatedVram = weightsMib + kvCacheMib + computeOverheadMib;
+    estimatedRam = 512;
+  } else if (offload === "moe_ram_offload") {
+    const excess = Math.max(0, weightsMib + kvCacheMib + computeOverheadMib - Math.floor(poolVramMib * 0.92));
+    const offloadedRam = Math.min(Math.floor(weightsMib * 0.75), Math.max(excess, Math.floor(weightsMib * 0.25)));
+    vramWeights = Math.max(1024, weightsMib - offloadedRam);
+    estimatedVram = vramWeights + kvCacheMib + computeOverheadMib;
+    estimatedRam = offloadedRam + 1024;
+  } else {
+    vramWeights = Math.min(weightsMib, Math.max(2048, Math.floor(poolVramMib * 0.55)));
+    estimatedVram = vramWeights + kvCacheMib + computeOverheadMib;
+    estimatedRam = Math.min(Math.max(2048, weightsMib - vramWeights), Math.floor(targetRamMib * 0.6));
+  }
 
   return {
     weights_mib: vramWeights,
@@ -193,10 +260,28 @@ export function computeEngineRelativePerf(
   };
 }
 
-export function compatibleEnginesForFormat(format: ModelArtifact["format"]): string[] {
+export function compatibleEnginesForFormat(
+  format: ModelArtifact["format"],
+  adapters?: AdapterMeta[],
+): string[] {
+  if (adapters && adapters.some((a) => Array.isArray(a.supported_formats) && a.supported_formats.length > 0)) {
+    const matched = adapters
+      .filter((a) => a.supported_formats?.includes(format))
+      .map((a) => a.component);
+    if (matched.length > 0) return matched;
+  }
   switch (format) {
     case "gguf":
-      return ["llama.cpp:llamAmpere", "llama.cpp:baseline", "llama.cpp:custom", "strata:baseline"];
+      return [
+        "llama.cpp:llamAmpere",
+        "llama.cpp:baseline",
+        "llama.cpp:custom",
+        "strata:baseline",
+        "strata:PolyStrata",
+        "strata:pancake-strata",
+        "strata:UnbiasedStrata",
+        "ninfer:community",
+      ];
     case "basalt":
       return ["strata:basalt", "strata:basalt-ampere"];
     case "ninfer":
@@ -204,7 +289,12 @@ export function compatibleEnginesForFormat(format: ModelArtifact["format"]): str
     case "exl3":
       return ["exllamav3:tabbyapi"];
     case "strata":
-      return ["strata:baseline"];
+      return [
+        "strata:baseline",
+        "strata:PolyStrata",
+        "strata:pancake-strata",
+        "strata:UnbiasedStrata",
+      ];
     default:
       return ["llama.cpp:baseline", "exllamav3:tabbyapi"];
   }

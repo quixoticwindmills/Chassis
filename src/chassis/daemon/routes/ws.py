@@ -10,7 +10,8 @@ router = APIRouter(tags=["stream"])
 @router.websocket("/api/v1/stream")
 async def stream_events(websocket: WebSocket) -> None:
     state = websocket.app.state.chassis
-    await websocket.accept()
+    subprotocol = websocket.scope.get("chassis_ws_subprotocol")
+    await websocket.accept(subprotocol=subprotocol)
     state.stream_hub.register(websocket)
     try:
         # Send immediate initial state frame so UI populates without waiting 1s

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { api } from "./api/client";
+import { api, onAuthRequired, setAdminToken } from "./api/client";
 import { useTelemetryStream } from "./api/useTelemetryStream";
 import { CommandPalette } from "./components/CommandPalette";
 import { Header } from "./components/Header";
@@ -71,7 +71,10 @@ const DEFAULT_SETTINGS: SettingsConfig = {
 };
 
 export function App() {
-  const stream = useTelemetryStream();
+  const [authRevision, setAuthRevision] = useState(0);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authTokenInput, setAuthTokenInput] = useState("");
+  const stream = useTelemetryStream(authRevision);
 
   const [activeTab, setActiveTab] = useState<CoreTab>("launchpad");
   const [theme, setTheme] = useState<ThemeId>("dark");
@@ -146,19 +149,35 @@ export function App() {
     if (results[3].status === "fulfilled") setSlots(results[3].value);
     if (results[4].status === "fulfilled") setRoles(results[4].value);
     if (results[5].status === "fulfilled") setRouterStatus(results[5].value);
-    if (results[6].status === "fulfilled") setArtifacts(results[6].value.artifacts);
-    if (results[7].status === "fulfilled") setFamilies(results[7].value.families);
-    if (results[8].status === "fulfilled") setTemplates(results[8].value.templates);
-    if (results[9].status === "fulfilled") setLoras(results[9].value.loras);
+    if (results[6].status === "fulfilled") setArtifacts(results[6].value.artifacts ?? []);
+    if (results[7].status === "fulfilled") setFamilies(results[7].value.families ?? []);
+    if (results[8].status === "fulfilled") setTemplates(results[8].value.templates ?? []);
+    if (results[9].status === "fulfilled") setLoras(results[9].value.loras ?? []);
     if (results[10].status === "fulfilled") setUpdates(results[10].value);
-    if (results[11].status === "fulfilled") setMatrixRows(results[11].value.rows);
-    if (results[12].status === "fulfilled") setEgressEvents(results[12].value.events);
-    if (results[13].status === "fulfilled") setPlugins(results[13].value.plugins);
+    if (results[11].status === "fulfilled") setMatrixRows(results[11].value.rows ?? []);
+    if (results[12].status === "fulfilled") setEgressEvents(results[12].value.events ?? []);
+    if (results[13].status === "fulfilled") setPlugins(results[13].value.plugins ?? []);
   }, []);
 
   useEffect(() => {
     loadAll();
   }, [loadAll]);
+
+  useEffect(() => {
+    return onAuthRequired(() => {
+      setAuthModalOpen(true);
+    });
+  }, []);
+
+  const handleSubmitAdminToken = async () => {
+    const trimmed = authTokenInput.trim();
+    if (!trimmed) return;
+    setAdminToken(trimmed);
+    setAuthTokenInput("");
+    setAuthModalOpen(false);
+    setAuthRevision((r) => r + 1);
+    await loadAll();
+  };
 
   // Apply theme to document root
   useEffect(() => {
@@ -258,7 +277,7 @@ export function App() {
   };
 
   const handleCreateConfigForVariant = async (family: ModelFamily, variant: ModelArtifact) => {
-    const engines = compatibleEnginesForFormat(variant.format);
+    const engines = compatibleEnginesForFormat(variant.format, updates?.adapters);
     const gpu0 = hardware?.gpus[0];
     const slug = `${family.family_id}-${variant.quant || variant.format}`
       .toLowerCase()
@@ -689,6 +708,50 @@ export function App() {
         }}
         onActivateMode={handleActivateMode}
       />
+
+      {authModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
+          <div
+            className="ch-card rounded-xl p-5 w-full max-w-md space-y-3 text-xs shadow-2xl border ch-divider"
+            style={{ backgroundColor: "var(--ch-card)", color: "var(--ch-fg)" }}
+          >
+            <div className="font-semibold text-sm">Remote Access Authentication Required</div>
+            <p className="text-[var(--ch-muted)]">
+              Enter your <code>CHASSIS_ADMIN_TOKEN</code> (from <code>config/secrets.env</code>) to
+              authenticate this browser session over LAN.
+            </p>
+            <input
+              type="password"
+              value={authTokenInput}
+              onChange={(e) => setAuthTokenInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  void handleSubmitAdminToken();
+                }
+              }}
+              placeholder="chs_..."
+              autoFocus
+              className="w-full px-3 py-2 rounded-lg ch-btn font-mono text-xs"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setAuthModalOpen(false)}
+                className="px-3 py-1.5 rounded-lg ch-btn"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleSubmitAdminToken()}
+                className="px-3 py-1.5 rounded-lg font-semibold ch-btn-primary"
+              >
+                Authenticate
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {toastMsg && (
         <div
