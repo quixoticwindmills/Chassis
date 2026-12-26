@@ -17,6 +17,7 @@ import type {
   AuditEvent,
   ChatTemplateRecord,
   CoreTab,
+  EngineSummary,
   HardwareProfile,
   LoraRecord,
   MatrixRow,
@@ -31,7 +32,11 @@ import type {
   ThemeId,
   UpdatesPayload,
 } from "./types/chassis";
-import { compatibleEnginesForFormat } from "./utils/format";
+import {
+  compatibleEnginesForFormat,
+  defaultKvQuantForEngine,
+  hfExtensionsFromEngines,
+} from "./utils/format";
 
 const DEFAULT_SETTINGS: SettingsConfig = {
   schema_version: 1,
@@ -91,6 +96,7 @@ export function App() {
   const [templates, setTemplates] = useState<ChatTemplateRecord[]>([]);
   const [loras, setLoras] = useState<LoraRecord[]>([]);
   const [updates, setUpdates] = useState<UpdatesPayload | null>(null);
+  const [engines, setEngines] = useState<EngineSummary[]>([]);
   const [matrixRows, setMatrixRows] = useState<MatrixRow[]>([]);
   const [communityRows, setCommunityRows] = useState<MatrixRow[]>([]);
   const [egressEvents, setEgressEvents] = useState<AuditEvent[]>([]);
@@ -134,6 +140,7 @@ export function App() {
       api.getTemplates(),
       api.getLoras(),
       api.getUpdates(),
+      api.listEngines(),
       api.getMatrix(),
       api.getEgressEvents(),
       api.getPlugins(),
@@ -156,9 +163,10 @@ export function App() {
     if (results[8].status === "fulfilled") setTemplates(results[8].value.templates ?? []);
     if (results[9].status === "fulfilled") setLoras(results[9].value.loras ?? []);
     if (results[10].status === "fulfilled") setUpdates(results[10].value);
-    if (results[11].status === "fulfilled") setMatrixRows(results[11].value.rows ?? []);
-    if (results[12].status === "fulfilled") setEgressEvents(results[12].value.events ?? []);
-    if (results[13].status === "fulfilled") setPlugins(results[13].value.plugins ?? []);
+    if (results[11].status === "fulfilled") setEngines(results[11].value.engines ?? []);
+    if (results[12].status === "fulfilled") setMatrixRows(results[12].value.rows ?? []);
+    if (results[13].status === "fulfilled") setEgressEvents(results[13].value.events ?? []);
+    if (results[14].status === "fulfilled") setPlugins(results[14].value.plugins ?? []);
   }, []);
 
   useEffect(() => {
@@ -279,7 +287,14 @@ export function App() {
   };
 
   const handleCreateConfigForVariant = async (family: ModelFamily, variant: ModelArtifact) => {
-    const engines = compatibleEnginesForFormat(variant.format, updates?.adapters);
+    const hwCompatIds = compatibleEnginesForFormat(variant.format, engines, {
+      requireHardwareMatch: true,
+    });
+    const compatEngineIds =
+      hwCompatIds.length > 0 ? hwCompatIds : compatibleEnginesForFormat(variant.format, engines);
+    const chosenEngineId = compatEngineIds[0] ?? engines[0]?.id ?? "llama.cpp:baseline";
+    const chosenEngine = engines.find((e) => e.id === chosenEngineId);
+    const defaultKv = defaultKvQuantForEngine(chosenEngine);
     const gpu0 = hardware?.gpus[0];
     const slug = `${family.family_id}-${variant.quant || variant.format}`
       .toLowerCase()
@@ -306,7 +321,7 @@ export function App() {
       },
       status: "uncalibrated",
       artifact_id: variant.artifact_id,
-      engine_component: engines[0] ?? "llama.cpp:baseline",
+      engine_component: chosenEngineId,
       protocols: ["openai"],
       sandbox_profile: settings.sandbox_default,
       scheduling: { evict_cost: 10, ttl_seconds: 900, preload: false },
@@ -322,7 +337,7 @@ export function App() {
       runtime: {
         n_ctx: 32768,
         parallel: 1,
-        kv_quant: { k: "q8_0", v: "q8_0" },
+        kv_quant: { k: defaultKv, v: defaultKv },
         chat_template_id: family.default_template_id,
         enable_vision: true,
         mmproj_path: null,
@@ -399,8 +414,8 @@ export function App() {
       } else {
         await api.resumeRouter(slot.slot_id).catch(() => {});
         await api.applyRouterConfig(false).catch(() => {});
-        // Warm-load request to llama-swap
-        fetch(`http://${settings.router_host}:${settings.router_port}/v1/models`).catch(() => {});
+        // Warm-load request via daemon-authenticated proxy endpoint
+        api.warmSlot(slot.slot_id).catch(() => {});
         showToast(`Ready to serve ${slot.display_name || slot.slot_id} on :${settings.router_port}`);
       }
       const rs = await api.getRouterStatus().catch(() => null);
@@ -415,9 +430,12 @@ export function App() {
       const res = await api.rescanHardware();
       setHardware(res.hardware);
       await loadAll();
+      const affectedCount = Array.isArray(res.affected_slots)
+        ? res.affected_slots.length
+        : Object.keys(res.affected_slots ?? {}).length;
       showToast(
         res.drifted
-          ? `Hardware drift detected (${res.affected_slots.length} slot(s) flagged)`
+          ? `Hardware drift detected (${affectedCount} slot(s) flagged)`
           : "Hardware rescanned — no drift",
       );
     } catch (err) {
@@ -499,6 +517,7 @@ export function App() {
                   type="button"
                   onClick={async () => {
                     const queued = [...(settings.pending_downloads ?? [])];
+                    let submitted = 0;
                     for (const item of queued) {
                       try {
                         let fname = item.filename ?? "";
@@ -506,17 +525,16 @@ export function App() {
                           const [owner, repo] = item.repo_id.split("/", 2);
                           if (owner && repo) {
                             const filesRes = await api.getHfFiles(owner, repo);
-                            const match = filesRes.files.find(
-                              (f) =>
-                                f.path.toLowerCase().endsWith(".gguf") ||
-                                f.path.toLowerCase().endsWith(".basalt"),
+                            const allowedExts = hfExtensionsFromEngines(engines);
+                            const match = filesRes.files.find((f) =>
+                              allowedExts.some((ext) => f.path.toLowerCase().endsWith(ext)),
                             );
                             fname = match?.path ?? filesRes.files[0]?.path ?? "";
                           }
                         }
                         if (fname) {
-                          showToast(`Downloading ${item.repo_id}/${fname}...`);
                           await api.downloadHf(item.repo_id, fname);
+                          submitted += 1;
                         }
                       } catch (err) {
                         showToast(
@@ -524,11 +542,11 @@ export function App() {
                         );
                       }
                     }
-                    const next = { ...settings, pending_downloads: [] };
-                    await handleSaveSettings(next);
-                    await api.scanArtifacts().catch(() => {});
-                    await loadAll();
-                    showToast("Queued model downloads complete");
+                    if (submitted > 0) {
+                      showToast(
+                        `Queued ${submitted} download job(s). Track progress on Models page.`,
+                      );
+                    }
                   }}
                   className="px-3 py-1.5 rounded-lg ch-btn-primary font-medium"
                 >
@@ -551,6 +569,7 @@ export function App() {
             <LaunchpadPage
               slots={slots}
               artifacts={artifacts}
+              engines={engines}
               hardware={hardware}
               settings={settings}
               roles={roles}
@@ -576,6 +595,7 @@ export function App() {
             <ModelsPage
               families={families}
               slots={slots}
+              engines={engines}
               templates={templates}
               loras={loras}
               matrixRows={matrixRows}
@@ -583,6 +603,7 @@ export function App() {
               settings={settings}
               roles={roles}
               routerStatus={mergedRouterStatus}
+              wsDownloads={stream.downloads}
               selectedFamilyId={selectedFamilyId}
               selectedVariantId={selectedVariantId}
               engineFilter={modelsEngineFilter}
@@ -610,6 +631,7 @@ export function App() {
           {activeTab === "engines" && (
             <EnginesPage
               updates={updates}
+              engines={engines}
               families={families}
               slots={slots}
               matrixRows={matrixRows}
@@ -705,6 +727,7 @@ export function App() {
         family={inspectedFamily}
         templates={templates}
         loras={loras}
+        engines={engines}
         isLoaded={inspectedLoaded}
         onClose={() => setInspectorSlotId(null)}
         onSaveSlot={handleSaveSlot}
@@ -726,7 +749,11 @@ export function App() {
         routerStatus={mergedRouterStatus}
         roles={roles}
         slots={slots}
+        settings={settings}
+        systemStatus={systemStatus}
         onClose={() => setServingOpen(false)}
+        onActivateMode={handleActivateMode}
+        onActivatePowerProfile={handleActivatePowerProfile}
         onApplyConfig={async (force) => {
           try {
             const res = await api.applyRouterConfig(force);

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import shutil
 from pathlib import Path
 from typing import Literal
@@ -13,6 +12,7 @@ from pydantic import BaseModel, Field
 
 from chassis.core.config_store import atomic_write_json, read_json
 from chassis.core.models import ModelArtifact, SlotConfig, utc_now_iso
+from chassis.core.paths import safe_resolve_under, validate_safe_segment
 from chassis.core.workspace import Workspace
 from chassis.engines.base import EngineAdapter
 from chassis.library.artifacts import compute_file_sha256, parse_gguf_header
@@ -46,10 +46,7 @@ def _normalize_arch_family(arch: str | None) -> str | None:
 
 
 def _sanitize_lora_id(raw_id: str) -> str:
-    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "-", raw_id.strip()).strip("-")
-    if not cleaned:
-        raise ValueError(f"Invalid lora_id: {raw_id!r}")
-    return cleaned
+    return validate_safe_segment(raw_id, field_name="lora_id", allow_dot_inside=True)
 
 
 def inspect_lora(path: Path, *, lora_id: str | None = None) -> LoraRecord:
@@ -57,6 +54,11 @@ def inspect_lora(path: Path, *, lora_id: str | None = None) -> LoraRecord:
     resolved = path.expanduser().resolve()
     if resolved.is_file() and resolved.suffix.lower() == ".gguf":
         header = parse_gguf_header(resolved)
+        if header.general_type != "adapter":
+            raise ValueError(
+                f"GGUF file {resolved.name!r} is not a LoRA adapter "
+                f"(general.type={header.general_type!r}; expected 'adapter')."
+            )
         kv = header.raw_kv
         alpha_raw = kv.get("adapter.lora.alpha")
         rank_raw = kv.get("adapter.lora.rank") or kv.get("adapter.lora.r")
@@ -112,11 +114,20 @@ def is_lora_compatible(
     if adapter.lora_capability == "none":
         return False, f"Engine {adapter.family}:{adapter.variant} does not support LoRAs"
 
-    if adapter.family == "llama.cpp" and lora.format != "gguf":
-        return False, f"llama.cpp requires GGUF LoRAs (got {lora.format})"
-
-    if adapter.family == "exllamav3" and lora.format != "peft":
-        return False, f"ExLlamaV3 requires PEFT LoRAs (got {lora.format})"
+    manifest = getattr(adapter, "manifest", None)
+    if manifest is not None:
+        allowed_lora_formats: set[str] = set()
+        matching_accepts = [
+            acc for acc in manifest.accepts if acc.format.lower() == artifact.format.lower()
+        ]
+        target_accepts = matching_accepts if matching_accepts else manifest.accepts
+        for acc in target_accepts:
+            lora_rule = acc.companions.get("lora")
+            if lora_rule and lora_rule.formats:
+                allowed_lora_formats.update(f.lower() for f in lora_rule.formats)
+        if allowed_lora_formats and lora.format.lower() not in allowed_lora_formats:
+            expected = ", ".join(sorted(allowed_lora_formats))
+            return False, f"{adapter.family}:{adapter.variant} requires LoRA format(s) [{expected}] (got {lora.format})"
 
     lora_arch = _normalize_arch_family(lora.base_arch)
     art_arch = _normalize_arch_family(artifact.arch)
@@ -140,7 +151,17 @@ def validate_slot_lora_binding(
     if adapter.lora_capability == "none":
         return [f"Engine {adapter.family}:{adapter.variant} does not support LoRAs."]
 
+    seen_lora_ids: set[str] = set()
+    seen_slot_indices: set[int] = set()
     for loaded in slot.runtime.loaded_loras:
+        if loaded.lora_id in seen_lora_ids:
+            errors.append(f"Duplicate LoRA ID {loaded.lora_id!r} bound to slot {slot.slot_id!r}.")
+        else:
+            seen_lora_ids.add(loaded.lora_id)
+        if loaded.id in seen_slot_indices:
+            errors.append(f"Duplicate LoRA slot index {loaded.id} bound to slot {slot.slot_id!r}.")
+        else:
+            seen_slot_indices.add(loaded.id)
         rec = loras_by_id.get(loaded.lora_id)
         if rec is None:
             errors.append(f"LoRA {loaded.lora_id!r} not found in registry.")
@@ -149,10 +170,16 @@ def validate_slot_lora_binding(
         if not ok:
             errors.append(f"LoRA {loaded.lora_id!r} incompatible: {reason}")
 
-    # Enforce per-request LoRA VirtualAlias restriction for non-per_request engines
+    if adapter.lora_capability == "stateful_exclusive" and len(slot.runtime.loaded_loras) > 1:
+        errors.append(
+            f"Engine {adapter.family}:{adapter.variant} has lora_capability='stateful_exclusive' "
+            f"and supports at most 1 LoRA per slot (got {len(slot.runtime.loaded_loras)})."
+        )
+
+    # Enforce per-request LoRA VirtualAlias restriction for static_slot_only / stateful_exclusive engines
     if adapter.lora_capability != "per_request":
         for va in slot.virtual_aliases:
-            if "lora" in va.set_params:
+            if "lora" in va.set_params or "lora_id" in va.set_params:
                 errors.append(
                     f"VirtualAlias {va.alias_id!r} requests per-request LoRA switching, "
                     f"but {adapter.family}:{adapter.variant} only supports {adapter.lora_capability}."
@@ -168,7 +195,8 @@ class LoraRegistry:
         self.workspace = workspace
 
     def _meta_path(self, lora_id: str) -> Path:
-        return self.workspace.loras_dir / f"{_sanitize_lora_id(lora_id)}.meta.json"
+        safe_id = _sanitize_lora_id(lora_id)
+        return safe_resolve_under(self.workspace.loras_dir, f"{safe_id}.meta.json", allow_self=False)
 
     def import_local(
         self,
@@ -184,11 +212,15 @@ class LoraRegistry:
         final_path = src
         if copy_into_workspace:
             if inspected.format == "gguf":
-                final_path = (self.workspace.loras_dir / f"{inspected.lora_id}.gguf").resolve()
+                final_path = safe_resolve_under(
+                    self.workspace.loras_dir, f"{inspected.lora_id}.gguf", allow_self=False
+                )
                 if final_path != src:
                     shutil.copy2(src, final_path)
             else:
-                final_path = (self.workspace.loras_dir / inspected.lora_id).resolve()
+                final_path = safe_resolve_under(
+                    self.workspace.loras_dir, inspected.lora_id, allow_self=False
+                )
                 if final_path != src:
                     if final_path.exists():
                         shutil.rmtree(final_path)
@@ -223,15 +255,13 @@ class LoraRegistry:
         if rec is None and not mp.exists():
             return False
         if rec is not None:
-            p = Path(rec.path)
-            # Only delete payload if stored inside CHASSIS_HOME/data/loras
-            try:
-                p.resolve().relative_to(self.workspace.loras_dir.resolve())
+            loras_root = self.workspace.loras_dir.resolve()
+            p = Path(rec.path).resolve()
+            # Only delete payload if stored strictly inside CHASSIS_HOME/data/loras
+            if p.is_relative_to(loras_root) and p != loras_root:
                 if p.is_dir():
                     shutil.rmtree(p, ignore_errors=True)
                 else:
                     p.unlink(missing_ok=True)
-            except ValueError:
-                pass
         mp.unlink(missing_ok=True)
         return True

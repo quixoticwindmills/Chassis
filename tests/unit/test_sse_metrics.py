@@ -11,7 +11,7 @@ import pytest
 
 from chassis.bench.corpus import make_cold_prompt
 from chassis.bench.sse_metrics import compute_sse_metrics, measure_sse_completion
-from chassis.engines.llama_cpp import LlamaCppAdapter
+from chassis.engines.registry import build_registry
 
 
 def test_corpus_cold_prompt_is_unique_and_non_repetitive() -> None:
@@ -20,7 +20,8 @@ def test_corpus_cold_prompt_is_unique_and_non_repetitive() -> None:
     assert n1 != n2
     assert f"[bench-nonce:{n1}]" in p1
     assert p1 != p2
-    assert len(p1) >= 3500
+    assert len(p1) >= 2800
+    assert len(p1) <= int(1024 * 3.0)
 
 
 def test_compute_sse_metrics_exact_formulas() -> None:
@@ -88,7 +89,7 @@ async def test_sse_metrics_triggers_ttft_on_reasoning_content_for_thinking_model
             model="qwen4-35b:thinking",
             prompt="Explain P2P.",
             max_tokens=16,
-            adapter=LlamaCppAdapter(),
+            adapter=build_registry().get("llama.cpp:baseline"),
         )
         # TTFT MUST be ~30-150ms (when reasoning_content arrived), NOT >=250ms (when content arrived)!
         assert res.client_ttft_ms < 200.0

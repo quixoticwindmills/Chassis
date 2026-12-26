@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 
 from textual.app import ComposeResult
 from textual.containers import Center, Middle, Vertical
@@ -25,40 +26,45 @@ class TitleScreen(Screen[None]):
         super().__init__(**kwargs)
         self._probe_done = False
         self._anim_done = False
+        self._skip_event = asyncio.Event()
 
     def compose(self) -> ComposeResult:
-        with Middle(id="title-middle"):
-            with Vertical(id="title-box"):
-                with Center():
-                    yield RigAssemblyWidget(no_anim=self.app.no_anim, id="rig-assembly")  # type: ignore[attr-defined]
-                with Center():
-                    yield Static("Pre-scanning GPUs, CUDA & toolchain in background...", id="title-status")
-                with Center():
-                    yield Button(
-                        "Start Setup [Enter] →",
-                        id="btn-start",
-                        variant="primary",
-                        disabled=not self.app.no_anim,  # type: ignore[attr-defined]
-                    )
+        with Middle(id="title-middle"), Vertical(id="title-box"):
+            with Center():
+                yield RigAssemblyWidget(no_anim=self.app.no_anim, id="rig-assembly")  # type: ignore[attr-defined]
+            with Center():
+                yield Static("Pre-scanning GPUs, CUDA & toolchain in background...", id="title-status")
+            with Center():
+                yield Button(
+                    "Start Setup [Enter] →",
+                    id="btn-start",
+                    variant="primary",
+                    disabled=not self.app.no_anim,  # type: ignore[attr-defined]
+                )
         yield Footer()
 
     def on_mount(self) -> None:
         self.run_worker(self._run_intro_and_probe(), exclusive=True)
 
     async def _run_intro_and_probe(self) -> None:
-        probe_task = asyncio.to_thread(
+        hw = await asyncio.to_thread(
             probe_hardware,
             nvml_backend=self.app.nvml_backend,  # type: ignore[attr-defined]
         )
-        if not self.app.no_anim:  # type: ignore[attr-defined]
-            hw, _ = await asyncio.gather(probe_task, asyncio.sleep(4.0))
-        else:
-            hw = await probe_task
 
         self.app.hardware = hw  # type: ignore[attr-defined]
         self._probe_done = True
-        self._anim_done = True
 
+        # Enable Start immediately once hardware probing completes so users can skip the intro sleep
+        btn = self.query_one("#btn-start", Button)
+        btn.disabled = False
+        btn.focus()
+
+        if not self.app.no_anim and not self._skip_event.is_set():  # type: ignore[attr-defined]
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._skip_event.wait(), timeout=4.0)
+
+        self._anim_done = True
         rig = self.query_one("#rig-assembly", RigAssemblyWidget)
         rig.mark_complete()
 
@@ -70,13 +76,11 @@ class TitleScreen(Screen[None]):
         self.query_one("#title-status", Static).update(
             f"Ready — {gpu_summary} · Driver {hw.driver_version or 'none'} · CUDA {hw.cuda_version or 'n/a'}"
         )
-        btn = self.query_one("#btn-start", Button)
-        btn.disabled = False
-        btn.focus()
 
     def action_start_setup(self) -> None:
+        self._skip_event.set()
         btn = self.query_one("#btn-start", Button)
-        if not btn.disabled:
+        if self._probe_done or not btn.disabled:
             self.app.push_screen("hardware_scan")
 
     def on_button_pressed(self, event: Button.Pressed) -> None:

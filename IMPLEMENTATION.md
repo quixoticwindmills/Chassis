@@ -7,14 +7,17 @@ chassis/
 ├── pyproject.toml                         # Python 3.12+, uv/Hatchling, entrypoints, dev/test extras
 ├── docs/
 │   ├── SPEC.md                            # Canonical v1.0 specification
-│   └── UPDATE_GUIDE.md                    # Human + coding-agent upstream update & assessment playbook
+│   ├── ADD_ENGINE_GUIDE.md                # Human + coding-agent declarative engine authoring & tuning playbook
+│   ├── ADD_MODEL_GUIDE.md                 # Human + coding-agent model onboarding & architecture playbook
+│   ├── UPDATE_GUIDE.md                    # Human + coding-agent upstream update & assessment playbook
+│   └── engine_manifest.schema.json        # Exported JSON Schema for EngineManifest YAML authoring & LSP validation
 ├── scripts/
 │   ├── linux/chassis-priv-helper          # Root-owned, SHA-256-pinned clamped NVML power helper
 │   └── hil_gpu_smoke.py                   # Real-GPU hardware-in-the-loop verification script
 ├── src/chassis/
 │   ├── __init__.py
 │   ├── cli/                               # Typer/Click CLI entrypoints
-│   │   ├── main.py                        # chassis init|gui|daemon|bench|update|template|lora|role|power|plugin
+│   │   ├── main.py                        # chassis init|gui|daemon|engine|bench|update|template|lora|role|power|plugin
 │   │   ├── worker_cmds.py                 # chassis _worker | _worker-stop | _sandbox-init
 │   │   └── wizard/                        # Textual + Rich animated `chassis init` app
 │   │       ├── app.py
@@ -36,13 +39,13 @@ chassis/
 │   │   ├── drift.py                       # Boot comparison vs hardware.json -> needs_recalibration flagging
 │   │   ├── telemetry.py                   # 1 Hz async collector + 48h rollup job + VRAM drift detector
 │   │   └── power.py                       # OS-agnostic PowerController + Linux sudoers priv-helper backend
-│   ├── engines/                           # Pluggable engine adapters & hardware-predicated variants
-│   │   ├── base.py                        # EngineAdapter Protocol, LaunchSpec, Capabilities, DoctorResult
-│   │   ├── registry.py                    # Family/variant resolution + hardware predicate filtering
-│   │   ├── llama_cpp.py                   # llama.cpp baseline, llamAmpere (sm_86), custom builds
-│   │   ├── strata.py                      # Strata family (Strata, PolyStrata, pancake, Unbiased, Basalt sm_120)
-│   │   ├── ninfer.py                      # NInfer official (sm_120a/121a) + community forks (TOML synthesis)
-│   │   └── exllamav3.py                   # ExLlamaV3 / TabbyAPI (confined uv venv, EXL3, useModelName)
+│   ├── engines/                           # Declarative YAML engine manifests, unified pipeline & provisioner
+│   │   ├── base.py                        # EngineAdapter Protocol, LaunchSpec, DoctorResult, EngineTimings
+│   │   ├── manifest.py                    # ComponentManifest & EngineManifest Pydantic v2 schemas + extends loader
+│   │   ├── declarative.py                 # DeclarativeEngineAdapter, sandboxed native evaluator & per-GPU matcher
+│   │   ├── provisioner.py                 # Unified EngineProvisioner (releases, git builds, versioned uv venvs)
+│   │   ├── registry.py                    # Built-in + config/engines.d/ resolution with in-place hot-reload
+│   │   └── builtins/                      # Bundled YAML manifests (components/llama-swap, llama.cpp, vllm, strata, ninfer, exllamav3)
 │   ├── worker/                            # Supervisor shim (`chassis _worker`, `_worker-stop`, `_sandbox-init`)
 │   │   ├── supervisor.py                  # Config synthesis, env allowlist, CUDA_VISIBLE_DEVICES=GPU-<uuid>
 │   │   ├── containment_linux.py           # systemd --user scope + setsid/PR_SET_PDEATHSIG fallback
@@ -59,7 +62,7 @@ chassis/
 │   │   ├── templates.py                   # Versioned .jinja registry + minja/jinja2 fixture dialect validator
 │   │   ├── loras.py                       # Typed LoRA registry + GGUF/PEFT base-arch compatibility parser
 │   │   ├── egress_watchdog.py             # Local logging HTTP/HTTPS proxy + domain allowlist + audit logging
-│   │   ├── hf_downloader.py               # HF Hub search, Xet-enabled fast download, SHA-256 verification
+│   │   ├── hf_downloader.py               # HF Hub search, async resumable multi-file/shard downloads, SHA-256 verification
 │   │   └── starter_models.json            # Versioned VRAM-tiered starter catalog
 │   ├── bench/                             # Pause-isolated tuning, auto-probes, sanity gate & matrix
 │   │   ├── profiles/                      # Default declarative YAML profiles: quick.yaml, reasonable.yaml, exhaustive.yaml
@@ -83,7 +86,7 @@ chassis/
 │   ├── daemon/                            # FastAPI control plane (`127.0.0.1:8420`)
 │   │   ├── app.py                         # App factory, lifespan (recovery replay, telemetry, SSE, static SPA mount)
 │   │   ├── security.py                    # Host/CSRF Origin middleware, Tailscale/Bearer auth, permission scopes
-│   │   └── routes/                        # hardware, slots, roles, router, bench, library, updates, leases, provenance, plugins, ws
+│   │   └── routes/                        # hardware, engines, slots, roles, router, bench, library, updates, leases, provenance, plugins, system, ws
 │   └── web/dist/                          # Compiled React SPA static bundle (built from `web/`)
 ├── web/                                   # Vite + React 19 + TypeScript + Tailwind v4 + Lucide + TanStack
 │   ├── package.json
@@ -93,7 +96,7 @@ chassis/
 │       ├── themes/                        # CSS variables: light, dark, catppuccin, tokyo-night, nord
 │       ├── api/                           # Typed REST client + WS telemetry/events store
 │       ├── components/                    # ServingDrawer, CommandPalette (Cmd/Ctrl+K), MemorySimulator, GpuHeaderPills
-│       └── pages/                         # Launchpad, Benchmarks (Matrix), Rig, Library (HF Browser), System, PluginHost
+│       └── pages/                         # Launchpad, Models, Engines, Benchmarks (Matrix), Rig, Settings, PluginHost
 └── tests/
     ├── fakes/                             # FakeNVML, FakeEngineServer (OpenAI+Anthropic SSE), FakeLlamaSwap
     ├── unit/                              # Compiler, estimator, SSE metrics, sanity, recovery, config schemas
@@ -303,7 +306,7 @@ class EngineAdapter(Protocol):
 ### Milestone 2 — Worker Supervisor Shim (`_worker`) & Tier-1 `llama.cpp` Adapter
 **Goal:** A real or fake `llama-server` process can be launched, isolated, gracefully stopped, and verified to have released all GPU VRAM cleanly on both Linux and Windows.
 
-* **Files:** `engines/base.py`, `engines/registry.py`, `engines/llama_cpp.py`, `library/artifacts.py` (GGUF header parser first), `worker/supervisor.py`, `worker/containment_linux.py`, `worker/containment_windows.py`, `worker/sandbox_linux.py`, `worker/sandbox_init.py`, `worker/nvml_barrier.py`, `cli/worker_cmds.py`.
+* **Files:** `engines/base.py`, `engines/manifest.py`, `engines/declarative.py`, `engines/registry.py`, `engines/builtins/`, `library/artifacts.py` (GGUF multi-shard header & tensor-table parser), `worker/supervisor.py`, `worker/containment_linux.py`, `worker/containment_windows.py`, `worker/sandbox_linux.py`, `worker/sandbox_init.py`, `worker/nvml_barrier.py`, `cli/worker_cmds.py`.
 * **Key Details:**
   * **Strict Env Allowlist:** Build worker env from scratch (`PATH`, `CUDA_VISIBLE_DEVICES=GPU-<uuid>` or `CUDA_DEVICE_ORDER=PCI_BUS_ID` + ordinal indices when `requires_integer_cuda_mask=True`, cache dirs, validated `slot.runtime.extra_env`). Never inherit `os.environ` or `secrets.env`.
   * **Linux Containment:** Launch inside `systemd-run --user --scope` when user D-Bus is reachable; automatically fall back to `setsid` + `PR_SET_PDEATHSIG` + process-group `killpg` and `/proc` descendant discovery when user systemd is unavailable.
@@ -382,7 +385,7 @@ class EngineAdapter(Protocol):
 ### Milestone 6 — Remaining v1.0 Engine Adapters & Agent-Ready Update Harness
 **Goal:** Full v1.0 multi-engine coverage validated against a single adapter contract suite, plus `chassis update assess|promote|rollback` and `docs/UPDATE_GUIDE.md`.
 
-* **Files:** `engines/strata.py`, `engines/ninfer.py`, `engines/exllamav3.py`, `tests/contract/test_all_adapters.py`, `updates/{fetcher,diff,canary,manager}.py`, `daemon/routes/updates.py`, `docs/UPDATE_GUIDE.md`.
+* **Files:** `engines/builtins/{strata,ninfer,exllamav3,vllm}/*.yaml`, `engines/provisioner.py`, `tests/contract/test_all_adapters.py`, `updates/{fetcher,diff,canary,manager}.py`, `daemon/routes/{engines,updates}.py`, `docs/UPDATE_GUIDE.md`.
 * **Key Details:**
   * **Engine Adapters:**
     * **`Strata` family (`Strata`, `PolyStrata`, `pancake-strata`, `UnbiasedStrata`, `Strata:Basalt`):** JSON config synthesis in `data/r/<slot_hash>/engine_config.json`; explicit `quality_shortcuts` tracking (`tail_skip`, `thinking_loop_guard`); `Basalt` `sm_120` predicate, `basalt doctor` CUDA 13 `cuBLAS` check, `int8` KV cache, DFlash 2.

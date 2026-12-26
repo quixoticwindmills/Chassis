@@ -1,0 +1,64 @@
+schema_version: 1
+id: "llama.cpp:llamAmpere"
+extends: "llama.cpp:baseline"
+tier: "specialized"
+default_on_match: true
+priority: 80
+display_name: "llamAmpere"
+description: "Ampere sm_86 tuned llama.cpp fork (SJ-KVaRN, DFlash-2/MTP, MoE cache-prior)"
+
+hardware:
+  allow_cpu_only: false
+  sm_in: ["8.6"]
+
+provisioning:
+  repo: "JakeATX/llamAmpere"
+  strategies:
+    - method: "git_cmake"
+      cmake_target: "llama-server"
+      cuda_arch_override: "86"
+      cmake_args: ["-DGGML_CUDA=ON", "-DLLAMA_BUILD_SERVER=ON"]
+      stage_dir: "build/bin"
+
+launch:
+  override_map:
+    preset: { flag: "--preset", mode: "spread" }
+    moe_ram_mib: { flag: "--moe-ram-mib", type: "int" }
+    sjkvarn_body_type: { flag: "--sjkvarn-body-type", auto_when_kv_prefix: "sjkvarn", auto_value: "auto" }
+    spec_type: { flag: "--spec-type" }
+    spec_draft_n_min_adaptive: { flag: "--spec-draft-n-min-adaptive", type: "int" }
+    spec_draft_n_max: { flag: "--spec-draft-n-max", type: "int" }
+    spec_draft_window: { flag: "--spec-draft-window", type: "int" }
+    spec_draft_p_min: { flag: "--spec-draft-p-min" }
+    spec_draft_vocab_map: { flag: "--spec-draft-vocab-map" }
+    draft_temp_scale: { flag: "--draft-temp-scale", conflict_flags: ["--spec-draft-temp-scale"] }
+    agent_loop_warn: { flag: "--agent-loop-warn", type: "int" }
+    agent_loop_block: { flag: "--agent-loop-block", type: "int" }
+    embd_gpu: { flag_true: ["--embd-gpu"], flag_false: ["--embd-host"] }
+    moe_cache_prior: { flag: "--moe-cache-prior" }
+    moe_cache_prior_code_dyn: { flag_true: ["--moe-cache-prior-code-dyn"], flag_false: ["--no-moe-cache-prior-code-dyn"] }
+    moe_cache_prior_code_prot_low: { flag: "--moe-cache-prior-code-prot-low", type: "int" }
+    moe_cache_prior_code_prot_high: { flag: "--moe-cache-prior-code-prot-high", type: "int" }
+    moe_cache_prior_code_scale: { flag: "--moe-cache-prior-code-scale" }
+    moe_cache_prior_layer_scale: { flag: "--moe-cache-prior-layer-scale" }
+    moe_cache_prior_margin_tau: { flag: "--moe-cache-prior-margin-tau" }
+    ink_kv44: { env_true: { LLAMA_INK_KV44: "1" }, env_false: { LLAMA_INK_KV44: "0" } }
+    kq_mask_packed: { env_true: { LLAMA_KQ_MASK_PACKED: "1" } }
+  p2p_disabled:
+    args: ["--split-mode", "layer"]
+    conflict_flags: ["--split-mode", "-sm"]
+
+memory:
+  kv_bits_per_element:
+    sjkvarn8: 8.3
+    sjkvarn6: 6.3
+    sjkvarn5: 5.3
+    sjkvarn4: 4.3
+    sjkvarn3: 3.3
+    sjkvarn2: 2.3
+
+quality_shortcut_rules:
+  - id: "moe_cache_prior"
+    when_override_gt_zero: "moe_cache_prior"
+    or_extra_arg: "--moe-cache-prior"
+    tag: "moe_cache_prior"

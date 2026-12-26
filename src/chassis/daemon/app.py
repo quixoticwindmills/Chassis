@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import logging
 import os
@@ -12,7 +13,8 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, WebSocket
+import httpx
+from fastapi import Depends, FastAPI, HTTPException, WebSocket
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -20,10 +22,16 @@ from chassis import __version__
 from chassis.bench.runner import BenchmarkRunner
 from chassis.core.config_store import ConfigStore
 from chassis.core.models import HardwareProfile, LeaseRecord, SettingsConfig
-from chassis.core.recovery import RecoveryJournalManager, RecoveryReport
+from chassis.core.network import format_http_url
+from chassis.core.recovery import (
+    AUTH_NOT_EXISTED_SENTINEL,
+    RecoveryJournalManager,
+    RecoveryReport,
+)
 from chassis.core.secrets import SecretsStore
 from chassis.core.workspace import Workspace
 from chassis.daemon.routes import bench as bench_routes
+from chassis.daemon.routes import engines as engines_routes
 from chassis.daemon.routes import hardware as hardware_routes
 from chassis.daemon.routes import leases as leases_routes
 from chassis.daemon.routes import library as library_routes
@@ -35,37 +43,36 @@ from chassis.daemon.routes import slots as slots_routes
 from chassis.daemon.routes import system as system_routes
 from chassis.daemon.routes import updates as updates_routes
 from chassis.daemon.routes import ws as ws_routes
-from chassis.daemon.security import ControlPlaneSecurityMiddleware
+from chassis.daemon.security import ControlPlaneSecurityMiddleware, allow_authenticated
 from chassis.db.engine import Database
 from chassis.db.repos.audit_repo import AuditRepository
 from chassis.db.repos.benchmark_repo import BenchmarkRepository
 from chassis.db.repos.telemetry_repo import TelemetryRepository
 from chassis.ecosystem.leases import LeaseManager
 from chassis.ecosystem.plugins import PluginManager
-from chassis.engines.registry import EngineRegistry, build_default_registry
+from chassis.engines.registry import EngineRegistry, build_registry
 from chassis.hardware.drift import HardwareDriftReport, reconcile_hardware_drift
 from chassis.hardware.power import (
+    DEFAULT_LINUX_HELPER_PATH,
     LinuxSudoersPowerController,
     NoopPowerController,
     PowerController,
+    bundled_priv_helper_sha256,
 )
 from chassis.hardware.probe import probe_hardware
 from chassis.hardware.telemetry import TelemetryCollector, TelemetrySnapshot
-from chassis.library.artifacts import ArtifactRegistry
+from chassis.library.artifacts import ArtifactRegistry, infer_family_name, slugify_family_name
 from chassis.library.egress_watchdog import EgressWatchdog
-from chassis.library.hf_downloader import HuggingFaceClient
+from chassis.library.hf_downloader import DownloadJob, DownloadJobManager, HuggingFaceClient
 from chassis.library.loras import LoraRegistry
 from chassis.library.templates import ChatTemplateRegistry
 from chassis.router.client import RouterClient, RouterEvent
 from chassis.router.compiler import (
     ConfigValidator,
     RouterApplyResult,
-    compile_llama_swap_config,
-    make_llama_swap_validator,
-    promote_staged_router_config,
-    stage_and_promote_router_config,
 )
 from chassis.router.lifecycle import RouterLifecycleManager
+from chassis.router.service import RouterService
 from chassis.updates.manager import UpdateManager
 
 logger = logging.getLogger(__name__)
@@ -76,6 +83,14 @@ def _terminate_orphaned_pid(pid: int) -> bool:
     if pid <= 0 or pid == os.getpid():
         return False
     if os.name == "posix":
+        # Verify process ownership on Linux before signalling to avoid cross-UID PID reuse hazards.
+        proc_dir = Path(f"/proc/{pid}")
+        if proc_dir.exists():
+            try:
+                if proc_dir.stat().st_uid != os.getuid():
+                    return False
+            except OSError:
+                return False
         try:
             os.kill(pid, signal.SIGTERM)
             return True
@@ -139,16 +154,20 @@ class DaemonState:
         self.telemetry_repo = TelemetryRepository(self.db)
         self.benchmark_repo = BenchmarkRepository(self.db)
         self.audit_repo = AuditRepository(self.db)
-        self.registry = registry or build_default_registry()
+        settings = self.config_store.load_settings()
+        self.registry = registry or build_registry(
+            workspace, allow_python_hooks=settings.allow_engine_python_hooks
+        )
         self.nvml_backend = nvml_backend
         self.stream_hub = StreamHub()
         self._config_validator_override = config_validator
 
-        settings = self.config_store.load_settings()
         self.router_lifecycle = RouterLifecycleManager(workspace, settings)
-        base_url = router_base_url or f"http://{settings.router_host}:{settings.router_port}"
-        router_api_key = self.secrets.get_secret("CHASSIS_ROUTER_API_KEY")
-        self.router_client = RouterClient(base_url=base_url, api_key=router_api_key)
+        base_url = router_base_url or format_http_url(settings.router_host, settings.router_port)
+        self.router_client = RouterClient(
+            base_url=base_url,
+            api_key_provider=lambda: self.secrets.get_secret("CHASSIS_ROUTER_API_KEY"),
+        )
 
         self.hardware: HardwareProfile = probe_hardware(settings, nvml_backend=nvml_backend)
         self.boot_drift_report: HardwareDriftReport | None = None
@@ -156,12 +175,17 @@ class DaemonState:
         self.extra_router_models: dict[str, dict[str, Any]] = {}
         self.plugin_tokens: dict[str, set[str]] = {}
         self.background_tasks: set[Any] = set()
+        self.plugin_http_client = httpx.AsyncClient(
+            follow_redirects=False,
+            timeout=httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0),
+        )
 
         # Power controller (opt-in Linux sudoers helper; zero-sudo Noop default)
         if power_controller is not None:
             self.power_controller: PowerController = power_controller
-        elif settings.power_enabled:
+        elif settings.power_enabled and DEFAULT_LINUX_HELPER_PATH.is_file():
             self.power_controller = LinuxSudoersPowerController(
+                expected_sha256=bundled_priv_helper_sha256(),
                 recovery_journal=self.recovery,
                 settings=settings,
             )
@@ -169,7 +193,9 @@ class DaemonState:
             self.power_controller = NoopPowerController()
 
         # Library registries & EgressWatchdog
-        self.artifact_registry = ArtifactRegistry(workspace, self.config_store)
+        self.artifact_registry = ArtifactRegistry(
+            workspace, self.config_store, engine_registry=self.registry
+        )
         self.template_registry = ChatTemplateRegistry(workspace)
         self.lora_registry = LoraRegistry(workspace)
         self.egress_watchdog = EgressWatchdog(
@@ -181,6 +207,11 @@ class DaemonState:
             self.secrets,
             on_progress=self.stream_hub.broadcast,
         )
+        self.download_manager = DownloadJobManager(
+            self.hf_client,
+            on_progress=self.stream_hub.broadcast,
+            on_complete=self._on_download_complete,
+        )
         self.benchmark_runner = BenchmarkRunner(
             workspace=workspace,
             db=self.db,
@@ -189,6 +220,20 @@ class DaemonState:
             router_client=self.router_client,
             power_controller=self.power_controller,
             nvml_backend=nvml_backend,
+            registry=self.registry,
+        )
+        self.router_service = RouterService(
+            workspace=workspace,
+            config_store=self.config_store,
+            registry=self.registry,
+            router_client=self.router_client,
+            router_lifecycle=self.router_lifecycle,
+            hw_provider=lambda: self.hardware,
+            artifacts_provider=lambda: {
+                a.artifact_id: a for a in self.artifact_registry.list_artifacts()
+            },
+            extra_models_provider=lambda: self.extra_router_models or None,
+            config_validator_override=config_validator,
         )
         self.update_manager = UpdateManager(
             workspace=workspace,
@@ -198,6 +243,7 @@ class DaemonState:
             registry=self.registry,
             router_client=self.router_client,
             router_lifecycle=self.router_lifecycle,
+            router_service=self.router_service,
             nvml_backend=nvml_backend,
         )
         self.plugin_manager = PluginManager(workspace, self.plugin_tokens)
@@ -214,6 +260,8 @@ class DaemonState:
             power_controller=self.power_controller,
             nvml_backend=nvml_backend,
         )
+        self.benchmark_runner.lease_manager = self.lease_manager
+        self.update_manager.lease_manager = self.lease_manager
 
         self.telemetry = TelemetryCollector(
             self.db,
@@ -224,6 +272,64 @@ class DaemonState:
             on_tick=self._on_telemetry_tick,
         )
 
+    async def _on_download_complete(self, job: DownloadJob) -> None:
+        from chassis.core.models import ModelFamilyRecord
+
+        artifacts = await asyncio.to_thread(self.artifact_registry.scan)
+        if not job.dest_dir:
+            return
+        dest_root = Path(job.dest_dir).resolve()
+        matched = [
+            art
+            for art in artifacts
+            if Path(art.path).resolve() == dest_root
+            or dest_root in Path(art.path).resolve().parents
+        ]
+        if not matched:
+            return
+        saved = self.config_store.load_model_families()
+        for art in matched:
+            fam_id = job.family_slug or slugify_family_name(infer_family_name(art))
+            target = next((f for f in saved.families if f.family_id == fam_id), None)
+            if target is None:
+                fam_name = job.family_slug or infer_family_name(art)
+                target = ModelFamilyRecord(
+                    family_id=fam_id,
+                    name=fam_name,
+                    origin=f"{job.repo_id} (Hugging Face)",
+                    hf_repo=job.repo_id,
+                    arch=art.arch,
+                    artifact_ids=[art.artifact_id],
+                )
+                saved.families.append(target)
+            elif art.artifact_id not in target.artifact_ids:
+                target.artifact_ids.append(art.artifact_id)
+        self.config_store.save_model_families(saved)
+
+    def apply_settings_change(
+        self, old_settings: SettingsConfig, new_settings: SettingsConfig
+    ) -> None:
+        """Hot-reload live daemon subsystems when settings.json is updated."""
+        self.egress_watchdog.allowlist = list(new_settings.egress_allowlist)
+        self.telemetry.settings = new_settings
+        if (
+            old_settings.power_enabled != new_settings.power_enabled
+            or old_settings.power_psu_cap_w != new_settings.power_psu_cap_w
+        ):
+            if new_settings.power_enabled and DEFAULT_LINUX_HELPER_PATH.is_file():
+                self.power_controller = LinuxSudoersPowerController(
+                    expected_sha256=bundled_priv_helper_sha256(),
+                    recovery_journal=self.recovery,
+                    settings=new_settings,
+                )
+            else:
+                self.power_controller = NoopPowerController()
+            self.benchmark_runner.power_controller = self.power_controller
+            self.lease_manager.power_controller = self.power_controller
+        if old_settings.allow_engine_python_hooks != new_settings.allow_engine_python_hooks:
+            self.registry.reload(allow_python_hooks=new_settings.allow_engine_python_hooks)
+            self.artifact_registry.refresh_detectors(self.registry)
+
     def _running_slot_ids(self) -> set[str]:
         return {
             slot_id
@@ -232,11 +338,7 @@ class DaemonState:
         }
 
     def _resolve_validator(self) -> ConfigValidator:
-        if self._config_validator_override is not None:
-            return self._config_validator_override
-        lock = self.config_store.load_upstream_lock()
-        binary = self.workspace.resolve_component_binary(lock, "llama-swap")
-        return make_llama_swap_validator(binary)
+        return self.router_service.resolve_validator()
 
     async def _on_telemetry_tick(self, snapshot: TelemetrySnapshot) -> None:
         await self.stream_hub.broadcast(
@@ -270,10 +372,7 @@ class DaemonState:
         if not self.workspace.llama_swap_pending_yaml.exists():
             return
         try:
-            promoted = promote_staged_router_config(
-                workspace=self.workspace,
-                validator=self._resolve_validator(),
-            )
+            promoted = await self.router_service.promote_pending_if_idle()
             if promoted:
                 await self.audit_repo.record(
                     category="router",
@@ -291,27 +390,7 @@ class DaemonState:
             )
 
     async def apply_router_config(self, *, force: bool = False) -> RouterApplyResult:
-        settings = self.config_store.load_settings()
-        slots = self.config_store.list_slots()
-        roles = self.config_store.load_roles()
-        artifacts_by_id = {a.artifact_id: a for a in self.artifact_registry.list_artifacts()}
-        compiled = compile_llama_swap_config(
-            workspace=self.workspace,
-            hw=self.hardware,
-            slots=slots,
-            roles=roles,
-            settings=settings,
-            registry=self.registry,
-            artifacts_by_id=artifacts_by_id,
-            extra_models=self.extra_router_models or None,
-        )
-        return stage_and_promote_router_config(
-            workspace=self.workspace,
-            compiled=compiled,
-            validator=self._resolve_validator(),
-            in_flight_requests=self.router_client.state.in_flight_requests,
-            force=force,
-        )
+        return await self.router_service.compile_and_apply(force=force)
 
     async def startup(
         self,
@@ -335,7 +414,14 @@ class DaemonState:
                 details={"affected_slots": self.boot_drift_report.affected_slots},
             )
 
-        # 2. Replay recovery_journal.json idempotently BEFORE serving API traffic
+        # 2. Ensure sibling llama-swap is up (if configured) before replaying paused-slot recovery
+        if start_router_sse and settings.auto_start_router:
+            try:
+                await asyncio.to_thread(self.router_service.ensure_running)
+            except Exception:
+                logger.warning("Auto-start of sibling llama-swap failed", exc_info=True)
+
+        # 3. Replay recovery_journal.json idempotently BEFORE serving API traffic
         async def _resume_slots(slots: list[str]) -> None:
             if "*" in slots:
                 await self.router_client.resume_all()
@@ -344,7 +430,10 @@ class DaemonState:
                     await self.router_client.resume_slot(slot_id)
 
         async def _restore_auth(backup_path: Path) -> None:
-            self.secrets.restore_auth_yaml(backup_path)
+            if str(backup_path) == AUTH_NOT_EXISTED_SENTINEL:
+                self.workspace.auth_yaml.unlink(missing_ok=True)
+            else:
+                self.secrets.restore_auth_yaml(backup_path)
 
         async def _restore_power(pci_bus_id: str, watts: int) -> None:
             if self.power_controller.enabled:
@@ -369,8 +458,8 @@ class DaemonState:
             lease_cleaner=_clean_orphaned_lease,
         )
 
-        # 3. Load plugins, start lease reaper, EgressWatchdog, telemetry & router SSE
-        self.plugin_manager.load_all()
+        # 4. Load plugins, start lease reaper, EgressWatchdog, telemetry & router SSE
+        self.plugin_manager.load_all(daemon_port=settings.daemon_port)
         self.lease_manager.start()
         proxy_url = await self.egress_watchdog.start()
         self.hf_client.proxy_url = proxy_url
@@ -385,10 +474,23 @@ class DaemonState:
 
     async def shutdown(self) -> None:
         """Stop control-plane background loops cleanly WITHOUT stopping sibling llama-swap."""
+        for job in self.download_manager.list_jobs():
+            if job.status in {"queued", "downloading"}:
+                try:
+                    await self.download_manager.cancel_or_remove(job.job_id)
+                except Exception:
+                    logger.warning("Failed to cancel download job %s during shutdown", job.job_id, exc_info=True)
+        install_tasks = list(getattr(self, "_engine_install_tasks", {}).values())
+        pending_tasks = list(self.background_tasks) + install_tasks
+        for task in pending_tasks:
+            task.cancel()
+        if pending_tasks:
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
         await self.lease_manager.stop()
         await self.telemetry.stop()
         await self.router_client.stop_event_stream()
         await self.egress_watchdog.stop()
+        await self.plugin_http_client.aclose()
         await self.db.close()
 
 
@@ -436,7 +538,7 @@ def create_app(
         plugin_token_lookup=state.lookup_plugin_token,
     )
 
-    @app.get("/api/v1/health")
+    @app.get("/api/v1/health", dependencies=[Depends(allow_authenticated)])
     async def health() -> dict[str, Any]:
         return {
             "status": "ok",
@@ -445,6 +547,7 @@ def create_app(
         }
 
     app.include_router(hardware_routes.router)
+    app.include_router(engines_routes.router)
     app.include_router(slots_routes.router)
     app.include_router(roles_routes.router)
     app.include_router(router_routes.router)

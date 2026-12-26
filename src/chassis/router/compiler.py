@@ -23,7 +23,7 @@ from chassis.core.models import (
     SlotConfig,
 )
 from chassis.core.workspace import Workspace
-from chassis.engines.registry import EngineRegistry, build_default_registry
+from chassis.engines.registry import EngineRegistry, build_registry
 
 
 class RouterCompileError(ValueError):
@@ -152,6 +152,11 @@ def _resolve_slot_capacities(
     if slot.status == "ready" and slot.placement.calibrated_capacities_mib:
         resolved: dict[str, int] = {}
         for pool_name, mib in slot.placement.calibrated_capacities_mib.items():
+            if pool_name != "ram" and pool_name not in pools:
+                warnings.append(
+                    f"Slot {slot.slot_id!r} references removed/unknown GPU pool {pool_name!r}; stripping from capacities."
+                )
+                continue
             val = max(1, int(mib))
             if pool_name in pools and pools[pool_name] > 0:
                 val = min(val, pools[pool_name])
@@ -179,12 +184,19 @@ def _resolve_slot_capacities(
     # 2. Exclusive safety lock: claim full target GPU pool ceiling(s)
     lock_caps: dict[str, int] = {}
     for binding in slot.placement.gpus:
+        if binding.pool not in pools:
+            warnings.append(
+                f"Slot {slot.slot_id!r} binds removed/unknown GPU pool {binding.pool!r}."
+            )
+            continue
         ceiling = pools.get(binding.pool)
         if ceiling is not None and ceiling > 0:
             lock_caps[binding.pool] = ceiling
         else:
             # Unknown pool ceiling — emit conservative non-zero lock
             lock_caps[binding.pool] = 1
+    if slot.placement.offload_strategy != "vram_only" and "ram" not in lock_caps:
+        lock_caps["ram"] = max(1, pools.get("ram", 4096))
     if not lock_caps:
         lock_caps["ram"] = max(1, pools.get("ram", 4096))
     warnings.append(
@@ -231,12 +243,31 @@ def compile_llama_swap_config(
     """Compile Chassis slots, VirtualAliases, and RoleAlias modes into llama-swap YAML."""
     effective_settings = settings or SettingsConfig()
     effective_roles = _filter_api_exposed_roles(roles, effective_settings)
-    reg = registry or build_default_registry()
+    reg = registry or build_registry(workspace)
     os_kind = target_os or os.name
     warnings: list[str] = []
     cmd_prefix = _resolve_chassis_cmd_prefix(chassis_executable)
 
-    _validate_global_identifier_uniqueness(slots, effective_roles, extra_models=extra_models)
+    # Filter out slots referencing unknown/uninstalled engines BEFORE validating unique role assignments
+    compilable_slots: list[tuple[SlotConfig, Any]] = []
+    for slot in sorted(slots, key=lambda s: s.slot_id):
+        if not slot.enabled or slot.status == "disabled":
+            continue
+        try:
+            adapter = reg.get(slot.engine_component)
+        except KeyError:
+            warnings.append(
+                f"Slot {slot.slot_id!r} references unknown engine {slot.engine_component!r}; "
+                "skipping slot during router compilation."
+            )
+            continue
+        compilable_slots.append((slot, adapter))
+
+    _validate_global_identifier_uniqueness(
+        [s for s, _ in compilable_slots],
+        effective_roles,
+        extra_models=extra_models,
+    )
     pools = _compute_capacity_pools(hw)
 
     active_mode = effective_roles.modes.get(effective_roles.active_mode)
@@ -244,12 +275,11 @@ def compile_llama_swap_config(
 
     models_section: dict[str, dict[str, Any]] = {}
     preload_slots: list[str] = []
+    max_startup_timeout_s = 120
 
-    for slot in sorted(slots, key=lambda s: s.slot_id):
-        if not slot.enabled or slot.status == "disabled":
-            continue
-
-        adapter = reg.get(slot.engine_component)
+    for slot, adapter in compilable_slots:
+        adapter_timeout = int(getattr(adapter, "startup_timeout_s", 120) or 120)
+        max_startup_timeout_s = max(max_startup_timeout_s, adapter_timeout)
         cmd_parts = [
             *cmd_prefix,
             "_worker",
@@ -265,7 +295,7 @@ def compile_llama_swap_config(
             "proxy": "http://127.0.0.1:${PORT}",
             "checkEndpoint": adapter.check_endpoint,
             "ttl": 0 if disable_ttl else int(slot.scheduling.ttl_seconds),
-            "unloadTimeout": 15,
+            "unloadTimeout": 25,
             "evict_cost": int(slot.scheduling.evict_cost),
             "capacities": _resolve_slot_capacities(
                 slot,
@@ -304,6 +334,27 @@ def compile_llama_swap_config(
         set_params_by_id: dict[str, dict[str, Any]] = {}
         slot_strip_params: list[str] = list(slot.runtime.strip_params)
 
+        lora_routing_mode = getattr(adapter, "lora_routing_mode", "none")
+        loaded_lora_by_id = {lr.id: lr.lora_id for lr in slot.runtime.loaded_loras}
+        loaded_lora_names = {lr.lora_id for lr in slot.runtime.loaded_loras}
+
+        # For engines like vLLM that apply sampler defaults per-request rather than via CLI flags
+        manifest = getattr(adapter, "manifest", None)
+        raw_sampler_non_null = {
+            k: v for k, v in slot.sampler.model_dump(mode="json").items() if v is not None
+        }
+        # OpenAI / vLLM per-request JSON uses `repetition_penalty` rather than `repeat_penalty`
+        sampler_non_null: dict[str, Any] = {}
+        for k, v in raw_sampler_non_null.items():
+            target_key = "repetition_penalty" if k == "repeat_penalty" else k
+            sampler_non_null[target_key] = v
+        inject_sampler_via_router = (
+            manifest is not None
+            and not manifest.launch.sampler_flags
+            and manifest.launch.config_file is None
+            and bool(sampler_non_null)
+        )
+
         for va in slot.virtual_aliases:
             if va.strip_params:
                 warnings.append(
@@ -311,14 +362,38 @@ def compile_llama_swap_config(
                     "but llama-swap filters.stripParams is slot-scoped; set strip_params on slot.runtime instead."
                 )
             if va.is_parameterized:
-                set_params_by_id[va.alias_id] = dict(va.set_params)
+                params = dict(va.set_params)
+                if "repeat_penalty" in params and inject_sampler_via_router and "repetition_penalty" not in params:
+                    params["repetition_penalty"] = params.pop("repeat_penalty")
+                # Translate model_name-routed LoRA aliases (e.g. vLLM --lora-modules) to `model: <lora_id>`
+                if lora_routing_mode == "model_name":
+                    if "lora_id" in params:
+                        params["model"] = str(params.pop("lora_id"))
+                    elif isinstance(params.get("lora"), list) and params["lora"]:
+                        first = params["lora"][0]
+                        if isinstance(first, dict) and first.get("id") in loaded_lora_by_id:
+                            params.pop("lora")
+                            params["model"] = loaded_lora_by_id[first["id"]]
+                    elif isinstance(params.get("lora"), str) and params["lora"] in loaded_lora_names:
+                        params["model"] = str(params.pop("lora"))
+                if inject_sampler_via_router:
+                    params = {**sampler_non_null, **params}
+                set_params_by_id[va.alias_id] = params
             else:
-                plain_aliases.append(va.alias_id)
+                if inject_sampler_via_router:
+                    set_params_by_id[va.alias_id] = dict(sampler_non_null)
+                else:
+                    plain_aliases.append(va.alias_id)
+
+        if inject_sampler_via_router:
+            set_params_by_id.setdefault(slot.slot_id, dict(sampler_non_null))
 
         if plain_aliases:
             model_entry["aliases"] = list(dict.fromkeys(plain_aliases))
 
         filters: dict[str, Any] = {}
+        if inject_sampler_via_router:
+            filters["setParams"] = dict(sampler_non_null)
         if set_params_by_id:
             filters["setParamsByID"] = set_params_by_id
         dedup_strip = list(dict.fromkeys(p.strip() for p in slot_strip_params if p.strip()))
@@ -339,7 +414,7 @@ def compile_llama_swap_config(
             models_section[model_id] = dict(model_cfg)
 
     config: dict[str, Any] = {
-        "healthCheckTimeout": 300,
+        "healthCheckTimeout": max(120, max_startup_timeout_s),
         "includeAliasesInList": True,
         "routing": {
             "router": {
@@ -424,6 +499,7 @@ def stage_and_promote_router_config(
 
     ok, message = validator(pending)
     if not ok:
+        pending.unlink(missing_ok=True)
         raise RouterValidationError(f"llama-swap -validate failed: {message}")
 
     if in_flight_requests > 0 and not force:
@@ -459,6 +535,7 @@ def promote_staged_router_config(
     if validator is not None:
         ok, message = validator(pending)
         if not ok:
+            pending.unlink(missing_ok=True)
             raise RouterValidationError(f"Staged config validation failed: {message}")
     content = pending.read_text(encoding="utf-8")
     atomic_write_text(workspace.llama_swap_yaml, content)

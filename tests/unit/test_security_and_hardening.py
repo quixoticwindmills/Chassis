@@ -38,7 +38,7 @@ from chassis.core.workspace import Workspace
 from chassis.daemon.app import create_app
 from chassis.daemon.security import ControlPlaneSecurityMiddleware
 from chassis.engines.base import LaunchSpec
-from chassis.engines.llama_cpp import LlamaCppAdapter
+from chassis.engines.registry import build_registry
 from chassis.router.compiler import RouterCompileError, compile_llama_swap_config
 from chassis.router.lifecycle import RouterLifecycleManager
 from chassis.worker.containment_linux import spawn_linux_contained
@@ -315,7 +315,7 @@ async def test_nvml_barrier_timeout_returns_nonzero_and_non_gguf_cli_resolver(tm
         workspace=ws,
         slot=slot,
         artifact=resolved,
-        adapter=LlamaCppAdapter(),
+        adapter=build_registry().get("llama.cpp:baseline"),
         binary_path=sleeper,
         port=19999,
         hw=hw,

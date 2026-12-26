@@ -6,10 +6,15 @@ import asyncio
 import contextlib
 import hashlib
 import os
+import re
 import shutil
 import signal
+import sys
+import tempfile
 import threading
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -17,13 +22,15 @@ from typing import Any
 from pydantic import BaseModel
 
 from chassis.core.config_store import ConfigStore, read_json
-from chassis.core.models import HardwareProfile, ModelArtifact, SlotConfig
+from chassis.core.models import HardwareProfile, HostMemoryInfo, ModelArtifact, SlotConfig
+from chassis.core.proc import ProcessIdentity, capture_process_identity, is_pid_alive
 from chassis.core.workspace import Workspace
 from chassis.engines.base import EngineAdapter, LaunchSpec
-from chassis.engines.registry import build_default_registry
+from chassis.engines.registry import build_registry
 from chassis.hardware.probe import probe_hardware
 from chassis.library.artifacts import ArtifactRegistry, inspect_gguf_artifact
 from chassis.library.loras import LoraRegistry
+from chassis.library.templates import ChatTemplateRegistry
 from chassis.worker.containment_linux import LinuxContainmentHandle, spawn_linux_contained
 from chassis.worker.containment_windows import WindowsContainmentHandle, spawn_windows_contained
 from chassis.worker.nvml_barrier import NvmlBarrierResult, wait_for_nvml_vram_release
@@ -31,6 +38,15 @@ from chassis.worker.sandbox_linux import TcpToUdsBridge, build_bwrap_argv
 
 INNER_SANDBOX_PORT = 18080
 DEFAULT_SANDBOX_SHM_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB /dev/shm for multi-GPU IPC/NCCL
+
+_PROTECTED_ENV_KEYS = frozenset({
+    "CUDA_VISIBLE_DEVICES",
+    "CUDA_DEVICE_ORDER",
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "CHASSIS_HOME",
+})
 
 _FORBIDDEN_EXTRA_ENV_KEYS = {
     "LD_PRELOAD",
@@ -48,7 +64,23 @@ _FORBIDDEN_EXTRA_ENV_KEYS = {
     "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
 }
-_FORBIDDEN_SUBSTRINGS = ("SECRET", "TOKEN", "API_KEY", "PASSWORD", "PASS", "COOKIE", "AUTH")
+_SECRET_ENV_KEY_RE = re.compile(
+    r"(^|_)(API_KEY|SECRET|PASS|PASSWD|PASSWORD|PASS_HASH|AUTH_TOKEN|ACCESS_TOKEN|ADMIN_TOKEN|HF_TOKEN|PRIVATE_KEY|COOKIE)($|_)"
+)
+
+_WINDOWS_SYSTEM_ENV_ALLOWLIST = (
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "PROGRAMFILES",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "SYSTEMDRIVE",
+    "PROGRAMDATA",
+    "CUDA_PATH",
+)
 
 
 class WorkerSpecFile(BaseModel):
@@ -76,7 +108,70 @@ def _is_allowed_extra_env_key(key: str) -> bool:
     upper = key.upper().strip()
     if not upper or upper in _FORBIDDEN_EXTRA_ENV_KEYS:
         return False
-    return not any(sub in upper for sub in _FORBIDDEN_SUBSTRINGS)
+    return _SECRET_ENV_KEY_RE.search(upper) is None
+
+
+def resolve_slot_launch_assets(
+    slot: SlotConfig,
+    artifact: ModelArtifact,
+    *,
+    config_store: ConfigStore,
+    template_registry: ChatTemplateRegistry | None = None,
+    lora_registry: LoraRegistry | None = None,
+) -> tuple[Path | None, dict[int, Path], Path | None]:
+    """Resolve `(template_path, lora_paths, mmproj_path)` for a slot; fail loudly on missing LoRAs."""
+    workspace = config_store.workspace
+
+    mmproj_path: Path | None = None
+    if slot.runtime.mmproj_path:
+        mmproj_path = Path(slot.runtime.mmproj_path)
+    elif artifact.mmproj_path:
+        mmproj_path = Path(artifact.mmproj_path)
+    elif slot.runtime.enable_vision:
+        families_cfg = config_store.load_model_families()
+        for fam in families_cfg.families:
+            if artifact.artifact_id in fam.artifact_ids:
+                resolved_mmproj = fam.default_mmproj_path
+                if not resolved_mmproj:
+                    for comp in fam.companions:
+                        if comp.kind in {"mmproj", "vision"} and (
+                            not comp.variant_ids or artifact.artifact_id in comp.variant_ids
+                        ):
+                            resolved_mmproj = comp.path
+                            break
+                if resolved_mmproj:
+                    mmproj_path = Path(resolved_mmproj)
+                break
+
+    template_path: Path | None = None
+    if slot.runtime.chat_template_id:
+        if template_registry is not None:
+            tpl_rec = template_registry.get_template(slot.runtime.chat_template_id)
+            if tpl_rec is not None and Path(tpl_rec.path).is_file():
+                template_path = Path(tpl_rec.path)
+        if template_path is None:
+            tpl_candidate = workspace.templates_dir / f"{slot.runtime.chat_template_id}.jinja"
+            if tpl_candidate.is_file():
+                template_path = tpl_candidate
+
+    lora_paths: dict[int, Path] = {}
+    for loaded_lora in slot.runtime.loaded_loras:
+        resolved_lora: Path | None = None
+        if lora_registry is not None:
+            rec = lora_registry.get_lora(loaded_lora.lora_id)
+            if rec is not None and Path(rec.path).is_file():
+                resolved_lora = Path(rec.path)
+        if resolved_lora is None:
+            lora_candidate = workspace.loras_dir / f"{loaded_lora.lora_id}.gguf"
+            if lora_candidate.is_file():
+                resolved_lora = lora_candidate
+        if resolved_lora is None:
+            raise FileNotFoundError(
+                f"LoRA {loaded_lora.lora_id!r} (slot {slot.slot_id!r}, id={loaded_lora.id}) not found on disk"
+            )
+        lora_paths[loaded_lora.id] = resolved_lora
+
+    return template_path, lora_paths, mmproj_path
 
 
 def resolve_cuda_visible_devices(
@@ -113,6 +208,7 @@ def build_worker_env(
     requires_integer_cuda_mask: bool = False,
     sandboxed: bool = False,
     run_dir: Path | None = None,
+    sandbox_env: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """Construct a strict allowlisted worker environment (zero host/control-plane secret leakage)."""
     env: dict[str, str] = {
@@ -128,9 +224,12 @@ def build_worker_env(
         env["TMPDIR"] = "/tmp" if sandboxed else str((run_dir / "tmp") if run_dir else workspace.runtime_dir)
         env["XDG_CACHE_HOME"] = "/tmp/cache" if sandboxed else str(workspace.cache_dir)
     else:
-        for win_key in ("SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT", "PROGRAMFILES"):
+        for win_key in _WINDOWS_SYSTEM_ENV_ALLOWLIST:
             if val := os.environ.get(win_key):
                 env[win_key] = val
+        for env_key, env_val in os.environ.items():
+            if env_key.upper().startswith("CUDA_PATH_V") and env_val:
+                env[env_key] = env_val
         tmp_val = str((run_dir / "tmp") if run_dir else workspace.runtime_dir)
         env["TEMP"] = tmp_val
         env["TMP"] = tmp_val
@@ -142,12 +241,28 @@ def build_worker_env(
     )
     if cuda_devices is not None:
         env["CUDA_VISIBLE_DEVICES"] = cuda_devices
+    else:
+        env["CUDA_VISIBLE_DEVICES"] = ""
 
     for key, value in launch_spec.env_overrides.items():
+        if key.upper().strip() in _PROTECTED_ENV_KEYS:
+            continue
         if _is_allowed_extra_env_key(key):
             env[key] = str(value)
 
+    if sandboxed and sandbox_env:
+        for key, value in sandbox_env.items():
+            if key.upper().strip() in _PROTECTED_ENV_KEYS:
+                continue
+            if _is_allowed_extra_env_key(key):
+                env.setdefault(key, str(value))
+
     for key, value in slot.runtime.extra_env.items():
+        upper = key.upper().strip()
+        if upper in _PROTECTED_ENV_KEYS:
+            raise ValueError(
+                f"Protected worker environment variable cannot be overridden in slot.runtime.extra_env: {key!r}"
+            )
         if not _is_allowed_extra_env_key(key):
             raise ValueError(f"Disallowed worker environment variable in slot.runtime.extra_env: {key!r}")
         env[key] = str(value)
@@ -201,80 +316,93 @@ async def run_supervised_worker(
     on_started: Any | None = None,
 ) -> WorkerRunResult:
     """Supervise an inference engine process with containment, optional bwrap bridge, and NVML barrier."""
-    workspace.ensure_layout()
-    run_dir = _make_short_run_dir(workspace, slot.slot_id, port)
-    synth_dir = run_dir / "synth"
-    sock_dir = run_dir / "sock"
-    (run_dir / "tmp").mkdir(parents=True, exist_ok=True)
-    (run_dir / "home").mkdir(parents=True, exist_ok=True)
-
-    use_bwrap = slot.sandbox_profile == "linux_bwrap_offline" and os.name == "posix"
-    engine_listen_port = INNER_SANDBOX_PORT if use_bwrap else int(port)
-
-    launch_spec = adapter.build_launch_spec(
-        slot=slot,
-        artifact=artifact,
-        binary_path=binary_path,
-        port=engine_listen_port,
-        hw=hw,
-        synth_dir=synth_dir,
-        template_path=template_path,
-        lora_paths=lora_paths or {},
-    )
-    _synthesize_files(synth_dir, launch_spec.synthesized_files)
-
-    worker_env = build_worker_env(
-        slot,
-        hw,
-        workspace,
-        launch_spec,
-        requires_integer_cuda_mask=adapter.requires_integer_cuda_mask,
-        sandboxed=use_bwrap,
-        run_dir=run_dir,
-    )
-
+    run_dir: Path | None = None
     bridge: TcpToUdsBridge | None = None
-    spawn_argv = list(launch_spec.argv)
-
-    if use_bwrap:
-        sock_dir.mkdir(parents=True, exist_ok=True)
-        with contextlib.suppress(OSError):
-            os.chmod(sock_dir, 0o700)
-        uds_path = sock_dir / "w.sock"
-        bridge = TcpToUdsBridge(host_port=port, uds_path=uds_path)
-        await bridge.start()
-        shm_bytes = min(
-            DEFAULT_SANDBOX_SHM_BYTES,
-            max(256 * 1024 * 1024, (hw.host_memory.ram_usable_mib // 4) * 1024 * 1024),
-        )
-        spawn_argv = build_bwrap_argv(
-            engine_argv=launch_spec.argv,
-            inner_port=engine_listen_port,
-            sock_dir=sock_dir,
-            workspace=workspace,
-            ro_bind_paths=launch_spec.ro_bind_paths,
-            synth_dir=synth_dir if synth_dir.exists() else None,
-            shm_size_bytes=shm_bytes,
-        )
-
     handle: LinuxContainmentHandle | WindowsContainmentHandle | None = None
     stop_requested = external_stop_event or asyncio.Event()
     win_stop_thread_flag = threading.Event()
     loop = asyncio.get_running_loop()
-
     installed_signals: list[signal.Signals] = []
-    if os.name == "posix":
-        for sig in (signal.SIGTERM, signal.SIGINT):
-            with contextlib.suppress(NotImplementedError, RuntimeError):
-                loop.add_signal_handler(sig, stop_requested.set)
-                installed_signals.append(sig)
-
     snapshotted_pids: set[int] = set()
     nvml_result: NvmlBarrierResult | None = None
+    worker_env: dict[str, str] = {}
     exit_code = 0
     containment_mode = "unknown"
 
     try:
+        workspace.ensure_layout()
+        run_dir = _make_short_run_dir(workspace, slot.slot_id, port)
+        synth_dir = run_dir / "synth"
+        sock_dir = run_dir / "sock"
+        (run_dir / "tmp").mkdir(parents=True, exist_ok=True)
+        (run_dir / "home").mkdir(parents=True, exist_ok=True)
+
+        use_bwrap = slot.sandbox_profile == "linux_bwrap_offline" and os.name == "posix"
+        engine_listen_port = INNER_SANDBOX_PORT if use_bwrap else int(port)
+
+        launch_spec = adapter.build_launch_spec(
+            slot=slot,
+            artifact=artifact,
+            binary_path=binary_path,
+            port=engine_listen_port,
+            hw=hw,
+            synth_dir=synth_dir,
+            template_path=template_path,
+            lora_paths=lora_paths or {},
+        )
+        _synthesize_files(synth_dir, launch_spec.synthesized_files)
+
+        adapter_sandbox_env = getattr(adapter, "sandbox_env", None)
+        worker_env = build_worker_env(
+            slot,
+            hw,
+            workspace,
+            launch_spec,
+            requires_integer_cuda_mask=adapter.requires_integer_cuda_mask,
+            sandboxed=use_bwrap,
+            run_dir=run_dir,
+            sandbox_env=adapter_sandbox_env if isinstance(adapter_sandbox_env, dict) else None,
+        )
+
+        spawn_argv = list(launch_spec.argv)
+
+        if use_bwrap:
+            sock_dir.mkdir(parents=True, exist_ok=True)
+            with contextlib.suppress(OSError):
+                os.chmod(sock_dir, 0o700)
+            uds_path = sock_dir / "w.sock"
+            startup_timeout_s = float(getattr(adapter, "startup_timeout_s", 30))
+            bridge = TcpToUdsBridge(
+                host_port=port,
+                uds_path=uds_path,
+                startup_timeout_s=startup_timeout_s,
+            )
+            await bridge.start()
+            manifest_shm_mib = getattr(adapter, "sandbox_shm_mib", None)
+            requested_shm = (
+                int(manifest_shm_mib) * 1024 * 1024
+                if isinstance(manifest_shm_mib, int) and manifest_shm_mib > 0
+                else DEFAULT_SANDBOX_SHM_BYTES
+            )
+            ram_cap_bytes = max(256 * 1024 * 1024, (hw.host_memory.ram_usable_mib // 4) * 1024 * 1024)
+            shm_bytes = min(requested_shm, ram_cap_bytes)
+            spawn_argv = build_bwrap_argv(
+                engine_argv=launch_spec.argv,
+                inner_port=engine_listen_port,
+                sock_dir=bridge.sock_dir,
+                workspace=workspace,
+                ro_bind_paths=launch_spec.ro_bind_paths,
+                synth_dir=synth_dir if synth_dir.exists() else None,
+                shm_size_bytes=shm_bytes,
+                startup_timeout_s=startup_timeout_s,
+            )
+
+        if os.name == "posix":
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                with contextlib.suppress(NotImplementedError, RuntimeError):
+                    loop.add_signal_handler(sig, stop_requested.set)
+                    installed_signals.append(sig)
+
         if os.name == "nt" or win32_backend is not None:
             handle = spawn_windows_contained(
                 spawn_argv,
@@ -306,28 +434,51 @@ async def run_supervised_worker(
             if asyncio.iscoroutine(res):
                 await res
 
-        last_known_pids: set[int] = handle.snapshot_pids()
+        last_known_identities: dict[int, ProcessIdentity] = {
+            pid: capture_process_identity(pid) for pid in handle.snapshot_pids()
+        }
         ticks = 0
         while True:
             rc = handle.poll()
             if rc is not None:
                 exit_code = int(rc)
                 # Merge any still-alive descendants with last known PIDs before running NVML barrier
-                snapshotted_pids = last_known_pids | handle.snapshot_pids()
+                for pid in handle.snapshot_pids():
+                    last_known_identities.setdefault(pid, capture_process_identity(pid))
+                snapshotted_pids = set(last_known_identities.keys())
                 break
             if stop_requested.is_set():
                 # Snapshot all descendant host PIDs BEFORE issuing termination signals
-                snapshotted_pids = last_known_pids | handle.snapshot_pids()
-                await asyncio.to_thread(
-                    handle.terminate_gracefully,
-                    grace_s=grace_s,
-                    snapshotted_pids=snapshotted_pids,
-                )
+                for pid in handle.snapshot_pids():
+                    last_known_identities.setdefault(pid, capture_process_identity(pid))
+                snapshotted_pids = set(last_known_identities.keys())
+                if isinstance(handle, LinuxContainmentHandle):
+                    await asyncio.to_thread(
+                        handle.terminate_gracefully,
+                        grace_s=grace_s,
+                        snapshotted_pids=snapshotted_pids,
+                        pid_identities=last_known_identities,
+                    )
+                else:
+                    await asyncio.to_thread(
+                        handle.terminate_gracefully,
+                        grace_s=grace_s,
+                        snapshotted_pids=snapshotted_pids,
+                    )
                 exit_code = 0
                 break
             ticks += 1
             if ticks % 10 == 0:
-                last_known_pids |= handle.snapshot_pids()
+                # Prune exited/reused PIDs and capture newly spawned descendants
+                live_identities: dict[int, ProcessIdentity] = {
+                    pid: ident
+                    for pid, ident in last_known_identities.items()
+                    if is_pid_alive(pid, expected_start_time=ident.start_time)
+                }
+                for pid in handle.snapshot_pids():
+                    if pid not in live_identities:
+                        live_identities[pid] = capture_process_identity(pid)
+                last_known_identities = live_identities
             await asyncio.sleep(0.05)
 
         if not snapshotted_pids:
@@ -349,12 +500,16 @@ async def run_supervised_worker(
         for sig in installed_signals:
             with contextlib.suppress(NotImplementedError, RuntimeError):
                 loop.remove_signal_handler(sig)
-        if handle is not None and handle.poll() is None:
-            snap = handle.snapshot_pids()
-            handle.terminate_gracefully(grace_s=grace_s, snapshotted_pids=snap)
+        if handle is not None:
+            if handle.poll() is None:
+                snap = handle.snapshot_pids()
+                handle.terminate_gracefully(grace_s=grace_s, snapshotted_pids=snap)
+            if isinstance(handle, WindowsContainmentHandle):
+                handle.close()
         if bridge is not None:
             await bridge.stop()
-        shutil.rmtree(run_dir, ignore_errors=True)
+        if run_dir is not None:
+            shutil.rmtree(run_dir, ignore_errors=True)
 
     return WorkerRunResult(
         exit_code=exit_code,
@@ -362,7 +517,7 @@ async def run_supervised_worker(
         sanitized_env=worker_env,
         snapshotted_pids=snapshotted_pids,
         nvml_result=nvml_result,
-        run_dir_cleaned=not run_dir.exists(),
+        run_dir_cleaned=run_dir is None or not run_dir.exists(),
     )
 
 
@@ -383,6 +538,85 @@ def _find_artifact_by_id(workspace: Workspace, store: ConfigStore, artifact_id: 
     raise FileNotFoundError(f"Model artifact {artifact_id!r} not found across managed or external roots")
 
 
+@asynccontextmanager
+async def spawn_ephemeral_worker(
+    spec: WorkerSpecFile,
+    *,
+    port: int,
+    chassis_home: Path | None = None,
+    grace_s: float = 15.0,
+) -> AsyncIterator[asyncio.subprocess.Process]:
+    """Spawn `chassis _worker --spec-file <tmp>` in a subprocess and tear it down cleanly."""
+    fd, raw_spec_path = tempfile.mkstemp(prefix="chassis-worker-spec-", suffix=".json")
+    spec_path = Path(raw_spec_path)
+    proc: asyncio.subprocess.Process | None = None
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(spec.model_dump_json())
+        cmd = [
+            sys.executable,
+            "-m",
+            "chassis.cli.main",
+            "_worker",
+            "--slot",
+            spec.slot.slot_id,
+            "--port",
+            str(int(port)),
+            "--spec-file",
+            str(spec_path),
+        ]
+        if chassis_home is not None:
+            cmd.extend(["--chassis-home", str(chassis_home)])
+        if not spec.prefer_systemd:
+            cmd.append("--no-systemd")
+
+        proc = await asyncio.create_subprocess_exec(*cmd)
+        yield proc
+    finally:
+        if proc is not None and proc.returncode is None:
+            if os.name == "nt":
+                stop_cmd = [
+                    sys.executable,
+                    "-m",
+                    "chassis.cli.main",
+                    "_worker-stop",
+                    "--slot",
+                    spec.slot.slot_id,
+                    "--port",
+                    str(int(port)),
+                ]
+                if chassis_home is not None:
+                    stop_cmd.extend(["--chassis-home", str(chassis_home)])
+                with contextlib.suppress(Exception):
+                    stopper = await asyncio.create_subprocess_exec(*stop_cmd)
+                    await asyncio.wait_for(stopper.wait(), timeout=max(1.0, grace_s))
+            else:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=max(0.5, grace_s))
+            except TimeoutError:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+        with contextlib.suppress(OSError):
+            spec_path.unlink(missing_ok=True)
+
+
+def _fallback_hardware_profile() -> HardwareProfile:
+    """Minimal hardware profile when skipping eager NVML probe in `_worker` startup."""
+    return HardwareProfile(
+        os_name="Windows" if os.name == "nt" else "Linux",
+        gpus=[],
+        host_memory=HostMemoryInfo(
+            ram_total_mib=0,
+            ram_usable_mib=0,
+            ram_available_mib=0,
+        ),
+    )
+
+
 async def run_worker_from_cli(
     *,
     slot_id: str,
@@ -395,17 +629,16 @@ async def run_worker_from_cli(
     workspace = Workspace(chassis_home)
     store = ConfigStore(workspace)
     settings = store.load_settings()
-    # Always prefer live hardware probe so GPU UUID -> integer ordinal mappings never go stale
-    hw = probe_hardware(settings)
-    if not hw.gpus:
-        cached_hw = store.load_hardware()
-        if cached_hw is not None:
-            hw = cached_hw
-    registry = build_default_registry()
+    registry = build_registry(workspace, allow_python_hooks=settings.allow_engine_python_hooks)
 
     if spec_file is not None:
         spec = WorkerSpecFile.model_validate(read_json(spec_file))
         adapter = registry.get(spec.slot.engine_component)
+        hw: HardwareProfile | None = None
+        if adapter.requires_integer_cuda_mask:
+            hw = probe_hardware(settings)
+        if hw is None or not hw.gpus:
+            hw = store.load_hardware() or hw or _fallback_hardware_profile()
         result = await run_supervised_worker(
             workspace=workspace,
             slot=spec.slot,
@@ -429,39 +662,23 @@ async def run_worker_from_cli(
     artifact = _find_artifact_by_id(workspace, store, slot.artifact_id)
     adapter = registry.get(slot.engine_component)
 
-    # Resolve family-level mmproj/vision companion if artifact didn't auto-detect a sibling mmproj
-    if slot.runtime.enable_vision and not slot.runtime.mmproj_path and not artifact.mmproj_path:
-        families_cfg = store.load_model_families()
-        for fam in families_cfg.families:
-            if artifact.artifact_id in fam.artifact_ids:
-                resolved_mmproj = fam.default_mmproj_path
-                if not resolved_mmproj:
-                    for comp in fam.companions:
-                        if comp.kind in {"mmproj", "vision"} and (
-                            not comp.variant_ids or artifact.artifact_id in comp.variant_ids
-                        ):
-                            resolved_mmproj = comp.path
-                            break
-                if resolved_mmproj:
-                    artifact = artifact.model_copy(update={"mmproj_path": resolved_mmproj})
-                break
+    # Skip eager probe_hardware() unless the adapter requires integer CUDA ordinals,
+    # keeping pynvml lazy-imported only during teardown.
+    hw = None
+    if adapter.requires_integer_cuda_mask:
+        hw = probe_hardware(settings)
+    if hw is None or not hw.gpus:
+        hw = store.load_hardware() or hw or _fallback_hardware_profile()
 
-    template_path: Path | None = None
-    if slot.runtime.chat_template_id:
-        tpl_candidate = workspace.templates_dir / f"{slot.runtime.chat_template_id}.jinja"
-        if tpl_candidate.is_file():
-            template_path = tpl_candidate
-
-    lora_reg = LoraRegistry(workspace)
-    lora_paths: dict[int, Path] = {}
-    for loaded_lora in slot.runtime.loaded_loras:
-        rec = lora_reg.get_lora(loaded_lora.lora_id)
-        if rec is not None and Path(rec.path).exists():
-            lora_paths[loaded_lora.id] = Path(rec.path)
-            continue
-        lora_candidate = workspace.loras_dir / f"{loaded_lora.lora_id}.gguf"
-        if lora_candidate.is_file():
-            lora_paths[loaded_lora.id] = lora_candidate
+    template_path, lora_paths, mmproj_path = resolve_slot_launch_assets(
+        slot,
+        artifact,
+        config_store=store,
+        template_registry=ChatTemplateRegistry(workspace),
+        lora_registry=LoraRegistry(workspace),
+    )
+    if mmproj_path is not None and not artifact.mmproj_path:
+        artifact = artifact.model_copy(update={"mmproj_path": str(mmproj_path)})
 
     result = await run_supervised_worker(
         workspace=workspace,

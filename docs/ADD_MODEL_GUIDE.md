@@ -17,14 +17,14 @@ This guide is structured for both **human users** and **coding agents** adding a
 
 ### 1. Acquire or Register Model Weights
 
-Choose either **Hugging Face download** (Xet-accelerated via `EgressWatchdog`) or **zero-copy local registration**:
+Choose either **Hugging Face download** (async, resumable via `EgressWatchdog`) or **zero-copy local registration**:
 
 * **Option A — Hugging Face Download:**
   1. Search repositories via UI (**Models → `+ Add / Download`**) or `GET /api/v1/hf/search?q=<query>`.
-  2. Inspect files via `GET /api/v1/hf/repos/<owner>/<repo>/files` and pick the target quant/format (`.gguf`, `.basalt`, `.ninfer`, EXL3 directory, or Strata pack).
-  3. Trigger download via `POST /api/v1/downloads/hf` (writes into `$CHASSIS_HOME/data/models/` and verifies SHA-256).
+  2. Inspect files via `GET /api/v1/hf/repos/<owner>/<repo>/files` (recursively lists repo files) and pick the target quant/format (`.gguf`, `safetensors` snapshot, `.basalt`, `.ninfer`, EXL3 directory, or Strata pack).
+  3. Trigger async download via `POST /api/v1/downloads/hf` (`202 Accepted` with `job_id`; monitor/cancel via `GET`/`DELETE /api/v1/downloads/{job_id}`). New managed downloads write into `$CHASSIS_HOME/data/models/<family>/<format>/<variant>/` with HTTP `Range` resume, automatic multi-shard GGUF expansion, and SHA-256 verification.
 * **Option B — Zero-Copy External Folder:**
-  1. Register the directory as a read-only root (`POST /api/v1/artifacts/roots`), then rescan (`POST /api/v1/artifacts/scan`).
+  1. Register the directory as a read-only root (`POST /api/v1/artifacts/roots`), then rescan (`POST /api/v1/artifacts/scan`, optionally `?compute_sha256=true` to compute full file SHA-256 digests).
   2. Verify the new `ModelArtifact` appears in `GET /api/v1/artifacts` with parsed header metadata (`format`, `arch`, `n_layer`, `n_head_kv`, `head_dim`, `quant`, `size_bytes`, `sha256`).
 
 ### 2. Resolve or Assign `ModelFamily` Lineage
@@ -46,23 +46,23 @@ All add-ons remain deduplicated in `data/templates/` and `data/loras/` and are l
      ```
 2. **Compatible LoRAs:**
    * Import via `chassis lora import <path>` (or UI) so GGUF KV / PEFT `adapter_config.json` headers tag `base_arch`, `format`, and `rank`.
-   * Verify engine LoRA capability matches (`llama.cpp`: supported; `ExLlamaV3`/`Strata`: static slot; `Basalt`/`NInfer`: `none`).
+   * Verify engine LoRA capability matches (`llama.cpp`: GGUF per-request; `vllm:baseline`: PEFT per-request via `model_name` routing; `ExLlamaV3`/`Strata`: static slot; `Basalt`/`NInfer`: `none`).
 3. **Vision / `mmproj` / Audio / Media & Companion Files:**
    * Sibling `*mmproj*`, `*vision*`, `*audio*`, `*media*`, and `*draft*`/`*dflash*`/`*mtp*` files are auto-discovered across roots (`GET /api/v1/artifacts/media`) and excluded from base LLM listings.
-   * Attach shared `mmproj`, vision, audio, media, or drafter files once at the **Model Family** level (or scoped to specific quants) via **Models → Family Page → `+ Attach mmproj / Media`** or `POST /api/v1/families/<family_id>/companions`. Individual Launch Configs can toggle `enable_vision` or pick a specific `mmproj_path` override in **Modify**.
+   * Attach shared `mmproj`, vision, audio, media, or drafter files once at the **Model Family** level (or scoped to specific quants) via **Models → Family Page → `+ Attach mmproj / Media`** or `POST /api/v1/families/<family_id>/companions`. Individual Launch Configs can toggle `enable_vision` / `mmproj_path` and opt-in `enable_drafter` / `drafter_path` in **Modify**.
 
 ### 4. Select a Hardware-Matched Engine
 
-Inspect compatible engines via `GET /api/v1/updates` (or the **Engines** tab):
+Inspect compatible engines and per-GPU rankings via `GET /api/v1/engines` + `POST /api/v1/engines/compatibility` (or the **Engines** tab):
 
-* **Blackwell (`sm_120` / `sm_120a`):** Prefer `strata:basalt` (`.basalt` NVFP4) or `ninfer:official` (`.ninfer` v3), plus universal `llama.cpp:baseline`.
-* **Ampere (`sm_86` / `sm_80`):** Prefer `llama.cpp:llamAmpere` for GGUF (`sm_86`, card presets, `--moe-ram-mib`, DFlash 2/MTP), `strata:basalt-ampere` (`dunkman/Basalt-Ampere`) for `.basalt` packs (GGUF-converted, NVFP4, MXFP8, `k8v4`/`k8v5` KV), or `exllamav3:tabbyapi` for EXL3.
-* **All CUDA GPUs:** `llama.cpp:baseline`, `strata:baseline`, `exllamav3:tabbyapi`.
-* Confirm the selected engine passes its native `doctor` check (e.g., `basalt doctor` CUDA 13 `cuBLAS` check) before creating a Launch Config.
+* **Core Base Defaults:** `llama.cpp:baseline` (GGUF), `vllm:baseline` (`safetensors` — BF16/FP16/AWQ/GPTQ/FP8/NVFP4), `strata:baseline` (`.strata`/`.gguf`).
+* **Ampere (`sm_86` / `sm_80`):** `llama.cpp:llamAmpere` is auto-enabled by default on `sm_86` and outranks generic `llama.cpp:baseline` (`priority: 80`); `strata:basalt-ampere` (`dunkman/Basalt-Ampere`) for `.basalt` packs; `exllamav3:tabbyapi` for EXL3.
+* **Blackwell (`sm_120` / `sm_120a`):** `strata:basalt` (`.basalt` NVFP4, requires CUDA 13 cuBLAS) or `ninfer:official` (`.ninfer`), plus `vllm:baseline` (native FP8/NVFP4/MXFP4) and `llama.cpp:baseline`.
+* Confirm the selected engine passes its native `doctor` check (`POST /api/v1/engines/<engine_id>/doctor` or `chassis engine doctor <engine_id>`) before creating a Launch Config.
 
 ### 5. Create the Launch Config (`Slot`) & Assign Role
 
-1. Run the Memory Budget Simulator (`POST /api/v1/memory/simulate`) with your target `n_ctx`, `parallel`, `kv_quant`, `offload_strategy`, and GPU pool(s) to confirm fit within usable VRAM + host RAM.
+1. Run the Memory Budget Simulator (`POST /api/v1/memory/simulate`, passing `engine_component`) with your target `n_ctx`, `parallel`, `kv_quant`, `offload_strategy`, and GPU pool(s) to confirm fit within usable VRAM + host RAM.
 2. Create the Launch Config (`POST /api/v1/slots` or **Models → `+ Create Config`**):
    * Set **Context (`n_ctx`)**, **Reasoning** (`off` / `low` / `medium` / `high`), **Sampler** defaults, `strip_params`, `template`, and any `loras`.
    * Assign a **Role** category (e.g., `coding`, `creative`, `planning`, `fast`, or a non-API organization group like `experimental`).
@@ -96,15 +96,13 @@ If this Launch Config should serve external API clients under a stable model-agn
 
 When adding code-level support for a brand-new open-weights architecture (e.g., `nemochonk`, `muse-glimmer`), verify all four layers before closing out:
 
-1. **GGUF Architecture & Hybrid-Attention Metadata (`src/chassis/library/artifacts.py`, `src/chassis/bench/estimator.py`):**
+1. **GGUF Architecture & Hybrid-Attention Metadata (`src/chassis/library/artifacts.py`):**
    * Confirm the exact `general.architecture` string from upstream `src/llama-arch.cpp` (e.g., `"nemochonk"`, `"muse-glimmer"`).
-   * For **hybrid linear-attention** or **sliding-window attention (SWA)** models with >64 layers, verify `parse_gguf_header()` captures per-layer `attention.head_count_kv` arrays (cap is currently `256`) and records `attention_layer_count` and `sliding_window` into `artifact.metadata`.
-   * Update `kv_bytes_per_token()` / `_effective_kv_tokens()` in `src/chassis/bench/estimator.py` if the architecture uses non-standard SWA ratios (like Muse Glimmer's 3:1 SWA) so 128K–1M context VRAM estimates aren't overestimated 3–4×.
-2. **Quantization & Companion Filename Patterns (`src/chassis/library/artifacts.py`, `src/chassis/daemon/routes/system.py`):**
-   * Verify any new quant naming conventions (e.g., Unsloth `UD-*`, `*_XL`, `IQ4_NL`, `MXFP4`) match both `_QUANT_FILENAME_RE` in `artifacts.py` and the quant-stripping regex in `_infer_family_name()` (`system.py`) so sibling quants auto-group into one `ModelFamily`.
-   * Add canonical family name normalization in `_infer_family_name()` when filenames vary across quantizers.
+   * For **hybrid linear-attention** or **sliding-window attention (SWA)** models with >64 layers, verify `parse_gguf_header()` captures per-layer `attention.head_count_kv` arrays (cap is currently `256`) and emits `attention_layer_count`, `sliding_window`, and `effective_kv_ratio` (e.g., `0.25` for 3:1 SWA) into `artifact.metadata` so both `bench/estimator.py` and the Web UI compute accurate 128K–1M context VRAM estimates automatically.
+2. **Quantization & Companion Filename Patterns (`src/chassis/library/artifacts.py`):**
+   * Verify any new quant naming conventions (e.g., Unsloth `UD-*`, `*_XL`, `IQ4_NL`, `MXFP4`) and GGML tensor type IDs match `_GGML_TYPE_NAMES`, `_QUANT_FILENAME_RE`, and the shared `infer_family_name()` normalizer in `artifacts.py` so sibling quants auto-group into one `ModelFamily` and per-GPU compatibility rules evaluate accurately.
    * Verify any new multimodal/speculative companion naming (e.g., `*perception*.gguf`, `*dflash*.gguf`, `*mtp*.gguf`) is included in `_find_all_companion_files()` and `_is_companion_gguf_filename()` so companions attach automatically instead of showing up as standalone base models.
 3. **Starter Models Catalog Hygiene (`src/chassis/library/starter_models.json`):**
-   * Always provide a real `hf_repo` (entries with empty `hf_repo` are hidden from the `chassis init` wizard) and an explicit `estimated_kv_mib` for hybrid/SWA architectures whose KV footprint differs from dense-model heuristics.
-4. **Synthetic GGUF Contract Test (`tests/contract/test_adapter_llama_cpp.py`):**
-   * Add a test using `write_synthetic_gguf()` (which supports scalar + `list[int]` GGUF arrays) verifying `arch`, `quant`, `attention_layer_count`/`sliding_window`, companion discovery, `_infer_family_name()`, and `estimate_memory_footprint()`.
+   * Always provide a real `hf_repo` (entries with empty `hf_repo` are hidden from the `chassis init` wizard) and an explicit `estimated_kv_mib` for hybrid/SWA architectures whose KV footprint differs from dense-model heuristics. Engine compatibility is ranked dynamically from engine manifests rather than hardcoded per-fork lists.
+4. **Synthetic GGUF Contract Test (`tests/contract/test_adapter_llama_cpp.py`, `tests/unit/test_phase_b_artifacts.py`):**
+   * Add a test using `write_synthetic_gguf()` (which supports scalar + `list[int]` GGUF arrays and tensor info entries) verifying `arch`, `quant_scheme`/`quant_meta`, `attention_layer_count`/`sliding_window`/`effective_kv_ratio`, companion discovery, `infer_family_name()`, and `estimate_memory_footprint()`.

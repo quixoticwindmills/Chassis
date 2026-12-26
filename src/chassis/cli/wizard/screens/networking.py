@@ -76,22 +76,21 @@ class NetworkingScreen(Screen[None]):
                 value=req_key,
                 id="chk-require-api-key",
             )
-            with Vertical(id="api-key-details"):
-                with Horizontal(classes="port-row"):
-                    yield Static("Router API Key:", classes="port-label")
-                    yield Input(
-                        value=cfg.custom_router_api_key or "",
-                        placeholder="auto-generate if blank",
-                        password=True,
-                        id="input-router-api-key",
-                    )
-                    yield Static("LAN Admin Token:", classes="port-label")
-                    yield Input(
-                        value=cfg.custom_admin_token or "",
-                        placeholder="auto-generate if blank",
-                        password=True,
-                        id="input-admin-token",
-                    )
+            with Vertical(id="api-key-details"), Horizontal(classes="port-row"):
+                yield Static("Router API Key:", classes="port-label")
+                yield Input(
+                    value=cfg.custom_router_api_key or "",
+                    placeholder="auto-generate if blank",
+                    password=True,
+                    id="input-router-api-key",
+                )
+                yield Static("LAN Admin Token:", classes="port-label")
+                yield Input(
+                    value=cfg.custom_admin_token or "",
+                    placeholder="auto-generate if blank",
+                    password=True,
+                    id="input-admin-token",
+                )
 
             yield Checkbox(
                 "Configure Tailscale Serve HTTPS remote access (:443 -> Web UI, :8443 -> Router) [Space]",

@@ -243,12 +243,12 @@ def test_priv_helper_enforces_root_psu_cap_policy(tmp_path: Path) -> None:
     # Other GPU is at 350W, requesting 250W -> 600W > 550W PSU cap MUST fail!
     with pytest.raises(ValueError, match="root PSU cap"):
         helper_mod.apply_power_limit(
-            "0000:09:00.0", 250, policy_path=policy, nvml_module=fake_nvml
+            "0000:09:00.0", 250, policy_path=policy, nvml_module=fake_nvml, check_ownership=False
         )
     assert fake_nvml.limits["0000:09:00.0"] == 350_000
 
     # Lowering GPU0 to 200W -> 200 + 350 = 550W <= 550W PSU cap MUST succeed!
     helper_mod.apply_power_limit(
-        "0000:09:00.0", 200, policy_path=policy, nvml_module=fake_nvml
+        "0000:09:00.0", 200, policy_path=policy, nvml_module=fake_nvml, check_ownership=False
     )
     assert fake_nvml.limits["0000:09:00.0"] == 200_000

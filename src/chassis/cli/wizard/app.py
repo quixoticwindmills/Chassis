@@ -183,10 +183,16 @@ def run_plain_wizard(
     cfg: WizardConfig,
     *,
     nvml_backend: Any | None = None,
+    provision_local: bool | None = None,
 ) -> tuple[WizardApplySummary, str]:
     """Deterministic plain-text setup flow (auto-used on NO_COLOR or non-TTY pipes)."""
     hw = probe_hardware(nvml_backend=nvml_backend)
-    summary = apply_wizard_config_sync(cfg, hardware=hw, nvml_backend=nvml_backend)
+    summary = apply_wizard_config_sync(
+        cfg,
+        hardware=hw,
+        nvml_backend=nvml_backend,
+        provision_local=provision_local,
+    )
 
     lines: list[str] = [
         "=== Chassis Setup (Plain Mode) ===",
@@ -229,9 +235,14 @@ def run_non_interactive_wizard(
     *,
     chassis_home: Path | None = None,
     nvml_backend: Any | None = None,
+    provision_local: bool | None = None,
 ) -> WizardApplySummary:
     """Headless `--non-interactive --config <yaml>` setup entrypoint for automation & coding agents."""
     cfg = load_wizard_config_yaml(config_path) if config_path is not None else WizardConfig()
     if chassis_home is not None:
         cfg.chassis_home = str(chassis_home)
-    return apply_wizard_config_sync(cfg, nvml_backend=nvml_backend)
+    return apply_wizard_config_sync(
+        cfg,
+        nvml_backend=nvml_backend,
+        provision_local=provision_local,
+    )

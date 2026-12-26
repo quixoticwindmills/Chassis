@@ -3,13 +3,12 @@
 from __future__ import annotations
 
 import hashlib
-import re
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
@@ -21,50 +20,20 @@ from chassis.core.models import (
     ModelFamilyRecord,
     SettingsConfig,
 )
-from chassis.daemon.security import require_scope
+from chassis.daemon.security import require_admin, require_scope_dep
 from chassis.hardware.power import PowerControlError
+from chassis.library.artifacts import infer_family_name, slugify_family_name
 
 router = APIRouter(prefix="/api/v1", tags=["system"])
 
 
 def _slugify_family_name(name: str) -> str:
-    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
-    return slug or "model-family"
+    return slugify_family_name(name)
 
 
 def _infer_family_name(artifact: ModelArtifact) -> str:
-    """Derive a clean human-readable ModelFamily name from artifact metadata, arch, or filename."""
-    base = artifact.metadata.get("base_model") or artifact.metadata.get("general.name")
-    raw_name = base.strip().split("/")[-1] if isinstance(base, str) and base.strip() else artifact.name
-
-    # Strip file extensions, shard suffixes, and trailing quantization tags (including Unsloth UD-* quants)
-    stem = re.sub(r"\.(gguf|basalt|ninfer)$", "", raw_name, flags=re.IGNORECASE)
-    stem = re.sub(r"-\d{5}-of-\d{5}$", "", stem, flags=re.IGNORECASE)
-    cleaned = re.sub(
-        r"[-_](?:(?:ud[-_])?(?:i?q\d(?:_[0-9a-z]+)*|f16|bf16|fp8|nvfp4|mxfp4|exl3(?:[-_][0-9.]+bpw)?|int[48]|tq[12]_0)|gguf)$",
-        "",
-        stem,
-        flags=re.IGNORECASE,
-    )
-    cleaned = re.sub(r"[-_]gguf$", "", cleaned, flags=re.IGNORECASE)
-    lower = cleaned.lower()
-    arch = (artifact.arch or "").lower()
-
-    # Canonical family normalization for NemoChonk (Mistral 5) and Muse Glimmer (Meta)
-    if arch == "nemochonk" or "nemochonk" in lower:
-        if "flash" in lower or "422b" in lower:
-            return "NemoChonk Flash 422B-A24B"
-        if "nano" in lower or "95b" in lower:
-            return "NemoChonk Nano 95B-A7B"
-        return "NemoChonk"
-    if arch in {"muse-glimmer", "muse-spark"} or "muse-glimmer" in lower or "muse_glimmer" in lower or "glimmer" in lower:
-        if "1.5" in lower:
-            return "Muse Glimmer 1.5 30B"
-        if "spark" in lower or arch == "muse-spark":
-            return "Muse Spark"
-        return "Muse Glimmer 30B"
-
-    return cleaned.replace("_", " ").strip() or stem
+    """Derive a clean human-readable ModelFamily name using the shared canonical normalizer."""
+    return infer_family_name(artifact)
 
 
 def resolve_families_with_artifacts(
@@ -187,26 +156,30 @@ class CompanionAttachRequest(BaseModel):
     set_as_default_mmproj: bool = True
 
 
-@router.get("/settings")
+@router.get("/settings", dependencies=[Depends(require_admin)])
 async def get_settings(request: Request) -> dict[str, Any]:
     state = request.app.state.chassis
     return state.config_store.load_settings().model_dump(mode="json")
 
 
-@router.put("/settings")
+@router.put("/settings", dependencies=[Depends(require_admin)])
 async def update_settings(body: SettingsConfig, request: Request) -> dict[str, Any]:
     if request.scope.get("chassis_auth_scopes") is not None:
         raise HTTPException(status_code=403, detail="Plugins cannot modify global settings")
     state = request.app.state.chassis
-    if "selected_engines" not in body.model_fields_set or "pending_downloads" not in body.model_fields_set:
-        existing = state.config_store.load_settings()
-        updates: dict[str, Any] = {}
-        if "selected_engines" not in body.model_fields_set:
-            updates["selected_engines"] = existing.selected_engines
-        if "pending_downloads" not in body.model_fields_set:
-            updates["pending_downloads"] = existing.pending_downloads
-        body = body.model_copy(update=updates)
+    existing = state.config_store.load_settings()
+    updates: dict[str, Any] = {
+        # Never allow HTTP callers to toggle local-admin python hooks
+        "allow_engine_python_hooks": existing.allow_engine_python_hooks,
+    }
+    if "selected_engines" not in body.model_fields_set:
+        updates["selected_engines"] = existing.selected_engines
+    if "pending_downloads" not in body.model_fields_set:
+        updates["pending_downloads"] = existing.pending_downloads
+    body = body.model_copy(update=updates)
     state.config_store.save_settings(body)
+    # Hot-reload live subsystems immediately in-place (no daemon restart required)
+    state.apply_settings_change(existing, body)
     await state.audit_repo.record(
         category="router",
         actor=request.scope.get("chassis_auth_actor", "user"),
@@ -222,7 +195,7 @@ async def update_settings(body: SettingsConfig, request: Request) -> dict[str, A
     return body.model_dump(mode="json")
 
 
-@router.get("/audit")
+@router.get("/audit", dependencies=[Depends(require_admin)])
 async def list_audit_events(
     request: Request,
     category: str | None = None,
@@ -234,7 +207,7 @@ async def list_audit_events(
     return {"events": events}
 
 
-@router.get("/system/status")
+@router.get("/system/status", dependencies=[Depends(require_admin)])
 async def get_system_status(request: Request) -> dict[str, Any]:
     state = request.app.state.chassis
     settings = state.config_store.load_settings()
@@ -248,9 +221,11 @@ async def get_system_status(request: Request) -> dict[str, Any]:
     }
 
 
-@router.post("/power/profiles/{profile_id}/activate")
+@router.post(
+    "/power/profiles/{profile_id}/activate",
+    dependencies=[Depends(require_scope_dep("power:write"))],
+)
 async def activate_power_profile(profile_id: str, request: Request) -> dict[str, Any]:
-    require_scope(request, "power:write")
     state = request.app.state.chassis
     settings = state.config_store.load_settings()
     profile = next((p for p in settings.power_profiles if p.id == profile_id), None)
@@ -259,17 +234,16 @@ async def activate_power_profile(profile_id: str, request: Request) -> dict[str,
 
     applied: list[dict[str, Any]] = []
     if profile.limits_w and settings.power_enabled and state.power_controller.enabled:
-        for pci_id, watts in profile.limits_w.items():
-            try:
-                res = await state.power_controller.set_power_limit(
-                    state.hardware,
-                    pci_id,
-                    watts,
-                    psu_cap_w=settings.power_psu_cap_w,
-                )
-                applied.append(asdict(res))
-            except PowerControlError as exc:
-                raise HTTPException(status_code=400, detail=str(exc)) from exc
+        try:
+            results = await state.power_controller.apply_power_limits(
+                state.hardware,
+                profile.limits_w,
+                psu_cap_w=settings.power_psu_cap_w,
+                record_recovery=False,
+            )
+            applied = [asdict(res) for res in results.values()]
+        except PowerControlError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     settings.active_power_profile = profile_id
     state.config_store.save_settings(settings)
@@ -286,7 +260,7 @@ async def activate_power_profile(profile_id: str, request: Request) -> dict[str,
     }
 
 
-@router.get("/families")
+@router.get("/families", dependencies=[Depends(require_admin)])
 async def list_model_families(request: Request) -> dict[str, Any]:
     state = request.app.state.chassis
     saved = state.config_store.load_model_families()
@@ -294,7 +268,7 @@ async def list_model_families(request: Request) -> dict[str, Any]:
     return {"families": resolve_families_with_artifacts(saved, artifacts)}
 
 
-@router.put("/families")
+@router.put("/families", dependencies=[Depends(require_admin)])
 async def save_model_families(body: ModelFamiliesConfig, request: Request) -> dict[str, Any]:
     state = request.app.state.chassis
     state.config_store.save_model_families(body)
@@ -302,7 +276,7 @@ async def save_model_families(body: ModelFamiliesConfig, request: Request) -> di
     return {"families": resolve_families_with_artifacts(body, artifacts)}
 
 
-@router.post("/families/{family_id}/assign")
+@router.post("/families/{family_id}/assign", dependencies=[Depends(require_admin)])
 async def assign_artifact_to_family(
     family_id: str,
     body: FamilyAssignRequest,
@@ -341,14 +315,18 @@ async def assign_artifact_to_family(
     return {"families": resolve_families_with_artifacts(saved, artifacts)}
 
 
-@router.get("/artifacts/media")
+@router.get("/artifacts/media", dependencies=[Depends(require_admin)])
 async def list_discovered_media_companions(request: Request) -> dict[str, Any]:
     """List standalone mmproj, vision, audio, media, and drafter files discovered across model roots."""
     state = request.app.state.chassis
     return {"media": state.artifact_registry.scan_media_companions()}
 
 
-@router.post("/families/{family_id}/companions", status_code=201)
+@router.post(
+    "/families/{family_id}/companions",
+    status_code=201,
+    dependencies=[Depends(require_admin)],
+)
 async def attach_family_companion(
     family_id: str,
     body: CompanionAttachRequest,
@@ -401,7 +379,10 @@ async def attach_family_companion(
     return {"families": resolve_families_with_artifacts(saved, artifacts), "companion": asset.model_dump(mode="json")}
 
 
-@router.delete("/families/{family_id}/companions/{asset_id}")
+@router.delete(
+    "/families/{family_id}/companions/{asset_id}",
+    dependencies=[Depends(require_admin)],
+)
 async def detach_family_companion(
     family_id: str,
     asset_id: str,
@@ -424,14 +405,12 @@ async def detach_family_companion(
     return {"families": resolve_families_with_artifacts(saved, artifacts), "deleted": True}
 
 
-@router.get("/router/logs/stream")
+@router.get("/router/logs/stream", dependencies=[Depends(require_admin)])
 async def stream_router_logs(request: Request) -> StreamingResponse:
     """Stream live llama-swap `/logs/stream` output (with graceful fallback to local log tail)."""
     state = request.app.state.chassis
     base_url = state.router_client.base_url.rstrip("/")
-    headers: dict[str, str] = {}
-    if state.router_client.api_key:
-        headers["Authorization"] = f"Bearer {state.router_client.api_key}"
+    headers = state.router_client._headers()
 
     async def _gen():
         try:

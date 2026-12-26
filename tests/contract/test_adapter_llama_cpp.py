@@ -19,8 +19,7 @@ from chassis.core.models import (
     SlotRuntime,
 )
 from chassis.engines.base import EngineAdapter
-from chassis.engines.llama_cpp import LlamaCppAdapter, LlamaCppCustomAdapter, LlamAmpereAdapter
-from chassis.engines.registry import build_default_registry
+from chassis.engines.registry import build_registry
 from chassis.library.artifacts import inspect_gguf_artifact, parse_gguf_header
 from tests.fakes.gguf_builder import write_synthetic_gguf
 
@@ -93,15 +92,15 @@ def test_gguf_header_parser_extracts_arch_kv_and_moe_fields(tmp_path: Path) -> N
 
 
 @pytest.mark.parametrize(
-    "adapter_cls",
-    [LlamaCppAdapter, LlamAmpereAdapter, LlamaCppCustomAdapter],
+    "component_id",
+    ["llama.cpp:baseline", "llama.cpp:llamAmpere", "llama.cpp:custom"],
 )
 @pytest.mark.asyncio
 async def test_llama_cpp_adapters_satisfy_contract(
     tmp_path: Path,
-    adapter_cls: type[LlamaCppAdapter],
+    component_id: str,
 ) -> None:
-    adapter = adapter_cls()
+    adapter = build_registry().get(component_id)
     assert isinstance(adapter, EngineAdapter)
     assert "openai" in adapter.protocols
     assert "anthropic" in adapter.protocols
@@ -187,7 +186,7 @@ async def test_llama_cpp_adapters_satisfy_contract(
 
 
 def test_llamampere_hardware_predicate_and_specific_flags(tmp_path: Path) -> None:
-    registry = build_default_registry()
+    registry = build_registry()
     hw_ampere = _hw([_gpu(0, 8, 6, "0000:09:00.0", "GPU-3090")], p2p_ready=False)
     hw_blackwell = _hw([_gpu(0, 12, 0, "0000:01:00.0", "GPU-5090")], p2p_ready=False)
 
@@ -249,7 +248,7 @@ def test_llamampere_v0924_flags_and_nemochonk_muse_glimmer_families(tmp_path: Pa
     assert kv_bits_for_quant("sjkvarn4") == 4.3
 
     hw_ampere = _hw([_gpu(0, 8, 6, "0000:09:00.0", "GPU-3090")])
-    adapter = LlamAmpereAdapter()
+    adapter = build_registry().get("llama.cpp:llamAmpere")
 
     # 2. NemoChonk (Mistral 5): 80-layer hybrid GDP linear-attention (>64 scalar array) + UD-Q4_K_XL quant
     nemo_dir = tmp_path / "nemochonk"
@@ -351,7 +350,8 @@ def test_llamampere_v0924_flags_and_nemochonk_muse_glimmer_families(tmp_path: Pa
         n_ctx=131072,
         kv_quant=KvQuant(k="q8_0", v="q8_0"),
     )
-    full_attn_clone = glimmer_art.model_copy(update={"arch": "llama"})
+    full_attn_meta = {k: v for k, v in glimmer_art.metadata.items() if k != "effective_kv_ratio"}
+    full_attn_clone = glimmer_art.model_copy(update={"arch": "llama", "metadata": full_attn_meta})
     est_full = estimate_memory_footprint(
         artifact=full_attn_clone,
         n_ctx=131072,
@@ -362,7 +362,7 @@ def test_llamampere_v0924_flags_and_nemochonk_muse_glimmer_families(tmp_path: Pa
 
 def test_llamampere_v093_flags_and_quality_shortcuts(tmp_path: Path) -> None:
     hw_ampere = _hw([_gpu(0, 8, 6, "0000:09:00.0", "GPU-3090")])
-    adapter = LlamAmpereAdapter()
+    adapter = build_registry().get("llama.cpp:llamAmpere")
     gguf = write_synthetic_gguf(tmp_path / "glimmer.gguf", {"general.architecture": "muse-glimmer"})
     art = inspect_gguf_artifact(gguf, compute_sha256=False)
 

@@ -153,16 +153,21 @@ export interface SettingsConfig {
   vram_drift_threshold_pct: number;
 }
 
+export type ArtifactFormat = string;
+
 export interface ModelArtifact {
   artifact_id: string;
   name: string;
   path: string;
   root_id: string | null;
-  format: "gguf" | "basalt" | "ninfer" | "strata" | "exl3" | "safetensors";
+  format: ArtifactFormat;
   size_bytes: number;
   sha256: string;
   arch: string | null;
   quant: string | null;
+  quant_scheme?: string | null;
+  quant_bits?: number | null;
+  quant_meta?: Record<string, unknown>;
   n_layer: number | null;
   n_head_kv: number | null;
   head_dim: number | null;
@@ -260,6 +265,8 @@ export interface SlotConfig {
     chat_template_id: string | null;
     enable_vision: boolean;
     mmproj_path: string | null;
+    enable_drafter?: boolean;
+    drafter_path?: string | null;
     quality_shortcuts: string[];
     strip_params: string[];
     loaded_loras: { id: number; lora_id: string; default_scale: number }[];
@@ -302,11 +309,141 @@ export interface RouterStatus {
   pending_staged: boolean;
 }
 
+export interface EngineAcceptRule {
+  format: string;
+  detect?: {
+    extensions?: string[];
+    directory_markers?: string[];
+    required_files?: string[];
+    config_json_markers?: Record<string, unknown>;
+    [key: string]: unknown;
+  };
+  quants_allow?: string[] | null;
+  quants_deny?: string[];
+  min_sm_by_quant?: Record<string, [number, number]>;
+  quant_schemes?: string[];
+  [key: string]: unknown;
+}
+
+export interface EngineMemorySpec {
+  kv_default: string;
+  kv_aliases: Record<string, string>;
+  kv_bits_per_element: Record<string, number>;
+  supports_asymmetric_kv: boolean;
+  offload_strategies: string[];
+}
+
+export interface EngineTuningKnob {
+  name: string;
+  tier?: "quick" | "reasonable" | "exhaustive" | string;
+  flag?: string[];
+  flag_true?: string[];
+  flag_false?: string[];
+  override_key?: string | null;
+  env_key?: string | null;
+  applies_to?: string | null;
+  values?: unknown[];
+  default?: unknown;
+  quality_shortcut_when_not?: unknown[];
+  min_sm?: Record<string, [number, number]>;
+  [key: string]: unknown;
+}
+
+export interface EngineSummary {
+  id: string;
+  component: string;
+  family: string;
+  variant: string;
+  display_name: string;
+  description: string;
+  tier: "core" | "specialized" | "user" | string;
+  extends: string | null;
+  default_on_match: boolean;
+  priority: number;
+  supported_formats: string[];
+  accepts: EngineAcceptRule[];
+  protocols: string[];
+  check_endpoint: string;
+  startup_timeout_s: number;
+  exclusive_gpu_pool_default?: boolean;
+  lora_capability: string;
+  lora_routing_mode: string;
+  hardware: Record<string, unknown>;
+  runtime_prereqs: Record<string, unknown>;
+  memory: EngineMemorySpec;
+  tuning_knobs: EngineTuningKnob[];
+  matches_hardware: boolean;
+  prereq_warnings: string[];
+  installed: boolean;
+  active_version: string | null;
+  local_binary: string | null;
+  sources: string[];
+  repo?: string;
+  github_url?: string;
+  releases_url?: string;
+}
+
+export interface PoolCompatibility {
+  pool: string;
+  gpu_name: string;
+  sm_arch: string;
+  status: "optimal" | "compatible" | "missing_prereqs" | "incompatible";
+  reasons: string[];
+}
+
+export interface CompatibilityResult {
+  engine_id: string;
+  status: "optimal" | "compatible" | "missing_prereqs" | "incompatible";
+  rank_score: number;
+  reasons: string[];
+  prereq_warnings: string[];
+  per_pool: Record<string, PoolCompatibility>;
+  recommended_flags: string[];
+}
+
+export interface DownloadJob {
+  job_id: string;
+  repo_id: string;
+  filename?: string | null;
+  family_slug?: string | null;
+  variant_slug?: string | null;
+  status: "queued" | "downloading" | "completed" | "failed" | "cancelled" | string;
+  bytes_downloaded: number;
+  total_bytes: number;
+  dest_dir?: string | null;
+  error?: string | null;
+  files?: {
+    path: string;
+    size_bytes: number;
+    downloaded_bytes: number;
+    status: string;
+    dest_path?: string | null;
+  }[];
+  created_at?: string;
+  finished_at?: string | null;
+}
+
+export interface VramDriftAlert {
+  slot_id?: string;
+  gpu_uuid?: string;
+  pool?: string;
+  expected_mib?: number;
+  observed_mib?: number;
+  delta_pct?: number;
+  [key: string]: unknown;
+}
+
+export interface EnginesListPayload {
+  engines: EngineSummary[];
+  router_meta?: { repo: string; github_url: string; releases_url: string };
+  default_for_hardware: string[];
+}
+
 export interface AdapterMeta {
   component: string;
   family: string;
   variant: string;
-  supported_formats?: ModelArtifact["format"][];
+  supported_formats?: ArtifactFormat[];
   protocols: string[];
   lora_capability: string;
   matches_hardware: boolean;
@@ -382,6 +519,7 @@ export interface PluginDescriptor {
   tab_label: string;
   icon: string;
   route: string;
+  iframe_src?: string | null;
   mount_mode: "proxy_first_party" | "sandboxed_iframe";
   permissions: string[];
 }
@@ -419,7 +557,7 @@ export interface SystemStatus {
     gpus_removed?: string[];
     pci_bus_shifts?: Record<string, [string, string]>;
     p2p_changed?: [boolean, boolean] | null;
-    affected_slots?: Record<string, string[]>;
+    affected_slots?: Record<string, string[]> | string[];
   } | null;
   boot_recovery: {
     was_dirty: boolean;

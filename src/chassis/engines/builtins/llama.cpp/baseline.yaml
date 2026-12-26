@@ -1,0 +1,159 @@
+schema_version: 1
+id: "llama.cpp:baseline"
+tier: "core"
+default_on_match: true
+priority: 50
+display_name: "llama.cpp"
+description: "Universal GGUF inference server"
+
+hardware:
+  os: ["linux", "windows"]
+  gpu_vendor: "nvidia"
+  allow_cpu_only: true
+  sm_min: null
+  sm_in: null
+
+runtime_prereqs:
+  cuda_min: null
+  required_libs: []
+  required_cpu_simd: []
+
+provisioning:
+  repo: "ggml-org/llama.cpp"
+  binary_names: ["llama-server", "llama-server.exe"]
+  binary_relpath:
+    linux: "llama-server"
+    windows: "llama-server.exe"
+  strategies:
+    - method: "github_release"
+      asset_patterns:
+        linux-cuda: "*ubuntu*cuda*.tar.gz"
+        windows-cuda: "*win-cuda*.zip"
+    - method: "git_cmake"
+      cmake_target: "llama-server"
+      cmake_args: ["-DGGML_CUDA=ON", "-DLLAMA_BUILD_SERVER=ON"]
+      stage_dir: "build/bin"
+
+accepts:
+  - format: "gguf"
+    detect:
+      extensions: [".gguf"]
+    quants_deny: ["IQ4_KS_R4", "IQ2_K_R4", "IQ3_KS", "IQ2_KS", "IQ1_KT"]
+    companions:
+      mmproj: { formats: ["gguf"], flag: "--mmproj", when: "slot.runtime.enable_vision" }
+      drafter: { formats: ["gguf"], flag: "-md", when: "slot.runtime.enable_drafter" }
+      lora: { formats: ["gguf"], capability: "per_request" }
+      template: { formats: ["jinja"], flag: "--chat-template-file" }
+
+serving:
+  protocols: ["openai", "anthropic"]
+  check_endpoint: "/health"
+  startup_timeout_s: 30
+  upstream_model_name: null
+  requires_integer_cuda_mask: false
+  lora_capability: "per_request"
+  lora_routing_mode: "llama_cpp_id"
+
+launch:
+  runtime: "binary"
+  config_file: null
+  base_args:
+    - "--host"
+    - "127.0.0.1"
+    - "--port"
+    - "{{port}}"
+    - "-m"
+    - "{{artifact.path}}"
+    - "--jinja"
+  flag_map:
+    n_ctx: ["-c", "{{slot.runtime.n_ctx}}"]
+    parallel: ["--parallel", "{{slot.runtime.parallel}}"]
+    kv_quant_k: ["-ctk", "{{kv.k}}"]
+    kv_quant_v: ["-ctv", "{{kv.v}}"]
+    lora_init: ["--lora-init-without-apply"]
+    lora_item: ["--lora", "{{lora.path}}"]
+  sampler_flags:
+    temperature: "--temp"
+    top_p: "--top-p"
+    top_k: "--top-k"
+    min_p: "--min-p"
+    repeat_penalty: "--repeat-penalty"
+    presence_penalty: "--presence-penalty"
+    frequency_penalty: "--frequency-penalty"
+    seed: "--seed"
+  reasoning_map:
+    "off": ["--reasoning-budget", "0"]
+    low: ["--reasoning", "on", "--reasoning-effort", "low"]
+    medium: ["--reasoning", "on", "--reasoning-effort", "medium"]
+    high: ["--reasoning", "on", "--reasoning-effort", "high"]
+    conflict_flags: ["--reasoning", "--reasoning-budget", "--reasoning-effort", "--reasoning-format"]
+  override_map:
+    n_cpu_moe: { flag: "--n-cpu-moe", type: "int", when: "offload == 'moe_ram_offload'" }
+    override_tensor: { flag: "-ot", mode: "repeat", when: "offload == 'moe_ram_offload'" }
+  p2p_disabled:
+    env:
+      NCCL_P2P_DISABLE: "1"
+      GGML_CUDA_DISABLE_P2P: "1"
+    args: []
+  env: {}
+
+memory:
+  kv_default: "q8_0"
+  kv_aliases:
+    fp16: "f16"
+    fp32: "f32"
+    int8: "q8_0"
+  kv_bits_per_element:
+    f32: 32.0
+    f16: 16.0
+    bf16: 16.0
+    q8_0: 8.5
+    q6_k: 6.6
+    turbo6: 6.2
+    tq6: 6.2
+    q5_1: 5.8
+    q5_0: 5.5
+    turbo5: 5.2
+    tq5: 5.2
+    q4_1: 4.8
+    q4_0: 4.5
+    iq4_nl: 4.5
+    turbo4: 4.2
+    tq4: 4.2
+    turbo3: 3.2
+    tq3: 3.2
+    turbo2: 2.2
+    tq2: 2.2
+  supports_asymmetric_kv: true
+  offload_strategies: ["vram_only", "moe_ram_offload"]
+
+quality_shortcut_rules:
+  - id: "aggressive_kv"
+    when_kv_in: ["q4_0", "q4_1", "iq4_nl", "turbo2", "turbo3", "tq2", "tq3", "sjkvarn2"]
+    tag: "kv_quant:{{kv.k}}/{{kv.v}}"
+
+tuning_knobs:
+  - name: "flash_attn"
+    tier: "quick"
+    flag: ["--flash-attn", "{{value}}"]
+    values: ["on", "off"]
+    default: "on"
+  - name: "ubatch_size"
+    tier: "reasonable"
+    flag: ["-ub", "{{value}}"]
+    values: [512, 1024, 2048]
+    default: 512
+  - name: "kv_quant"
+    tier: "quick"
+    applies_to: "runtime.kv_quant"
+    values: ["f16", "q8_0", "q4_0"]
+    quality_shortcut_when_not: ["f16", "bf16"]
+
+diagnostics:
+  help_args: ["--help"]
+  required_help_flags: ["--port"]
+  doctor_commands: []
+  timings_paths:
+    prefill_tps: ["timings.prompt_per_second"]
+    decode_tps: ["timings.predicted_per_second"]
+    prompt_eval_ms: ["timings.prompt_ms"]

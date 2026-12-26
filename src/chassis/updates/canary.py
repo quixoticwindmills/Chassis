@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import shlex
 import shutil
 import socket
 import subprocess
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -35,7 +37,11 @@ from chassis.core.workspace import Workspace
 from chassis.engines.base import EngineAdapter
 from chassis.router.client import RouterClient
 from chassis.router.compiler import compile_llama_swap_config
-from chassis.worker.supervisor import run_supervised_worker
+from chassis.worker.supervisor import (
+    WorkerSpecFile,
+    run_supervised_worker,
+    spawn_ephemeral_worker,
+)
 
 
 @dataclass
@@ -103,26 +109,56 @@ async def run_engine_canary(
             await router_client.pause_all()
             paused_router = True
 
-    worker_task = asyncio.create_task(
-        run_supervised_worker(
-            workspace=workspace,
+    if nvml_backend is None:
+        spec = WorkerSpecFile(
             slot=slot,
             artifact=artifact,
-            adapter=adapter,
-            binary_path=candidate_binary,
-            port=port,
-            hw=hw,
-            template_path=template_path,
-            lora_paths=lora_paths,
+            binary_path=str(candidate_binary),
+            template_path=str(template_path) if template_path else None,
+            lora_paths={str(k): str(v) for k, v in (lora_paths or {}).items()},
             prefer_systemd=prefer_systemd,
-            nvml_backend=nvml_backend,
-            external_stop_event=stop_event,
         )
-    )
+
+        async def _run_subproc_canary() -> None:
+            async with spawn_ephemeral_worker(
+                spec,
+                port=port,
+                chassis_home=workspace.root,
+            ) as proc:
+                stop_wait = asyncio.create_task(stop_event.wait())
+                proc_wait = asyncio.create_task(proc.wait())
+                try:
+                    await asyncio.wait(
+                        {stop_wait, proc_wait},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    stop_wait.cancel()
+                    proc_wait.cancel()
+
+        worker_task = asyncio.create_task(_run_subproc_canary())
+    else:
+        worker_task = asyncio.create_task(
+            run_supervised_worker(
+                workspace=workspace,
+                slot=slot,
+                artifact=artifact,
+                adapter=adapter,
+                binary_path=candidate_binary,
+                port=port,
+                hw=hw,
+                template_path=template_path,
+                lora_paths=lora_paths,
+                prefer_systemd=prefer_systemd,
+                nvml_backend=nvml_backend,
+                external_stop_event=stop_event,
+            )
+        )
 
     try:
         # 1. Health check
-        healthy = await _wait_http_ok(f"{base_url}{adapter.check_endpoint}", timeout_s=15.0)
+        startup_timeout = float(getattr(adapter, "startup_timeout_s", 30.0))
+        healthy = await _wait_http_ok(f"{base_url}{adapter.check_endpoint}", timeout_s=startup_timeout)
         checks.append(
             CanaryCheck(
                 name="health_endpoint",
@@ -134,30 +170,42 @@ async def run_engine_canary(
             return CanaryReport(target=f"{adapter.family}:{adapter.variant}", passed=False, checks=checks)
 
         # 2. OpenAI SSE streaming + quick throughput measurement
-        prompt = build_corpus_prompt(256, seed=101, nonce=uuid.uuid4().hex[:8])
-        sse_res = await measure_sse_completion(
-            base_url=base_url,
-            model=slot.slot_id,
-            prompt=prompt,
-            max_tokens=48,
-            estimated_prompt_tokens=256,
-            adapter=adapter,
-        )
-        openai_ok = sse_res.generated_tokens > 0 and bool(sse_res.output_text or sse_res.reasoning_text)
-        checks.append(
-            CanaryCheck(
-                name="openai_sse_stream",
-                passed=openai_ok,
-                detail=f"decode={sse_res.client_decode_tps} tok/s, ttft={sse_res.client_ttft_ms} ms",
+        request_model = adapter.upstream_model_name(slot, artifact) or slot.slot_id
+        sample_output = ""
+        try:
+            prompt = build_corpus_prompt(256, seed=101, nonce=uuid.uuid4().hex[:8])
+            sse_res = await measure_sse_completion(
+                base_url=base_url,
+                model=request_model,
+                prompt=prompt,
+                max_tokens=48,
+                estimated_prompt_tokens=256,
+                adapter=adapter,
             )
-        )
-        metrics["client_decode_tps"] = sse_res.client_decode_tps
-        metrics["client_effective_prefill_tps"] = sse_res.client_effective_prefill_tps
-        metrics["client_ttft_ms"] = sse_res.client_ttft_ms
+            sample_output = sse_res.output_text
+            openai_ok = sse_res.generated_tokens > 0 and bool(
+                sse_res.output_text or sse_res.reasoning_text
+            )
+            checks.append(
+                CanaryCheck(
+                    name="openai_sse_stream",
+                    passed=openai_ok,
+                    detail=f"decode={sse_res.client_decode_tps} tok/s, ttft={sse_res.client_ttft_ms} ms",
+                )
+            )
+            metrics["client_decode_tps"] = sse_res.client_decode_tps
+            metrics["client_effective_prefill_tps"] = sse_res.client_effective_prefill_tps
+            metrics["client_ttft_ms"] = sse_res.client_ttft_ms
 
-        if baseline_decode_tps and baseline_decode_tps > 0:
-            delta_pct = round(((sse_res.client_decode_tps - baseline_decode_tps) / baseline_decode_tps) * 100.0, 2)
-            metrics["decode_tps_delta_pct"] = delta_pct
+            if baseline_decode_tps and baseline_decode_tps > 0:
+                delta_pct = round(
+                    ((sse_res.client_decode_tps - baseline_decode_tps) / baseline_decode_tps)
+                    * 100.0,
+                    2,
+                )
+                metrics["decode_tps_delta_pct"] = delta_pct
+        except Exception as exc:
+            checks.append(CanaryCheck(name="openai_sse_stream", passed=False, detail=str(exc)))
 
         # 3. Anthropic `/v1/messages` SSE streaming (where adapter supports anthropic protocol)
         if "anthropic" in adapter.protocols:
@@ -165,68 +213,79 @@ async def run_engine_canary(
             anth_detail = ""
             try:
                 async with (
-                    httpx.AsyncClient(base_url=base_url, timeout=15.0) as client,
+                    httpx.AsyncClient(
+                        base_url=base_url,
+                        headers={"anthropic-version": "2023-06-01"},
+                        timeout=15.0,
+                    ) as client,
                     client.stream(
                         "POST",
                         "/v1/messages",
                         json={
-                            "model": slot.slot_id,
+                            "model": request_model,
                             "max_tokens": 16,
                             "stream": True,
                             "messages": [{"role": "user", "content": "Say ok"}],
                         },
                     ) as resp,
                 ):
-                        body_lines = [line async for line in resp.aiter_lines() if line.strip()]
-                        anth_ok = resp.status_code == 200 and any("data:" in ln for ln in body_lines)
-                        anth_detail = f"HTTP {resp.status_code}, frames={len(body_lines)}"
+                    body_lines = [line async for line in resp.aiter_lines() if line.strip()]
+                    anth_ok = resp.status_code == 200 and any("data:" in ln for ln in body_lines)
+                    anth_detail = f"HTTP {resp.status_code}, frames={len(body_lines)}"
             except Exception as exc:
                 anth_detail = str(exc)
             checks.append(CanaryCheck(name="anthropic_messages_sse", passed=anth_ok, detail=anth_detail))
 
         # 4. Prompt-cache warm + restore probe
-        fixed_prompt = build_corpus_prompt(256, seed=202, nonce="canary-cache")
-        await measure_sse_completion(
-            base_url=base_url,
-            model=slot.slot_id,
-            prompt=fixed_prompt,
-            max_tokens=16,
-            estimated_prompt_tokens=256,
-            adapter=adapter,
-        )
-        restore_res = await measure_sse_completion(
-            base_url=base_url,
-            model=slot.slot_id,
-            prompt=fixed_prompt,
-            max_tokens=16,
-            estimated_prompt_tokens=256,
-            adapter=adapter,
-        )
-        checks.append(
-            CanaryCheck(
-                name="prefix_cache_restore",
-                passed=restore_res.generated_tokens > 0,
-                detail=f"restore_ttft={restore_res.client_ttft_ms} ms",
+        try:
+            fixed_prompt = build_corpus_prompt(256, seed=202, nonce="canary-cache")
+            await measure_sse_completion(
+                base_url=base_url,
+                model=request_model,
+                prompt=fixed_prompt,
+                max_tokens=16,
+                estimated_prompt_tokens=256,
+                adapter=adapter,
             )
-        )
+            restore_res = await measure_sse_completion(
+                base_url=base_url,
+                model=request_model,
+                prompt=fixed_prompt,
+                max_tokens=16,
+                estimated_prompt_tokens=256,
+                adapter=adapter,
+            )
+            checks.append(
+                CanaryCheck(
+                    name="prefix_cache_restore",
+                    passed=restore_res.generated_tokens > 0,
+                    detail=f"restore_ttft={restore_res.client_ttft_ms} ms",
+                )
+            )
+        except Exception as exc:
+            checks.append(CanaryCheck(name="prefix_cache_restore", passed=False, detail=str(exc)))
 
         # 5. 1-second output-sanity gate
-        sanity = await run_sanity_gate(
-            base_url=base_url,
-            model=slot.slot_id,
-            sample_output=sse_res.output_text,
-        )
-        checks.append(
-            CanaryCheck(
-                name="output_sanity_gate",
-                passed=sanity.passed,
-                detail=f"json={sanity.json_ok}, factual={sanity.factual_ok}, rep={sanity.repetition_ok}",
+        try:
+            sanity = await run_sanity_gate(
+                base_url=base_url,
+                model=request_model,
+                sample_output=sample_output,
+                slot=slot,
             )
-        )
+            checks.append(
+                CanaryCheck(
+                    name="output_sanity_gate",
+                    passed=sanity.passed,
+                    detail=f"json={sanity.json_ok}, factual={sanity.factual_ok}, rep={sanity.repetition_ok}",
+                )
+            )
+        except Exception as exc:
+            checks.append(CanaryCheck(name="output_sanity_gate", passed=False, detail=str(exc)))
     finally:
         stop_event.set()
         with contextlib.suppress(Exception):
-            await asyncio.wait_for(worker_task, timeout=10.0)
+            await asyncio.wait_for(worker_task, timeout=20.0)
         if paused_router and router_client is not None:
             with contextlib.suppress(Exception):
                 await router_client.resume_all()
@@ -300,7 +359,44 @@ async def run_router_canary(
         roles=roles,
         auth_enabled=True,
     )
-    # Inject useModelName to verify upstream model rewriting contract
+    # Write a tiny embedded HTTP echo backend so real llama-swap can spawn and proxy to it end-to-end
+    echo_script = canary_dir / "canary_echo_backend.py"
+    echo_script.write_text(
+        (
+            "import json, sys\n"
+            "from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer\n"
+            "port = int(sys.argv[sys.argv.index('--port') + 1])\n"
+            "class H(BaseHTTPRequestHandler):\n"
+            "    def log_message(self, *a): pass\n"
+            "    def do_GET(self):\n"
+            "        body = b'{\"status\":\"ok\"}'\n"
+            "        self.send_response(200)\n"
+            "        self.send_header('Content-Type', 'application/json')\n"
+            "        self.send_header('Content-Length', str(len(body)))\n"
+            "        self.end_headers()\n"
+            "        self.wfile.write(body)\n"
+            "    def do_POST(self):\n"
+            "        n = int(self.headers.get('Content-Length', '0'))\n"
+            "        raw = self.rfile.read(n)\n"
+            "        try: payload = json.loads(raw.decode('utf-8'))\n"
+            "        except Exception: payload = {}\n"
+            "        resp = json.dumps({'id': 'canary-echo', 'rewritten_payload': payload, "
+            "'choices': [{'index': 0, 'message': {'role': 'assistant', 'content': 'ok'}}]}).encode('utf-8')\n"
+            "        self.send_response(200)\n"
+            "        self.send_header('Content-Type', 'application/json')\n"
+            "        self.send_header('Content-Length', str(len(resp)))\n"
+            "        self.end_headers()\n"
+            "        self.wfile.write(resp)\n"
+            "ThreadingHTTPServer.allow_reuse_address = True\n"
+            "ThreadingHTTPServer(('127.0.0.1', port), H).serve_forever()\n"
+        ),
+        encoding="utf-8",
+    )
+    # Inject embedded echo cmd + useModelName to verify upstream model rewriting contract
+    compiled.config["models"]["canary-slot"]["cmd"] = (
+        f"{shlex.quote(sys.executable)} {shlex.quote(str(echo_script))} --port ${{PORT}}"
+    )
+    compiled.config["models"]["canary-slot"]["checkEndpoint"] = "/health"
     compiled.config["models"]["canary-slot"]["useModelName"] = "upstream-canary-name"
     import yaml
 

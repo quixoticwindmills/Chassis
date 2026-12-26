@@ -3,7 +3,11 @@ import type {
   ChatTemplateRecord,
   CompanionAsset,
   CompanionKind,
+  CompatibilityResult,
   DiscoveredMediaFile,
+  DownloadJob,
+  EnginesListPayload,
+  EngineSummary,
   HardwareProfile,
   LoraRecord,
   MatrixRow,
@@ -56,7 +60,11 @@ export function onAuthRequired(listener: AuthRequiredListener): () => void {
   };
 }
 
-function authHeaders(extra?: HeadersInit): Record<string, string> {
+export function notifyAuthRequired(): void {
+  authRequiredListeners.forEach((fn) => fn());
+}
+
+export function authHeaders(extra?: HeadersInit): Record<string, string> {
   const headers: Record<string, string> = {};
   const token = getAdminToken();
   if (token) {
@@ -98,10 +106,11 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
 export const api = {
   getHardware: () => req<HardwareProfile>("/api/v1/hardware"),
   rescanHardware: () =>
-    req<{ hardware: HardwareProfile; drifted: boolean; affected_slots: string[] }>(
-      "/api/v1/hardware/rescan",
-      { method: "POST" },
-    ),
+    req<{
+      hardware: HardwareProfile;
+      drifted: boolean;
+      affected_slots: Record<string, string[]> | string[];
+    }>("/api/v1/hardware/rescan", { method: "POST" }),
   getSettings: () => req<SettingsConfig>("/api/v1/settings"),
   saveSettings: (s: SettingsConfig) =>
     req<SettingsConfig>("/api/v1/settings", { method: "PUT", body: JSON.stringify(s) }),
@@ -154,6 +163,24 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ slot_id: slotId ?? null }),
     }),
+  chatTest: (payload: {
+    model: string;
+    prompt?: string;
+    max_tokens?: number;
+    temperature?: number;
+  }) =>
+    req<{
+      choices?: { message?: { content?: string; reasoning_content?: string } }[];
+      [key: string]: unknown;
+    }>("/api/v1/router/chat-test", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  warmSlot: (slotId: string) =>
+    req<{ slot_id: string; warmed: boolean; status_code: number }>(
+      `/api/v1/router/slots/${encodeURIComponent(slotId)}/warm`,
+      { method: "POST" },
+    ),
 
   getArtifacts: () => req<{ artifacts: ModelArtifact[] }>("/api/v1/artifacts"),
   scanArtifacts: () =>
@@ -163,6 +190,11 @@ export const api = {
   addExternalRoot: (path: string) =>
     req<{ external_model_roots: string[] }>("/api/v1/artifacts/roots", {
       method: "POST",
+      body: JSON.stringify({ path }),
+    }),
+  removeExternalRoot: (path: string) =>
+    req<{ external_model_roots: string[] }>("/api/v1/artifacts/roots", {
+      method: "DELETE",
       body: JSON.stringify({ path }),
     }),
   getFamilies: () => req<{ families: ModelFamily[] }>("/api/v1/families"),
@@ -247,27 +279,127 @@ export const api = {
       body: JSON.stringify({ token }),
     }),
   searchHf: (q: string) =>
-    req<{ results: { id: string; downloads?: number; likes?: number }[] }>(
-      `/api/v1/hf/search?q=${encodeURIComponent(q)}`,
-    ),
+    req<{
+      results: {
+        repo_id: string;
+        downloads?: number;
+        likes?: number;
+        gated?: boolean;
+        tags?: string[];
+      }[];
+    }>(`/api/v1/hf/search?q=${encodeURIComponent(q)}`),
   getHfFiles: (owner: string, repo: string) =>
-    req<{ files: { path: string; size?: number }[] }>(
-      `/api/v1/hf/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/files`,
-    ),
-  downloadHf: (repo_id: string, filename: string) =>
-    req<{ status: string; path?: string }>("/api/v1/downloads/hf", {
+    req<{
+      repo_id?: string;
+      files: { path: string; size?: number; size_bytes?: number; sha256?: string | null }[];
+    }>(`/api/v1/hf/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/files`),
+  downloadHf: (
+    repo_id: string,
+    filename: string,
+    opts?: { family_slug?: string; variant_slug?: string; expected_sha256?: string },
+  ) =>
+    req<DownloadJob>("/api/v1/downloads/hf", {
       method: "POST",
-      body: JSON.stringify({ repo_id, filename }),
+      body: JSON.stringify({ repo_id, filename, ...opts }),
     }),
+  listDownloads: () => req<{ downloads: DownloadJob[] }>("/api/v1/downloads"),
+  deleteDownload: (jobId: string) =>
+    req<{ deleted: boolean; cancelled: boolean } & DownloadJob>(
+      `/api/v1/downloads/${encodeURIComponent(jobId)}`,
+      { method: "DELETE" },
+    ),
   getEgressEvents: async (): Promise<{ events: AuditEvent[] }> => {
     const data = await req<{ events?: AuditEvent[]; audit?: AuditEvent[] }>("/api/v1/egress/events");
     return { events: data.events ?? data.audit ?? [] };
   },
 
   getUpdates: () => req<UpdatesPayload>("/api/v1/updates"),
+  listEngines: () => req<EnginesListPayload>("/api/v1/engines"),
+  listEngineJobs: async (): Promise<{
+    jobs: {
+      job_id?: string;
+      id?: string;
+      engine_id?: string;
+      component?: string;
+      status: string;
+      progress?: number | null;
+      message?: string | null;
+      error?: string | null;
+      created_at?: string;
+      updated_at?: string;
+      finished_at?: string | null;
+    }[];
+  }> => {
+    const data = await req<
+      | {
+          job_id?: string;
+          id?: string;
+          engine_id?: string;
+          component?: string;
+          status: string;
+          progress?: number | null;
+          message?: string | null;
+          error?: string | null;
+          created_at?: string;
+          updated_at?: string;
+          finished_at?: string | null;
+        }[]
+      | {
+          jobs?: {
+            job_id?: string;
+            id?: string;
+            engine_id?: string;
+            component?: string;
+            status: string;
+            progress?: number | null;
+            message?: string | null;
+            error?: string | null;
+            created_at?: string;
+            updated_at?: string;
+            finished_at?: string | null;
+          }[];
+        }
+    >("/api/v1/engines/jobs");
+    return Array.isArray(data) ? { jobs: data } : { jobs: data.jobs ?? [] };
+  },
+  checkEngineCompatibility: (payload: {
+    artifact_id: string;
+    engine_ids?: string[];
+    target_pools?: string[];
+  }) =>
+    req<{
+      artifact_id: string;
+      format: string;
+      quant_scheme: string | null;
+      results: CompatibilityResult[];
+    }>("/api/v1/engines/compatibility", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  forkEngine: (
+    engineId: string,
+    payload: {
+      new_variant: string;
+      display_name?: string;
+      description?: string;
+      priority?: number;
+      repo?: string;
+    },
+  ) =>
+    req<{ id: string; path: string; engine: EngineSummary }>(
+      `/api/v1/engines/${encodeURIComponent(engineId)}/fork`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+  reloadEngines: () =>
+    req<{ reloaded: boolean; count: number; engines: string[] }>("/api/v1/engines/reload", {
+      method: "POST",
+    }),
   runEngineDoctor: (component: string) =>
-    req<{ component: string; ok: boolean; summary: string; checks: string[]; remediation?: string | null }>(
-      `/api/v1/updates/${encodeURIComponent(component)}/doctor`,
+    req<{ component: string; ok: boolean; healthy?: boolean; summary: string; checks: (string | Record<string, unknown>)[]; remediation?: string | null }>(
+      `/api/v1/engines/${encodeURIComponent(component)}/doctor`,
       { method: "POST" },
     ),
   assessUpdate: (
@@ -355,6 +487,7 @@ export const api = {
     kv_quant_k: string;
     kv_quant_v: string;
     offload_strategy: "vram_only" | "moe_ram_offload" | "tiered_ssd_offload";
+    engine_component?: string;
   }) =>
     req<MemorySimulation>("/api/v1/memory/simulate", {
       method: "POST",

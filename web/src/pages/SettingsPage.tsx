@@ -32,12 +32,18 @@ export function SettingsPage({
   onToast,
 }: SettingsPageProps) {
   const [draft, setDraft] = useState<SettingsConfig>(settings);
+  const [egressAllowlistDraft, setEgressAllowlistDraft] = useState(
+    settings.egress_allowlist.join("\n"),
+  );
   const [saving, setSaving] = useState(false);
   const [hfToken, setHfToken] = useState("");
   const [hfConfigured, setHfConfigured] = useState<boolean>(false);
+  const [newRootPath, setNewRootPath] = useState("");
+  const [rootBusy, setRootBusy] = useState(false);
 
   useEffect(() => {
     setDraft(settings);
+    setEgressAllowlistDraft(settings.egress_allowlist.join("\n"));
   }, [settings]);
 
   useEffect(() => {
@@ -49,10 +55,21 @@ export function SettingsPage({
 
   const gpus = hardware?.gpus ?? [];
 
+  const parseEgressAllowlist = (text: string): string[] =>
+    text
+      .split("\n")
+      .map((x) => x.trim())
+      .filter(Boolean);
+
   const handleSave = async () => {
     setSaving(true);
     try {
-      await onSaveSettings(draft);
+      const nextDraft: SettingsConfig = {
+        ...draft,
+        egress_allowlist: parseEgressAllowlist(egressAllowlistDraft),
+      };
+      setDraft(nextDraft);
+      await onSaveSettings(nextDraft);
       onToast("Settings saved");
     } catch (err) {
       onToast(`Save failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -93,11 +110,20 @@ export function SettingsPage({
     }));
   };
 
-  const updatePowerLimit = (profileIdx: number, pci: string, watts: number) => {
+  const updatePowerLimit = (profileIdx: number, pci: string, rawValue: string) => {
     setDraft((prev) => {
-      const next = prev.power_profiles.map((p, i) =>
-        i === profileIdx ? { ...p, limits_w: { ...p.limits_w, [pci]: watts } } : p,
-      );
+      const next = prev.power_profiles.map((p, i) => {
+        if (i !== profileIdx) return p;
+        const nextLimits = { ...p.limits_w };
+        const trimmed = rawValue.trim();
+        const parsed = Number(trimmed);
+        if (!trimmed || !Number.isFinite(parsed) || parsed <= 0) {
+          delete nextLimits[pci];
+        } else {
+          nextLimits[pci] = Math.round(parsed);
+        }
+        return { ...p, limits_w: nextLimits };
+      });
       return { ...prev, power_profiles: next };
     });
   };
@@ -122,6 +148,35 @@ export function SettingsPage({
       onToast("Saved HF_TOKEN into chmod 0600 secrets.env");
     } catch (err) {
       onToast(`Failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleAddExternalRoot = async () => {
+    const trimmed = newRootPath.trim();
+    if (!trimmed) return;
+    setRootBusy(true);
+    try {
+      const res = await api.addExternalRoot(trimmed);
+      setDraft((prev) => ({ ...prev, external_model_roots: res.external_model_roots }));
+      setNewRootPath("");
+      onToast(`Added model root: ${trimmed}`);
+    } catch (err) {
+      onToast(`Add root failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setRootBusy(false);
+    }
+  };
+
+  const handleRemoveExternalRoot = async (path: string) => {
+    setRootBusy(true);
+    try {
+      const res = await api.removeExternalRoot(path);
+      setDraft((prev) => ({ ...prev, external_model_roots: res.external_model_roots }));
+      onToast(`Removed model root: ${path}`);
+    } catch (err) {
+      onToast(`Remove root failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setRootBusy(false);
     }
   };
 
@@ -465,7 +520,7 @@ export function SettingsPage({
                             placeholder={`${Math.round(g.power_default_w ?? 300)}W`}
                             value={prof.limits_w[g.pci_bus_id] ?? ""}
                             onChange={(e) =>
-                              updatePowerLimit(pIdx, g.pci_bus_id, Number(e.target.value))
+                              updatePowerLimit(pIdx, g.pci_bus_id, e.target.value)
                             }
                             className="w-20 px-2 py-1 rounded ch-btn font-mono text-right"
                           />
@@ -490,6 +545,72 @@ export function SettingsPage({
           </p>
         </div>
 
+        {/* Daemon & Router Bind Host / Port */}
+        <div className="p-3.5 rounded-lg ch-surface space-y-3">
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <label className="space-y-1">
+              <span className="text-[var(--ch-muted)]">Daemon Bind Host</span>
+              <input
+                type="text"
+                value={draft.daemon_host}
+                onChange={(e) =>
+                  setDraft((prev) => ({ ...prev, daemon_host: e.target.value.trim() }))
+                }
+                placeholder="127.0.0.1"
+                className="w-full px-2.5 py-1.5 rounded-lg ch-btn font-mono"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-[var(--ch-muted)]">Daemon Port</span>
+              <input
+                type="number"
+                min={1}
+                max={65535}
+                value={draft.daemon_port}
+                onChange={(e) =>
+                  setDraft((prev) => ({
+                    ...prev,
+                    daemon_port: Math.max(1, Math.min(65535, Number(e.target.value) || 8420)),
+                  }))
+                }
+                className="w-full px-2.5 py-1.5 rounded-lg ch-btn font-mono"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-[var(--ch-muted)]">Router Bind Host</span>
+              <input
+                type="text"
+                value={draft.router_host}
+                onChange={(e) =>
+                  setDraft((prev) => ({ ...prev, router_host: e.target.value.trim() }))
+                }
+                placeholder="127.0.0.1"
+                className="w-full px-2.5 py-1.5 rounded-lg ch-btn font-mono"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-[var(--ch-muted)]">Router Port</span>
+              <input
+                type="number"
+                min={1}
+                max={65535}
+                value={draft.router_port}
+                onChange={(e) =>
+                  setDraft((prev) => ({
+                    ...prev,
+                    router_port: Math.max(1, Math.min(65535, Number(e.target.value) || 8080)),
+                  }))
+                }
+                className="w-full px-2.5 py-1.5 rounded-lg ch-btn font-mono"
+              />
+            </label>
+          </div>
+          <div className="flex items-center gap-2 text-[11px] text-[var(--ch-warn)]">
+            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+            <span>Restart daemon/router required to apply bind address or port changes.</span>
+          </div>
+        </div>
+
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div className="space-y-2.5">
             <label className="flex items-start gap-2.5 p-3 rounded-lg ch-surface cursor-pointer">
@@ -503,7 +624,8 @@ export function SettingsPage({
               <div>
                 <div className="font-semibold">Enable LAN Access (+ Bearer Auth)</div>
                 <div className="text-[var(--ch-muted)]">
-                  Requires Bearer keys in <code>config/auth.yaml</code> for non-loopback hosts.
+                  Requires <code>CHASSIS_ADMIN_TOKEN</code> in <code>secrets.env</code> for remote
+                  control-plane access (inference keys live in <code>config/auth.yaml</code>).
                 </div>
               </div>
             </label>
@@ -544,7 +666,7 @@ export function SettingsPage({
               </span>
             </div>
             <p className="text-[var(--ch-muted)]">
-              Unlocks gated repos and accelerated Xet transfers via EgressWatchdog.
+              Unlocks gated repos and authenticated downloads via EgressWatchdog.
             </p>
             <div className="flex gap-2">
               <input
@@ -566,7 +688,108 @@ export function SettingsPage({
         </div>
       </section>
 
-      {/* 5. Sandbox & EgressWatchdog */}
+      {/* 5. GPU Headroom & External Model Roots */}
+      <section className="ch-card rounded-xl p-5 space-y-4 text-xs">
+        <div>
+          <h2 className="font-semibold text-sm">GPU Headroom &amp; External Model Roots</h2>
+          <p className="text-[var(--ch-muted)] mt-0.5">
+            VRAM headroom reservations for placement planning and additional directories scanned for
+            model artifacts.
+          </p>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <label className="space-y-1 p-3 rounded-lg ch-surface">
+            <span className="text-[var(--ch-muted)]">Display GPU Headroom (MiB)</span>
+            <input
+              type="number"
+              min={0}
+              max={16384}
+              step={64}
+              value={draft.display_gpu_headroom_mib}
+              onChange={(e) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  display_gpu_headroom_mib: Math.max(0, Number(e.target.value) || 0),
+                }))
+              }
+              className="w-full px-2.5 py-1.5 rounded-lg ch-btn font-mono"
+            />
+          </label>
+          <label className="space-y-1 p-3 rounded-lg ch-surface">
+            <span className="text-[var(--ch-muted)]">Headless GPU Headroom (MiB)</span>
+            <input
+              type="number"
+              min={0}
+              max={16384}
+              step={64}
+              value={draft.headless_gpu_headroom_mib}
+              onChange={(e) =>
+                setDraft((prev) => ({
+                  ...prev,
+                  headless_gpu_headroom_mib: Math.max(0, Number(e.target.value) || 0),
+                }))
+              }
+              className="w-full px-2.5 py-1.5 rounded-lg ch-btn font-mono"
+            />
+          </label>
+        </div>
+
+        <div className="space-y-2.5 pt-2 border-t ch-divider">
+          <div className="font-medium text-[var(--ch-muted)]">External Model Roots</div>
+          <div className="flex gap-2">
+            <input
+              type="text"
+              value={newRootPath}
+              onChange={(e) => setNewRootPath(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  handleAddExternalRoot();
+                }
+              }}
+              placeholder="/mnt/models/gguf"
+              className="flex-1 px-2.5 py-1.5 rounded-lg ch-btn font-mono"
+            />
+            <button
+              type="button"
+              disabled={rootBusy || !newRootPath.trim()}
+              onClick={handleAddExternalRoot}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg ch-btn"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              Add Root
+            </button>
+          </div>
+          {draft.external_model_roots.length === 0 ? (
+            <div className="p-3 rounded-lg ch-surface text-[var(--ch-muted)]">
+              No external model roots configured.
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              {draft.external_model_roots.map((rootPath) => (
+                <div
+                  key={rootPath}
+                  className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg ch-surface"
+                >
+                  <span className="font-mono truncate">{rootPath}</span>
+                  <button
+                    type="button"
+                    disabled={rootBusy}
+                    onClick={() => handleRemoveExternalRoot(rootPath)}
+                    className="p-1.5 rounded ch-btn-ghost text-[var(--ch-err)] shrink-0"
+                    title={`Remove ${rootPath}`}
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* 6. Sandbox & EgressWatchdog */}
       <section className="ch-card rounded-xl p-5 space-y-4 text-xs">
         <div>
           <h2 className="font-semibold text-sm">Sandbox &amp; EgressWatchdog</h2>
@@ -603,14 +826,12 @@ export function SettingsPage({
               <span className="text-[var(--ch-muted)]">EgressWatchdog Allowed Domains</span>
               <textarea
                 rows={4}
-                value={draft.egress_allowlist.join("\n")}
-                onChange={(e) =>
+                value={egressAllowlistDraft}
+                onChange={(e) => setEgressAllowlistDraft(e.target.value)}
+                onBlur={() =>
                   setDraft((prev) => ({
                     ...prev,
-                    egress_allowlist: e.target.value
-                      .split("\n")
-                      .map((x) => x.trim())
-                      .filter(Boolean),
+                    egress_allowlist: parseEgressAllowlist(egressAllowlistDraft),
                   }))
                 }
                 className="w-full p-2.5 rounded-lg ch-btn font-mono"

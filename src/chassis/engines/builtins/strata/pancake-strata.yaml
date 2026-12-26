@@ -1,0 +1,12 @@
+schema_version: 1
+id: "strata:pancake-strata"
+extends: "strata:baseline"
+tier: "specialized"
+default_on_match: false
+priority: 45
+display_name: "pancake-strata"
+description: "Community Strata fork (pancake-strata)"
+
+provisioning:
+  repo: null
+  strategies: []

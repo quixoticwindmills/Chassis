@@ -1,0 +1,132 @@
+schema_version: 1
+id: "exllamav3:tabbyapi"
+tier: "specialized"
+default_on_match: false
+priority: 65
+display_name: "ExLlamaV3 (TabbyAPI)"
+description: "ExLlamaV3 via TabbyAPI in a confined uv virtualenv (EXL3 weights, 2-8 bit KV quant, PEFT LoRAs)"
+
+hardware:
+  os: ["linux", "windows"]
+  gpu_vendor: "nvidia"
+  allow_cpu_only: false
+  sm_min: "7.5"
+
+provisioning:
+  repo: "theroyallab/tabbyAPI"
+  binary_names: ["tabbyapi", "tabbyapi.py"]
+  binary_relpath:
+    linux: "bin/python"
+    windows: "Scripts/python.exe"
+  strategies:
+    - method: "uv_venv"
+      venv_name: "exllamav3-tabbyapi"
+      python_version: "3.12"
+      git_source_subdir: "src"
+      requirements_file: "requirements.txt"
+      egress_hosts:
+        - "pypi.org"
+        - "files.pythonhosted.org"
+        - "download.pytorch.org"
+        - "github.com"
+        - "release-assets.githubusercontent.com"
+
+accepts:
+  - format: "exl3"
+    detect:
+      dir_markers: ["config.json", "*.exl3"]
+    companions:
+      lora: { formats: ["peft"], capability: "stateful_exclusive" }
+      template: { formats: ["jinja"] }
+
+serving:
+  protocols: ["openai"]
+  check_endpoint: "/v1/models"
+  startup_timeout_s: 90
+  upstream_model_name: "{{artifact.name}}"
+  requires_integer_cuda_mask: false
+  lora_capability: "stateful_exclusive"
+  lora_routing_mode: "static_config"
+
+launch:
+  runtime: "python_script"
+  script_relpath: "src/main.py"
+  base_args:
+    - "--config"
+    - "{{config_file.path}}"
+    - "--host"
+    - "127.0.0.1"
+    - "--port"
+    - "{{port}}"
+  config_file:
+    filename: "config.yml"
+    format: "yaml"
+    omit_nulls: true
+    template:
+      network:
+        host: "127.0.0.1"
+        port: "{{port | int}}"
+        disable_auth: true
+      logging:
+        generation_logging: false
+      model:
+        model_dir: "{{artifact.parent}}"
+        model_name: "{{artifact.name_file}}"
+        max_seq_len: "{{slot.runtime.n_ctx | int}}"
+        cache_size: "{{slot.runtime.n_ctx | round_down_256}}"
+        cache_mode: "{{overrides.cache_mode | default(kv.k) | str}}"
+        prompt_template: "{{template.path}}"
+        vision: "{{true if mmproj else null}}"
+        mmproj_path: "{{mmproj}}"
+        enable_thinking: "{{false if reasoning == 'off' else (true if reasoning in ['low', 'medium', 'high'] else null)}}"
+        reasoning_effort: "{{reasoning if reasoning in ['low', 'medium', 'high'] else null}}"
+        cpu_moe_arena_mib: "{{overrides.cpu_moe_arena_mib | default(16384) | int if offload == 'moe_ram_offload' else null}}"
+        gpu_split: "{{overrides.gpu_split}}"
+        lora_dir: "{{lora.parent if lora else null}}"
+        loras: "{{[{'name': lora.name, 'scaling': lora.default_scale}] if lora else null}}"
+      exllamav3:
+        max_seq_len: "{{slot.runtime.n_ctx | int}}"
+        cache_size: "{{slot.runtime.n_ctx | round_down_256}}"
+        cache_mode: "{{overrides.cache_mode | default(kv.k) | str}}"
+      sampling: "{{sampler.non_null if sampler.non_null else null}}"
+  env:
+    TABBY_CONFIG: "{{config_file.path}}"
+  p2p_disabled:
+    env: { NCCL_P2P_DISABLE: "1" }
+  sandbox_env:
+    HF_HUB_OFFLINE: "1"
+    TRANSFORMERS_OFFLINE: "1"
+    CUDA_CACHE_PATH: "/tmp/nv_cache"
+    TORCH_EXTENSIONS_DIR: "/tmp/torch_ext"
+    TRITON_CACHE_DIR: "/tmp/triton"
+
+memory:
+  kv_default: "q8"
+  kv_aliases:
+    f16: "fp16"
+    fp16: "fp16"
+    q8_0: "q8"
+    int8: "q8"
+    q6_k: "q6"
+    q4_0: "q4"
+  kv_bits_per_element:
+    fp16: 16.0
+    q8: 8.5
+    q6: 6.6
+    q4: 4.5
+    "3bit": 3.2
+    "2bit": 2.2
+  supports_asymmetric_kv: false
+  offload_strategies: ["vram_only", "moe_ram_offload"]
+
+quality_shortcut_rules:
+  - id: "aggressive_kv"
+    when_kv_in: ["q4_0", "q4", "2bit", "3bit"]
+    tag: "kv_quant:{{kv.raw_k}}"
+
+diagnostics:
+  help_args: ["--help"]
+  timings_paths:
+    prefill_tps: ["timings.prompt_per_second"]
+    decode_tps: ["timings.predicted_per_second"]
+    prompt_eval_ms: ["timings.prompt_ms"]

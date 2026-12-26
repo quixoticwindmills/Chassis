@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import time
 import uuid
@@ -11,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
+from pydantic import ValidationError
 
 from chassis.core.models import (
     HardwareProfile,
@@ -20,7 +22,10 @@ from chassis.core.models import (
     SlotConfig,
     UpstreamLock,
 )
+from chassis.core.paths import safe_resolve_under
 from chassis.core.workspace import Workspace
+
+logger = logging.getLogger(__name__)
 
 _REPLACE_MAX_RETRIES = 6
 _REPLACE_BACKOFF_BASE_S = 0.02
@@ -95,6 +100,7 @@ class ConfigStore:
 
     def __init__(self, workspace: Workspace) -> None:
         self.workspace = workspace
+        self.corrupt_slots: dict[str, str] = {}
 
     # Hardware profile
     def load_hardware(self) -> HardwareProfile | None:
@@ -119,17 +125,25 @@ class ConfigStore:
     # Slots (config/slots.d/<slot_id>.yaml)
     def slot_path(self, slot_id: str) -> Path:
         safe_id = slot_id.strip()
-        if not safe_id or "/" in safe_id or "\\" in safe_id or ".." in safe_id:
+        if not safe_id or "/" in safe_id or "\\" in safe_id or ".." in safe_id or "\x00" in safe_id:
             raise ValueError(f"Invalid slot_id: {slot_id!r}")
-        return self.workspace.slots_dir / f"{safe_id}.yaml"
+        return safe_resolve_under(self.workspace.slots_dir, f"{safe_id}.yaml", allow_self=False)
 
     def list_slots(self) -> list[SlotConfig]:
+        self.corrupt_slots = {}
         slots_dir = self.workspace.slots_dir
         if not slots_dir.exists():
             return []
         slots: list[SlotConfig] = []
         for yaml_file in sorted(slots_dir.glob("*.yaml")):
-            slots.append(SlotConfig.model_validate(read_yaml(yaml_file)))
+            try:
+                slots.append(SlotConfig.model_validate(read_yaml(yaml_file)))
+            except (ValidationError, yaml.YAMLError, OSError) as exc:
+                self.corrupt_slots[yaml_file.name] = str(exc)
+                logger.warning(
+                    "Skipping corrupt slot file",
+                    extra={"slot_file": yaml_file.name, "error": str(exc)},
+                )
         return slots
 
     def load_slot(self, slot_id: str) -> SlotConfig | None:

@@ -17,6 +17,7 @@ from typing import Any
 
 from chassis.core.config_store import atomic_write_json, read_json
 from chassis.core.models import SettingsConfig, utc_now_iso
+from chassis.core.proc import capture_process_identity, is_pid_alive, read_process_cmdline
 from chassis.core.workspace import Workspace
 
 
@@ -30,40 +31,33 @@ class RouterProcessInfo:
     binary_path: str | None = None
 
 
-def _is_pid_alive(pid: int) -> bool:
+def _is_pid_alive(pid: int, *, expected_start_time: float | None = None) -> bool:
     if pid <= 0:
         return False
     if os.name == "posix":
         # Reap direct children (e.g. Popen spawned by this process) so exited zombies
-        # are not reported as still alive by os.kill(pid, 0).
+        # are not reported as still alive.
         with contextlib.suppress(ChildProcessError, OSError):
             waited_pid, _ = os.waitpid(pid, os.WNOHANG)
             if waited_pid == pid:
                 return False
-        # Also detect unreaped zombies on Linux via /proc/<pid>/stat
-        stat_path = Path(f"/proc/{pid}/stat")
-        if stat_path.exists():
-            with contextlib.suppress(OSError):
-                stat_text = stat_path.read_text(encoding="utf-8", errors="ignore")
-                rparen = stat_text.rfind(")")
-                if rparen != -1:
-                    fields = stat_text[rparen + 2 :].split()
-                    if fields and fields[0] == "Z":
-                        return False
-        try:
-            os.kill(pid, 0)
-            return True
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
-    try:
-        import psutil
+    return is_pid_alive(pid, expected_start_time=expected_start_time)
 
-        proc = psutil.Process(pid)
-        return proc.is_running() and proc.status() != psutil.STATUS_ZOMBIE
-    except Exception:
+
+def _pid_matches_router_record(pid: int, record: dict[str, Any]) -> bool:
+    """Verify PID liveness, start_time, and cmdline to prevent PID-reuse false positives."""
+    start_time = record.get("start_time")
+    expected_st = float(start_time) if isinstance(start_time, (int, float)) else None
+    if not _is_pid_alive(pid, expected_start_time=expected_st):
         return False
+    cmdline = read_process_cmdline(pid)
+    if cmdline:
+        joined = " ".join(cmdline).lower()
+        bin_path = str(record.get("binary_path") or "")
+        bin_name = Path(bin_path).name.lower() if bin_path else ""
+        if "llama-swap" not in joined and (not bin_name or bin_name not in joined):
+            return False
+    return True
 
 
 def _build_router_env() -> dict[str, str]:
@@ -83,8 +77,18 @@ def _build_router_env() -> dict[str, str]:
         "WINDIR",
         "COMSPEC",
         "PATHEXT",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "SYSTEMDRIVE",
+        "PROGRAMDATA",
+        "CUDA_PATH",
     )
-    return {k: os.environ[k] for k in allowed_keys if k in os.environ}
+    env = {k: os.environ[k] for k in allowed_keys if k in os.environ}
+    for key, val in os.environ.items():
+        if key.upper().startswith("CUDA_PATH_V"):
+            env[key] = val
+    return env
 
 
 class RouterLifecycleManager:
@@ -126,7 +130,7 @@ class RouterLifecycleManager:
                 config_path=str(self.workspace.llama_swap_yaml),
             )
         pid = int(record.get("pid", 0))
-        if _is_pid_alive(pid):
+        if _pid_matches_router_record(pid, record):
             return RouterProcessInfo(
                 running=True,
                 pid=pid,
@@ -188,10 +192,12 @@ class RouterLifecycleManager:
             popen_kwargs["stderr"] = log_fh
             proc = subprocess.Popen(argv, **popen_kwargs)
 
+        ident = capture_process_identity(proc.pid)
         atomic_write_json(
             self.pid_file,
             {
                 "pid": proc.pid,
+                "start_time": ident.start_time,
                 "mode": "detached_process",
                 "listen_addr": addr,
                 "config_path": str(cfg_path),
@@ -208,8 +214,8 @@ class RouterLifecycleManager:
             binary_path=str(binary_path.resolve()),
         )
 
-    def stop(self, *, grace_s: float = 20.0) -> bool:
-        """Explicitly stop the sibling llama-swap service (grace_s exceeds unloadTimeout=15s)."""
+    def stop(self, *, grace_s: float = 30.0) -> bool:
+        """Explicitly stop the sibling llama-swap service (grace_s exceeds unloadTimeout=25s)."""
         info = self.status()
         if not info.running or info.pid is None:
             self.pid_file.unlink(missing_ok=True)

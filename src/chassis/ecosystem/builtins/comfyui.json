@@ -8,7 +8,7 @@
     "tab_label": "ComfyUI",
     "icon": "image",
     "route": "/plugins/comfyui/",
-    "mount_mode": "proxy_first_party"
+    "mount_mode": "sandboxed_iframe"
   },
   "runtime": {
     "upstream_url": "http://127.0.0.1:8188",

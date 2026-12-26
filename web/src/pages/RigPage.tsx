@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { RefreshCw, Terminal, Zap } from "lucide-react";
+import { AlertTriangle, RefreshCw, SlidersHorizontal, Terminal, Zap } from "lucide-react";
+import { authHeaders, notifyAuthRequired } from "../api/client";
 import type {
   HardwareProfile,
   LiveGpuTelemetry,
@@ -18,8 +19,8 @@ interface RigPageProps {
   roles: RolesConfig | null;
   systemStatus: SystemStatus | null;
   onRescanHardware: () => Promise<void>;
-  onActivateMode: (modeId: string) => void;
-  onActivatePowerProfile: (profileId: string) => Promise<void>;
+  onActivateMode?: (modeId: string) => void;
+  onActivatePowerProfile?: (profileId: string) => Promise<void>;
   onGoToSettings: () => void;
 }
 
@@ -31,22 +32,31 @@ export function RigPage({
   roles,
   systemStatus,
   onRescanHardware,
-  onActivateMode,
-  onActivatePowerProfile,
   onGoToSettings,
 }: RigPageProps) {
   const [showLogs, setShowLogs] = useState(false);
   const [logs, setLogs] = useState<string>("");
   const [rescanning, setRescanning] = useState(false);
-  const [switchingPower, setSwitchingPower] = useState<string | null>(null);
 
   useEffect(() => {
     if (!showLogs) return;
     const controller = new AbortController();
     setLogs("Connecting to /api/v1/router/logs/stream...\n");
 
-    fetch("/api/v1/router/logs/stream", { signal: controller.signal })
+    fetch("/api/v1/router/logs/stream", {
+      signal: controller.signal,
+      headers: authHeaders(),
+    })
       .then(async (res) => {
+        if (res.status === 401) {
+          notifyAuthRequired();
+          setLogs("Authentication required to stream router logs.\n");
+          return;
+        }
+        if (!res.ok) {
+          setLogs(`Failed to stream router logs: ${res.status} ${res.statusText}\n`);
+          return;
+        }
         if (!res.body) {
           setLogs(await res.text());
           return;
@@ -77,6 +87,12 @@ export function RigPage({
     (hardware ? Math.max(0, hardware.host_memory.ram_total_mib - hardware.host_memory.ram_available_mib) : 0);
   const compactMode = gpus.length > 4;
   const powerEnabled = Boolean(settings.power_enabled || systemStatus?.power_enabled);
+  const activeModeLabel =
+    (roles && roles.modes[roles.active_mode]?.label) || roles?.active_mode || "Default";
+  const activePowerProfileLabel =
+    settings.power_profiles.find((p) => p.id === settings.active_power_profile)?.label ||
+    settings.active_power_profile ||
+    "Default";
 
   const handleRescan = async () => {
     setRescanning(true);
@@ -84,15 +100,6 @@ export function RigPage({
       await onRescanHardware();
     } finally {
       setRescanning(false);
-    }
-  };
-
-  const handlePowerSwitch = async (profileId: string) => {
-    setSwitchingPower(profileId);
-    try {
-      await onActivatePowerProfile(profileId);
-    } finally {
-      setSwitchingPower(null);
     }
   };
 
@@ -134,79 +141,77 @@ export function RigPage({
         </div>
       </div>
 
-      {/* Rig Operating Mode + Power Profile Switcher (Power switching lives here!) */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3.5 text-xs">
-        {roles && Object.keys(roles.modes).length > 0 && (
-          <div className="ch-card rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <div className="font-semibold text-sm">Rig Operating Mode</div>
-              <div className="text-[var(--ch-muted)] mt-0.5">
-                Live role profile switch via <code>PUT /api/profiles/active</code>
+      {/* Hardware Drift Warning */}
+      {systemStatus?.boot_drift?.drifted && (() => {
+        const rawAffected = systemStatus.boot_drift.affected_slots;
+        const affectedSlotIds = Array.isArray(rawAffected)
+          ? rawAffected
+          : rawAffected && typeof rawAffected === "object"
+            ? Object.keys(rawAffected)
+            : [];
+        const drvChange = systemStatus.boot_drift.driver_changed;
+        return (
+          <div className="ch-card rounded-xl p-4 flex flex-wrap items-center justify-between gap-3 text-xs ch-pill-warn">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              <div>
+                <div className="font-semibold">Hardware Drift Detected</div>
+                <div>
+                  {Array.isArray(drvChange) && (
+                    <span>
+                      Driver changed:{" "}
+                      <code>
+                        {drvChange[0] ?? "unknown"} → {drvChange[1] ?? "unknown"}
+                      </code>
+                      .{" "}
+                    </span>
+                  )}
+                  Affected slots: <code>{affectedSlotIds.join(", ") || "none"}</code>.
+                </div>
               </div>
             </div>
-            <div
-              className="flex items-center p-0.5 rounded-lg border ch-divider"
-              style={{ backgroundColor: "var(--ch-surface)" }}
-            >
-              {Object.entries(roles.modes).map(([id, mode]) => (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => onActivateMode(id)}
-                  className={`px-2.5 py-1 rounded-md transition ${
-                    roles.active_mode === id ? "ch-card font-semibold" : "text-[var(--ch-muted)]"
-                  }`}
-                >
-                  {mode.label}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
-
-        <div className="ch-card rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <div className="flex items-center gap-1.5 font-semibold text-sm">
-              <Zap className="w-4 h-4 text-[var(--ch-accent)]" />
-              Power Profile
-            </div>
-            <div className="text-[var(--ch-muted)] mt-0.5">
-              {powerEnabled
-                ? "Switch clamped GPU power limits live"
-                : "Power limiting is disabled (zero-sudo telemetry only)"}
-            </div>
-          </div>
-          {powerEnabled ? (
-            <div
-              className="flex items-center p-0.5 rounded-lg border ch-divider"
-              style={{ backgroundColor: "var(--ch-surface)" }}
-            >
-              {settings.power_profiles.map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  disabled={switchingPower !== null}
-                  onClick={() => handlePowerSwitch(p.id)}
-                  className={`px-2.5 py-1 rounded-md transition ${
-                    settings.active_power_profile === p.id
-                      ? "ch-card font-semibold"
-                      : "text-[var(--ch-muted)]"
-                  }`}
-                >
-                  {p.label}
-                </button>
-              ))}
-            </div>
-          ) : (
             <button
               type="button"
-              onClick={onGoToSettings}
-              className="px-2.5 py-1.5 rounded-lg ch-btn"
+              onClick={handleRescan}
+              disabled={rescanning}
+              className="px-3 py-1.5 rounded-lg ch-btn font-medium"
             >
-              Configure in Settings →
+              Rescan Hardware
             </button>
-          )}
+          </div>
+        );
+      })()}
+
+      {/* Compact Runtime Controls Summary (live switchers consolidated in Serving Plane drawer) */}
+      <div className="ch-card rounded-xl px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+        <div className="flex flex-wrap items-center gap-4">
+          <div className="inline-flex items-center gap-1.5">
+            <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--ch-muted)]" />
+            <span className="text-[var(--ch-muted)]">Mode:</span>
+            <span className="font-semibold">{activeModeLabel}</span>
+          </div>
+          <div className="inline-flex items-center gap-1.5">
+            <Zap className="w-3.5 h-3.5 text-[var(--ch-accent)]" />
+            <span className="text-[var(--ch-muted)]">Power:</span>
+            <span className="font-semibold">
+              {powerEnabled ? activePowerProfileLabel : "Telemetry only"}
+            </span>
+          </div>
+          <span className="text-[var(--ch-muted)]">
+            Live Rig Mode, Power Profile, Router &amp; Background Job controls are in the{" "}
+            <strong className="text-[var(--ch-fg)]">Serving Plane</strong> drawer (header status
+            pill).
+          </span>
         </div>
+        {!powerEnabled && (
+          <button
+            type="button"
+            onClick={onGoToSettings}
+            className="px-2.5 py-1.5 rounded-lg ch-btn shrink-0"
+          >
+            Configure Power in Settings →
+          </button>
+        )}
       </div>
 
       {/* Aggregate Telemetry Summary */}

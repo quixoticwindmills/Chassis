@@ -4,17 +4,16 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 
-from chassis.daemon.security import require_scope
+from chassis.daemon.security import require_scope_dep
 from chassis.ecosystem.provenance import resolve_provenance_snapshot
 
 router = APIRouter(prefix="/api/v1/provenance", tags=["provenance"])
 
 
-@router.get("/{target_id:path}")
+@router.get("/{target_id:path}", dependencies=[Depends(require_scope_dep("provenance:read"))])
 async def get_provenance(target_id: str, request: Request) -> dict[str, Any]:
-    require_scope(request, "provenance:read")
     state = request.app.state.chassis
     try:
         return resolve_provenance_snapshot(

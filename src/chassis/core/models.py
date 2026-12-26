@@ -135,6 +135,7 @@ class HardwareProfile(BaseModel):
     cuda_version: str | None = None
     gpus: list[GpuInfo] = Field(default_factory=list)
     p2p_links: list[P2PLink] = Field(default_factory=list)
+    p2p_pairs: list[tuple[int, int]] = Field(default_factory=list)
     p2p_ready: bool = False
     host_memory: HostMemoryInfo
     cpu: CpuInfo | None = None
@@ -159,7 +160,7 @@ class HardwareProfile(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-ArtifactFormat = Literal["gguf", "basalt", "ninfer", "strata", "exl3", "safetensors"]
+ArtifactFormat = str
 ProtocolType = Literal["openai", "anthropic"]
 SlotStatus = Literal["ready", "uncalibrated", "needs_recalibration", "disabled"]
 SandboxProfile = Literal["direct", "linux_bwrap_offline"]
@@ -174,9 +175,13 @@ class ModelArtifact(BaseModel):
     root_id: str | None = None
     format: ArtifactFormat
     size_bytes: int
-    sha256: str
+    sha256: str = ""
+    content_sha256: str | None = None
     arch: str | None = None
     quant: str | None = None
+    quant_scheme: str | None = None
+    quant_bits: float | None = None
+    quant_meta: dict[str, Any] = Field(default_factory=dict)
     n_layer: int | None = None
     n_head_kv: int | None = None
     head_dim: int | None = None
@@ -187,6 +192,12 @@ class ModelArtifact(BaseModel):
     drafter_path: str | None = None
     ple_table_path: str | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    def model_post_init(self, __context: Any) -> None:
+        if self.quant_scheme and not self.quant:
+            self.quant = self.quant_scheme
+        elif self.quant and not self.quant_scheme:
+            self.quant_scheme = self.quant
 
 
 class SlotScheduling(BaseModel):
@@ -232,6 +243,8 @@ class SlotRuntime(BaseModel):
     chat_template_id: str | None = None
     enable_vision: bool = True
     mmproj_path: str | None = None
+    enable_drafter: bool = False
+    drafter_path: str | None = None
     quality_shortcuts: list[str] = Field(default_factory=list)
     strip_params: list[str] = Field(default_factory=list)
     loaded_loras: list[LoadedLora] = Field(default_factory=list)
@@ -369,6 +382,7 @@ CompanionKind = Literal["mmproj", "vision", "audio", "media", "drafter"]
 class CompanionAsset(BaseModel):
     asset_id: str
     kind: CompanionKind = "mmproj"
+    format: str | None = None
     name: str
     path: str
     size_bytes: int = 0
@@ -463,6 +477,7 @@ class SettingsConfig(BaseModel):
     daemon_port: int = 8420
     router_host: str = "127.0.0.1"
     router_port: int = 8080
+    auto_start_router: bool = True
     lan_enabled: bool = False
     allowed_lan_hosts: list[str] = Field(default_factory=list)
     tailscale_enabled: bool = False
@@ -479,6 +494,7 @@ class SettingsConfig(BaseModel):
             "github.com",
             "api.github.com",
             "objects.githubusercontent.com",
+            "release-assets.githubusercontent.com",
             "releases.githubusercontent.com",
         ]
     )
@@ -494,6 +510,7 @@ class SettingsConfig(BaseModel):
     selected_engines: list[str] = Field(default_factory=lambda: ["llama.cpp:baseline"])
     pending_downloads: list[PendingDownload] = Field(default_factory=list)
     vram_drift_threshold_pct: float = Field(default=10.0, gt=0.0)
+    allow_engine_python_hooks: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -522,6 +539,13 @@ class PluginManifest(BaseModel):
     ui: PluginUiConfig
     runtime: PluginRuntimeConfig = Field(default_factory=PluginRuntimeConfig)
     permissions: list[str] = Field(default_factory=list)
+
+    @field_validator("id")
+    @classmethod
+    def _validate_plugin_id(cls, v: str) -> str:
+        from chassis.core.paths import validate_safe_segment
+
+        return validate_safe_segment(v, field_name="plugin_id", allow_dot_inside=False)
 
 
 class LeaseRecord(BaseModel):

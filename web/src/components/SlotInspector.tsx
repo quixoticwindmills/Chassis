@@ -3,6 +3,8 @@ import { Check, Copy, Play, Save, Send, Square, Trash2, X } from "lucide-react";
 import { api } from "../api/client";
 import type {
   ChatTemplateRecord,
+  CompatibilityResult,
+  EngineSummary,
   HardwareProfile,
   LoraRecord,
   MemorySimulation,
@@ -12,7 +14,13 @@ import type {
   SettingsConfig,
   SlotConfig,
 } from "../types/chassis";
-import { estimateClientMemory, findRole, fmtCtx, fmtGiB } from "../utils/format";
+import {
+  estimateClientMemory,
+  findRole,
+  fmtCtx,
+  fmtGiB,
+  kvOptionsForEngine,
+} from "../utils/format";
 import { MemoryBar } from "./MemoryBar";
 
 interface SlotInspectorProps {
@@ -25,6 +33,7 @@ interface SlotInspectorProps {
   family?: ModelFamily;
   templates: ChatTemplateRecord[];
   loras: LoraRecord[];
+  engines: EngineSummary[];
   isLoaded: boolean;
   onClose: () => void;
   onSaveSlot: (updated: SlotConfig) => Promise<void>;
@@ -46,6 +55,7 @@ export function SlotInspector({
   family,
   templates,
   loras,
+  engines,
   isLoaded,
   onClose,
   onSaveSlot,
@@ -60,6 +70,13 @@ export function SlotInspector({
   const [draft, setDraft] = useState<SlotConfig | null>(slot);
   const [saving, setSaving] = useState(false);
   const [sim, setSim] = useState<MemorySimulation | null>(null);
+  const [compatMap, setCompatMap] = useState<Record<string, CompatibilityResult>>({});
+  const [stripParamsDraft, setStripParamsDraft] = useState<string>(
+    slot?.runtime.strip_params.join(", ") ?? "",
+  );
+  const [extraArgsDraft, setExtraArgsDraft] = useState<string>(
+    slot?.runtime.extra_args.join(" ") ?? "",
+  );
   const [prompt, setPrompt] = useState("Return a JSON object with keys status and engine.");
   const [testOutput, setTestOutput] = useState<string>("");
   const [testing, setTesting] = useState(false);
@@ -70,8 +87,35 @@ export function SlotInspector({
 
   useEffect(() => {
     setDraft(slot ? structuredClone(slot) : null);
+    setStripParamsDraft(slot?.runtime.strip_params.join(", ") ?? "");
+    setExtraArgsDraft(slot?.runtime.extra_args.join(" ") ?? "");
     setTestOutput("");
   }, [slot]);
+
+  // Fetch per-engine compatibility badges for the slot's artifact
+  useEffect(() => {
+    if (!draft?.artifact_id || engines.length === 0) {
+      setCompatMap({});
+      return;
+    }
+    let cancelled = false;
+    api
+      .checkEngineCompatibility({ artifact_id: draft.artifact_id })
+      .then((res) => {
+        if (cancelled) return;
+        const map: Record<string, CompatibilityResult> = {};
+        for (const r of res.results ?? []) {
+          map[r.engine_id] = r;
+        }
+        setCompatMap(map);
+      })
+      .catch(() => {
+        if (!cancelled) setCompatMap({});
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [draft?.artifact_id, engines.length]);
 
   const gpus = hardware?.gpus ?? [];
   const poolVramMib =
@@ -84,9 +128,11 @@ export function SlotInspector({
   const targetRamMib = hardware?.host_memory.ram_usable_mib ?? 65536;
 
   // Live Memory Simulation (hits /api/v1/memory/simulate, falls back cleanly to client estimator)
+  const selectedEngine = engines.find((e) => e.id === draft?.engine_component);
+  const kvOptions = kvOptionsForEngine(selectedEngine);
   useEffect(() => {
     if (!draft) return;
-    const localEst = estimateClientMemory(artifact, draft, poolVramMib, targetRamMib);
+    const localEst = estimateClientMemory(artifact, draft, poolVramMib, targetRamMib, selectedEngine);
     setSim(localEst);
     if (!artifact) return;
 
@@ -101,6 +147,7 @@ export function SlotInspector({
           kv_quant_k: draft.runtime.kv_quant.k,
           kv_quant_v: draft.runtime.kv_quant.v,
           offload_strategy: draft.placement.offload_strategy,
+          engine_component: draft.engine_component,
         })
         .then((res) => {
           if (!cancelled) setSim(res);
@@ -116,6 +163,7 @@ export function SlotInspector({
     };
   }, [
     draft?.artifact_id,
+    draft?.engine_component,
     draft?.runtime.n_ctx,
     draft?.runtime.parallel,
     draft?.runtime.kv_quant.k,
@@ -123,6 +171,7 @@ export function SlotInspector({
     draft?.placement.offload_strategy,
     draft?.placement.gpus.map((g) => g.pool).join(","),
     artifact,
+    selectedEngine,
     poolVramMib,
     targetRamMib,
   ]);
@@ -134,7 +183,7 @@ export function SlotInspector({
   const isPinned = Boolean(
     role.api_exposed && roles?.modes[activeMode]?.roles[role.id] === draft.slot_id,
   );
-  const memorySim = sim ?? estimateClientMemory(artifact, draft, poolVramMib, targetRamMib);
+  const memorySim = sim ?? estimateClientMemory(artifact, draft, poolVramMib, targetRamMib, selectedEngine);
 
   const updateSampler = <K extends keyof SlotConfig["sampler"]>(
     key: K,
@@ -179,11 +228,29 @@ export function SlotInspector({
     });
   };
 
+  const parseStripParams = (raw: string): string[] =>
+    raw
+      .split(",")
+      .map((x) => x.trim())
+      .filter(Boolean);
+
+  const parseExtraArgs = (raw: string): string[] =>
+    raw.trim() ? raw.trim().split(/\s+/) : [];
+
   const handleSave = async () => {
     setSaving(true);
     try {
-      await onSaveSlot(draft);
-      onToast(`Saved ${draft.display_name || draft.slot_id}`);
+      const nextDraft: SlotConfig = {
+        ...draft,
+        runtime: {
+          ...draft.runtime,
+          strip_params: parseStripParams(stripParamsDraft),
+          extra_args: parseExtraArgs(extraArgsDraft),
+        },
+      };
+      setDraft(nextDraft);
+      await onSaveSlot(nextDraft);
+      onToast(`Saved ${nextDraft.display_name || nextDraft.slot_id}`);
     } catch (err) {
       onToast(`Save failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -195,31 +262,19 @@ export function SlotInspector({
     setTesting(true);
     setTestOutput("");
     const modelName = isPinned ? role.id : draft.slot_id;
-    const routerUrl = `http://${settings.router_host}:${settings.router_port}/v1/chat/completions`;
     try {
       const t0 = performance.now();
-      const res = await fetch(routerUrl, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          model: modelName,
-          messages: [{ role: "user", content: prompt }],
-          max_tokens: 128,
-        }),
+      const data = await api.chatTest({
+        model: modelName,
+        prompt,
+        max_tokens: 128,
       });
       const elapsed = Math.round(performance.now() - t0);
-      if (!res.ok) {
-        setTestOutput(`Router returned ${res.status} (${elapsed}ms). Ensure llama-swap is running.`);
-      } else {
-        const data = (await res.json()) as {
-          choices?: { message?: { content?: string } }[];
-        };
-        const text = data.choices?.[0]?.message?.content ?? JSON.stringify(data, null, 2);
-        setTestOutput(`${text}\n\n— Completed in ${elapsed} ms via ${modelName}`);
-      }
+      const text = data.choices?.[0]?.message?.content ?? JSON.stringify(data, null, 2);
+      setTestOutput(`${text}\n\n— Completed in ${elapsed} ms via ${modelName} (daemon proxy)`);
     } catch (err) {
       setTestOutput(
-        `Could not reach router at ${routerUrl}: ${err instanceof Error ? err.message : String(err)}`,
+        `Quick Test failed: ${err instanceof Error ? err.message : String(err)}`,
       );
     } finally {
       setTesting(false);
@@ -347,7 +402,9 @@ export function SlotInspector({
                 </div>
                 <div className="text-[var(--ch-muted)]">
                   {family?.name ?? artifact?.name ?? draft.artifact_id} ·{" "}
-                  {artifact ? `${artifact.quant ?? artifact.format.toUpperCase()} (${fmtGiB(artifact.size_bytes / (1024 * 1024))} GB)` : "—"}
+                  {artifact
+                    ? `${artifact.quant ?? artifact.quant_scheme ?? artifact.format.toUpperCase()}${artifact.quant_bits != null ? ` (${artifact.quant_bits}b)` : ""} (${fmtGiB(artifact.size_bytes / (1024 * 1024))} GB)`
+                    : "—"}
                 </div>
                 <div className="text-[var(--ch-muted)]">
                   LoRAs:{" "}
@@ -384,6 +441,54 @@ export function SlotInspector({
                       className="w-full px-2.5 py-1.5 rounded-lg ch-btn"
                     />
                   </label>
+                  <label className="space-y-1 col-span-2">
+                    <span className="text-[var(--ch-muted)] flex items-center justify-between gap-2">
+                      <span>Engine</span>
+                      {(() => {
+                        const compat = compatMap[draft.engine_component];
+                        if (!compat) {
+                          if (selectedEngine && !selectedEngine.matches_hardware) {
+                            return <span className="px-1.5 py-0.5 rounded ch-pill-err text-[10px]">incompatible HW</span>;
+                          }
+                          return null;
+                        }
+                        const pill =
+                          compat.status === "optimal" || compat.status === "compatible"
+                            ? "ch-pill-ok"
+                            : compat.status === "missing_prereqs"
+                              ? "ch-pill-warn"
+                              : "ch-pill-err";
+                        return <span className={`px-1.5 py-0.5 rounded text-[10px] ${pill}`}>{compat.status}</span>;
+                      })()}
+                    </span>
+                    <select
+                      value={draft.engine_component}
+                      onChange={(e) =>
+                        setDraft({ ...draft, engine_component: e.target.value })
+                      }
+                      className="w-full px-2.5 py-1.5 rounded-lg ch-btn font-mono"
+                    >
+                      {!engines.some((e) => e.id === draft.engine_component) && (
+                        <option value={draft.engine_component}>
+                          {draft.engine_component} (uninstalled)
+                        </option>
+                      )}
+                      {engines.map((eng) => {
+                        const compat = compatMap[eng.id];
+                        const statusLabel = compat
+                          ? compat.status
+                          : eng.matches_hardware
+                            ? "hw ok"
+                            : "hw mismatch";
+                        return (
+                          <option key={eng.id} value={eng.id}>
+                            {eng.id} — {statusLabel}
+                            {eng.installed ? "" : " (not installed)"}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </label>
                   <label className="space-y-1">
                     <span className="text-[var(--ch-muted)]">Context (n_ctx)</span>
                     <select
@@ -396,6 +501,13 @@ export function SlotInspector({
                       }
                       className="w-full px-2.5 py-1.5 rounded-lg ch-btn font-mono"
                     >
+                      {![4096, 8192, 16384, 32768, 65536, 98304, 131072, 262144].includes(
+                        draft.runtime.n_ctx,
+                      ) && (
+                        <option value={draft.runtime.n_ctx}>
+                          {fmtCtx(draft.runtime.n_ctx)} ({draft.runtime.n_ctx}) · custom
+                        </option>
+                      )}
                       {[4096, 8192, 16384, 32768, 65536, 98304, 131072, 262144].map((v) => (
                         <option key={v} value={v}>
                           {fmtCtx(v)} ({v})
@@ -463,7 +575,12 @@ export function SlotInspector({
                       }
                       className="w-full px-2.5 py-1.5 rounded-lg ch-btn font-mono"
                     >
-                      {["f16", "bf16", "fp8", "int8", "q8_0", "q4_0"].map((q) => (
+                      {!kvOptions.includes(draft.runtime.kv_quant.k) && (
+                        <option value={draft.runtime.kv_quant.k}>
+                          {draft.runtime.kv_quant.k} · custom
+                        </option>
+                      )}
+                      {kvOptions.map((q) => (
                         <option key={q} value={q}>
                           {q}
                         </option>
@@ -485,7 +602,12 @@ export function SlotInspector({
                       }
                       className="w-full px-2.5 py-1.5 rounded-lg ch-btn font-mono"
                     >
-                      {["f16", "bf16", "fp8", "int8", "q8_0", "q4_0"].map((q) => (
+                      {!kvOptions.includes(draft.runtime.kv_quant.v) && (
+                        <option value={draft.runtime.kv_quant.v}>
+                          {draft.runtime.kv_quant.v} · custom
+                        </option>
+                      )}
+                      {kvOptions.map((q) => (
                         <option key={q} value={q}>
                           {q}
                         </option>
@@ -736,18 +858,20 @@ export function SlotInspector({
                     </span>
                     <input
                       type="text"
-                      value={draft.runtime.strip_params.join(", ")}
-                      onChange={(e) =>
-                        setDraft({
-                          ...draft,
-                          runtime: {
-                            ...draft.runtime,
-                            strip_params: e.target.value
-                              .split(",")
-                              .map((x) => x.trim())
-                              .filter(Boolean),
-                          },
-                        })
+                      value={stripParamsDraft}
+                      onChange={(e) => setStripParamsDraft(e.target.value)}
+                      onBlur={() =>
+                        setDraft((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                runtime: {
+                                  ...prev.runtime,
+                                  strip_params: parseStripParams(stripParamsDraft),
+                                },
+                              }
+                            : prev,
+                        )
                       }
                       className="w-full px-2.5 py-1.5 rounded-lg ch-btn font-mono"
                     />
@@ -756,23 +880,130 @@ export function SlotInspector({
                     <span className="text-[var(--ch-muted)]">Extra Engine CLI Args</span>
                     <input
                       type="text"
-                      value={draft.runtime.extra_args.join(" ")}
-                      onChange={(e) =>
-                        setDraft({
-                          ...draft,
-                          runtime: {
-                            ...draft.runtime,
-                            extra_args: e.target.value.trim()
-                              ? e.target.value.trim().split(/\s+/)
-                              : [],
-                          },
-                        })
+                      value={extraArgsDraft}
+                      onChange={(e) => setExtraArgsDraft(e.target.value)}
+                      onBlur={() =>
+                        setDraft((prev) =>
+                          prev
+                            ? {
+                                ...prev,
+                                runtime: {
+                                  ...prev.runtime,
+                                  extra_args: parseExtraArgs(extraArgsDraft),
+                                },
+                              }
+                            : prev,
+                        )
                       }
                       placeholder="--flash-attn on --cache-ram 8192"
                       className="w-full px-2.5 py-1.5 rounded-lg ch-btn font-mono"
                     />
                   </label>
                 </div>
+
+                {(selectedEngine?.tuning_knobs ?? []).length > 0 && (
+                  <div className="space-y-2 pt-3 border-t ch-divider">
+                    <div className="font-semibold text-[var(--ch-fg)]">
+                      Engine Tuning Knobs ({selectedEngine?.id})
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      {(selectedEngine?.tuning_knobs ?? []).map((knob) => {
+                        const overrideKey = knob.override_key || knob.name;
+                        const currentVal = draft.runtime.engine_config_overrides[overrideKey];
+                        const setOverride = (val: unknown) => {
+                          setDraft((prev) => {
+                            if (!prev) return prev;
+                            const nextOverrides = { ...prev.runtime.engine_config_overrides };
+                            if (val === undefined || val === "") {
+                              delete nextOverrides[overrideKey];
+                            } else {
+                              nextOverrides[overrideKey] = val;
+                            }
+                            return {
+                              ...prev,
+                              runtime: {
+                                ...prev.runtime,
+                                engine_config_overrides: nextOverrides,
+                              },
+                            };
+                          });
+                        };
+                        const values = Array.isArray(knob.values) ? knob.values : [];
+                        const isBool =
+                          values.length > 0 && values.every((v) => typeof v === "boolean");
+                        return (
+                          <label key={knob.name} className="space-y-1">
+                            <span className="text-[var(--ch-muted)] flex items-center justify-between">
+                              <span className="font-mono">{knob.name}</span>
+                              {knob.tier && (
+                                <span className="text-[10px] uppercase">{knob.tier}</span>
+                              )}
+                            </span>
+                            {isBool ? (
+                              <select
+                                value={
+                                  currentVal === true
+                                    ? "true"
+                                    : currentVal === false
+                                      ? "false"
+                                      : ""
+                                }
+                                onChange={(e) =>
+                                  setOverride(
+                                    e.target.value === ""
+                                      ? undefined
+                                      : e.target.value === "true",
+                                  )
+                                }
+                                className="w-full px-2.5 py-1.5 rounded-lg ch-btn font-mono"
+                              >
+                                <option value="">
+                                  default ({String(knob.default ?? "auto")})
+                                </option>
+                                <option value="true">true</option>
+                                <option value="false">false</option>
+                              </select>
+                            ) : values.length > 0 ? (
+                              <select
+                                value={currentVal !== undefined ? String(currentVal) : ""}
+                                onChange={(e) => {
+                                  if (e.target.value === "") {
+                                    setOverride(undefined);
+                                    return;
+                                  }
+                                  const matched = values.find(
+                                    (v) => String(v) === e.target.value,
+                                  );
+                                  setOverride(matched !== undefined ? matched : e.target.value);
+                                }}
+                                className="w-full px-2.5 py-1.5 rounded-lg ch-btn font-mono"
+                              >
+                                <option value="">
+                                  default ({String(knob.default ?? "auto")})
+                                </option>
+                                {values.map((v) => (
+                                  <option key={String(v)} value={String(v)}>
+                                    {String(v)}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : (
+                              <input
+                                type="text"
+                                placeholder={
+                                  knob.default !== undefined ? String(knob.default) : "default"
+                                }
+                                value={currentVal !== undefined ? String(currentVal) : ""}
+                                onChange={(e) => setOverride(e.target.value)}
+                                className="w-full px-2.5 py-1.5 rounded-lg ch-btn font-mono"
+                              />
+                            )}
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
             </>
           )}

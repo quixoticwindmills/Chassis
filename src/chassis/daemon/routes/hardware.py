@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
 
+from chassis.daemon.security import require_admin
 from chassis.hardware.drift import reconcile_hardware_drift
 from chassis.hardware.probe import probe_hardware
 
-router = APIRouter(prefix="/api/v1", tags=["hardware"])
+router = APIRouter(
+    prefix="/api/v1",
+    tags=["hardware"],
+    dependencies=[Depends(require_admin)],
+)
 
 
 @router.get("/hardware")

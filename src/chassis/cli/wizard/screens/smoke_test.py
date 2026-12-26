@@ -9,6 +9,8 @@ from textual.widgets import Button, Checkbox, Footer, Header, ProgressBar, RichL
 
 from chassis.cli.wizard.installer import describe_component_install_action
 from chassis.cli.wizard.state import WizardApplySummary, apply_wizard_config
+from chassis.core.workspace import Workspace
+from chassis.engines.registry import build_registry
 
 
 class SmokeTestScreen(Screen[None]):
@@ -49,9 +51,10 @@ class SmokeTestScreen(Screen[None]):
         r_host = cfg.router_host or ("0.0.0.0" if cfg.effective_lan_enabled() else "127.0.0.1")
 
         # Install manifest preview
-        router_act = describe_component_install_action("llama-swap", cfg.local_binaries)
+        reg = build_registry(Workspace(cfg.chassis_home))
+        router_act = describe_component_install_action("llama-swap", cfg.local_binaries, registry=reg)
         engine_acts = [
-            f"{cid} ({describe_component_install_action(cid, cfg.local_binaries)})"
+            f"{cid} ({describe_component_install_action(cid, cfg.local_binaries, registry=reg)})"
             for cid in cfg.selected_engines
         ]
 

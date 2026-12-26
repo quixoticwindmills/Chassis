@@ -10,7 +10,8 @@ from textual.widgets.selection_list import Selection
 
 from chassis.cli.wizard.installer import describe_component_install_action
 from chassis.cli.wizard.state import detect_local_binaries
-from chassis.engines.registry import build_default_registry
+from chassis.core.workspace import Workspace
+from chassis.engines.registry import build_registry
 
 
 class EnginesScreen(Screen[None]):
@@ -28,26 +29,27 @@ class EnginesScreen(Screen[None]):
     def compose(self) -> ComposeResult:
         hw = self.app.hardware  # type: ignore[attr-defined]
         cfg = self.app.wizard_config  # type: ignore[attr-defined]
-        self._detected = detect_local_binaries()
+        ws = Workspace(cfg.chassis_home)
+        reg = build_registry(ws)
+        self._detected = detect_local_binaries(workspace=ws, registry=reg)
         for k, v in cfg.local_binaries.items():
             if v:
                 self._detected[k] = v
 
-        reg = build_default_registry()
+        default_ids = set(reg.default_engines_for_hardware(hw)) if hw else {"llama.cpp:baseline", "vllm:baseline", "strata:baseline"}
         selections: list[Selection[str]] = []
-        for adapter in reg.list_all():
-            cid = f"{adapter.family}:{adapter.variant}"
+        for manifest in sorted(reg.list_manifests(), key=lambda m: (m.family, -m.priority, m.variant)):
+            adapter = reg.get(manifest.id)
+            cid = manifest.id
             matched = adapter.matches_hardware(hw) if hw else True
             badge = "MATCHED" if matched else "other GPU"
-            action_tag = describe_component_install_action(cid, self._detected)
+            tier_tag = f"{manifest.tier}" + (f" ← {manifest.extends}" if manifest.extends else "")
+            action_tag = describe_component_install_action(cid, self._detected, registry=reg)
             fmts = ",".join(getattr(adapter, "supported_formats", ()))
-            preselect = (
-                cid in ("llama.cpp:baseline", "llama.cpp:llamAmpere", "strata:basalt", "strata:basalt-ampere")
-                and matched
-            ) or cid in cfg.selected_engines
+            preselect = (cid in default_ids) or (cid in cfg.selected_engines)
             selections.append(
                 Selection(
-                    f"{cid:<24} [{badge} · {action_tag}]  formats={fmts}",
+                    f"{cid:<24} [{badge} · {tier_tag} · {action_tag}]  formats={fmts}",
                     cid,
                     preselect,
                 )

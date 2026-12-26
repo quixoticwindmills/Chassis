@@ -12,7 +12,8 @@ from textual.widgets.selection_list import Selection
 
 from chassis.cli.wizard.state import parse_hf_link, quick_scan_model_roots
 from chassis.cli.wizard.widgets.fit_meter import FitMeterWidget
-from chassis.engines.registry import build_default_registry
+from chassis.core.workspace import Workspace
+from chassis.engines.registry import build_registry
 from chassis.library.hf_downloader import load_starter_models
 
 
@@ -48,7 +49,7 @@ class StarterModelsScreen(Screen[None]):
         usable_ram = hw.host_memory.ram_usable_mib if hw else 32768
 
         # Derive allowed artifact formats directly from the user's selected engines
-        reg = build_default_registry()
+        reg = build_registry(Workspace(cfg.chassis_home))
         allowed_formats: set[str] = set()
         for comp in cfg.selected_engines:
             try:
@@ -70,7 +71,7 @@ class StarterModelsScreen(Screen[None]):
         )
 
         # Quick-scan external model roots so users with local weights see them immediately
-        local_models = quick_scan_model_roots(cfg.external_model_roots, limit=50)
+        local_models = quick_scan_model_roots(cfg.external_model_roots, limit=50, registry=reg)
         if local_models:
             sample = ", ".join(p.name for p in local_models[:3])
             more = f" (+{len(local_models) - 3} more)" if len(local_models) > 3 else ""

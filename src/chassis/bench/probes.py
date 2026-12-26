@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from chassis.bench.estimator import (
     compute_calibrated_capacity_mib,
@@ -13,6 +13,9 @@ from chassis.bench.estimator import (
 )
 from chassis.core.config_store import ConfigStore
 from chassis.core.models import HardwareProfile, KvQuant, ModelArtifact, SlotConfig
+
+if TYPE_CHECKING:
+    from chassis.engines.registry import EngineRegistry
 
 
 @dataclass
@@ -50,9 +53,33 @@ class FillCurvePoint:
     prefill_tps: float
     decode_tps: float
     ttft_ms: float
+    peak_vram_mib: int = 0
 
+
+DEFAULT_FILL_CURVE_RATIOS: tuple[float, ...] = (0.1, 0.25, 0.5, 0.75, 0.9)
 
 StepEvaluator = Callable[[int], Awaitable[ProbeStepMeasurement]]
+FillCurveEvaluator = Callable[[float, int], Awaitable[FillCurvePoint]]
+
+
+async def run_fill_curve_probe(
+    *,
+    n_ctx: int,
+    evaluator: FillCurveEvaluator,
+    fill_ratios: list[float] | tuple[float, ...] | None = None,
+    gen_tokens: int = 64,
+) -> list[FillCurvePoint]:
+    """Measure prefill, decode, TTFT, and peak VRAM across fractional context fill points."""
+    ratios = list(fill_ratios) if fill_ratios else list(DEFAULT_FILL_CURVE_RATIOS)
+    max_prompt = max(256, int(n_ctx) - max(0, int(gen_tokens)) - 16)
+    points: list[FillCurvePoint] = []
+    for raw_ratio in ratios:
+        ratio = float(raw_ratio)
+        if ratio <= 0.0 or ratio > 1.0:
+            continue
+        prompt_tokens = min(max_prompt, max(64, int(n_ctx * ratio)))
+        points.append(await evaluator(ratio, prompt_tokens))
+    return points
 
 
 def _check_upper_bound_triggers(
@@ -129,22 +156,30 @@ async def run_max_context_probe(
     hw: HardwareProfile,
     evaluator: StepEvaluator,
     config_store: ConfigStore | None = None,
+    registry: EngineRegistry | None = None,
     kv_spill_tolerance_mib: int = 1024,
     decode_cliff_pct: float = 35.0,
 ) -> MaxContextProbeResult:
     """Analytically seeded Max-Context & Peak-Memory finder jumping straight to ~85% and refining in 2-3 steps."""
     pools = [g.pool for g in slot.placement.gpus]
     pool_ceilings = {g.pool: g.vram_usable_mib for g in hw.gpus if g.pool in pools}
-    target_vram = total_target_vram_mib(hw, pools) or 24576
+    if pools:
+        target_vram = total_target_vram_mib(hw, pools)
+        target_memory_mib = target_vram if target_vram > 0 else max(1024, hw.host_memory.ram_usable_mib)
+    else:
+        # CPU-only slot: size against usable host RAM budget (no hardcoded 24 GiB VRAM fallback).
+        target_memory_mib = max(1024, hw.host_memory.ram_usable_mib)
     moe_ram = slot.runtime.engine_config_overrides.get("moe_ram_mib")
 
     seed_ctx = estimate_max_n_ctx(
         artifact=artifact,
-        target_vram_mib=target_vram,
+        target_vram_mib=target_memory_mib,
         parallel=slot.runtime.parallel,
         kv_quant=slot.runtime.kv_quant,
         offload_strategy=slot.placement.offload_strategy,
         moe_ram_mib=int(moe_ram) if isinstance(moe_ram, int) else None,
+        engine_component=slot.engine_component,
+        registry=registry,
     )
     # Jump straight to ~85% of analytical target, rounded to 1024 tokens
     first_try = max(2048, ((int(seed_ctx * 0.85)) // 1024) * 1024)
@@ -181,21 +216,24 @@ async def run_max_context_probe(
             )
             if trig2 is None:
                 best_step = s2
-                # Step 3: probe +15% beyond seed to confirm headroom ceiling
+                # Step 3: probe +15% beyond seed to confirm headroom ceiling (clamped to n_ctx_train)
                 step_over = ((int(step_up * 1.15)) // 1024) * 1024
-                s3 = await evaluator(step_over)
-                steps.append(s3)
-                trig3 = _check_upper_bound_triggers(
-                    s3,
-                    pool_ceilings=pool_ceilings,
-                    kv_spill_tolerance_mib=kv_spill_tolerance_mib,
-                    prev_decode_tps=s2.decode_tps,
-                    decode_cliff_pct=decode_cliff_pct,
-                )
-                if trig3 is None:
-                    best_step = s3
-                else:
-                    stop_reason = trig3
+                if artifact.n_ctx_train and artifact.n_ctx_train > 0:
+                    step_over = min(step_over, int(artifact.n_ctx_train))
+                if step_over > step_up:
+                    s3 = await evaluator(step_over)
+                    steps.append(s3)
+                    trig3 = _check_upper_bound_triggers(
+                        s3,
+                        pool_ceilings=pool_ceilings,
+                        kv_spill_tolerance_mib=kv_spill_tolerance_mib,
+                        prev_decode_tps=s2.decode_tps,
+                        decode_cliff_pct=decode_cliff_pct,
+                    )
+                    if trig3 is None:
+                        best_step = s3
+                    else:
+                        stop_reason = trig3
             else:
                 stop_reason = trig2
     else:

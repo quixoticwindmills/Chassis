@@ -137,7 +137,7 @@ def test_compiler_setparams_non_duplication_profiles_and_auth(tmp_path: Path) ->
     assert m["filters"]["stripParams"] == "frequency_penalty"
     assert any("strip_params" in w for w in compiled.warnings)
     assert m["capacities"] == {"gpu1": 22000, "ram": 8000}
-    assert m["unloadTimeout"] == 15
+    assert m["unloadTimeout"] == 25
     assert "cmdStop" not in m
 
     # Windows compilation must emit cmdStop: chassis _worker-stop with --chassis-home

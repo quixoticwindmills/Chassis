@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Plus, Star } from "lucide-react";
 import type {
+  EngineSummary,
   HardwareProfile,
   MatrixRow,
   ModelArtifact,
@@ -15,6 +16,7 @@ import { SlotCard } from "../components/SlotCard";
 interface LaunchpadPageProps {
   slots: SlotConfig[];
   artifacts: ModelArtifact[];
+  engines: EngineSummary[];
   hardware: HardwareProfile | null;
   settings: SettingsConfig;
   roles: RolesConfig | null;
@@ -31,6 +33,7 @@ interface LaunchpadPageProps {
 export function LaunchpadPage({
   slots,
   artifacts,
+  engines,
   hardware,
   settings,
   roles,
@@ -61,7 +64,8 @@ export function LaunchpadPage({
       }, 0) ||
       gpus[0]?.vram_usable_mib ||
       24576;
-    const memorySim = estimateClientMemory(artifact, slot, poolVram, targetRam);
+    const eng = engines.find((e) => e.id === slot.engine_component);
+    const memorySim = estimateClientMemory(artifact, slot, poolVram, targetRam, eng);
     const st = modelStates[slot.slot_id];
     const isLoaded = st === "ready" || st === "running" || st === "starting";
     const isPinnedRole = Boolean(role.api_exposed && activeModePins[role.id] === slot.slot_id);

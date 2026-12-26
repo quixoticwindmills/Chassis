@@ -9,6 +9,13 @@ router = APIRouter(tags=["stream"])
 
 @router.websocket("/api/v1/stream")
 async def stream_events(websocket: WebSocket) -> None:
+    scopes = websocket.scope.get("chassis_auth_scopes")
+    if scopes is not None and "telemetry:stream" not in scopes:
+        await websocket.close(
+            code=4403,
+            reason="Plugin token lacks required permission scope: 'telemetry:stream'",
+        )
+        return
     state = websocket.app.state.chassis
     subprotocol = websocket.scope.get("chassis_ws_subprotocol")
     await websocket.accept(subprotocol=subprotocol)
@@ -29,3 +36,6 @@ async def stream_events(websocket: WebSocket) -> None:
         pass
     finally:
         state.stream_hub.unregister(websocket)
+
+
+stream_events._chassis_auth_classification = ("scopes", ("telemetry:stream",))  # type: ignore[attr-defined]

@@ -182,11 +182,10 @@ def test_adapters_wire_sampler_reasoning_mmproj_and_compiler_filters_non_api_rol
         RolesConfig,
         SlotRuntime,
     )
-    from chassis.engines.exllamav3 import ExLlamaV3Adapter
-    from chassis.engines.llama_cpp import LlamaCppAdapter
-    from chassis.engines.ninfer import NInferAdapter
-    from chassis.engines.strata import StrataAdapter
+    from chassis.engines.registry import build_registry
     from chassis.router.compiler import compile_llama_swap_config
+
+    registry = build_registry()
 
     ws = Workspace(tmp_path / "ws")
     ws.ensure_layout()
@@ -249,7 +248,7 @@ def test_adapters_wire_sampler_reasoning_mmproj_and_compiler_filters_non_api_rol
     )
 
     # 1. llama.cpp emits sampler, reasoning effort, and --mmproj + ro_bind
-    l_spec = LlamaCppAdapter().build_launch_spec(
+    l_spec = registry.get("llama.cpp:baseline").build_launch_spec(
         slot, artifact, bin_file, 18080, hw, tmp_path / "s1", None, {}
     )
     assert "--temp" in l_spec.argv and "0.25" in l_spec.argv
@@ -266,7 +265,7 @@ def test_adapters_wire_sampler_reasoning_mmproj_and_compiler_filters_non_api_rol
             "runtime": slot.runtime.model_copy(update={"enable_vision": False}),
         }
     )
-    l_spec2 = LlamaCppAdapter().build_launch_spec(
+    l_spec2 = registry.get("llama.cpp:baseline").build_launch_spec(
         slot_no_vis, artifact, bin_file, 18080, hw, tmp_path / "s2", None, {}
     )
     assert "--mmproj" not in l_spec2.argv
@@ -274,7 +273,7 @@ def test_adapters_wire_sampler_reasoning_mmproj_and_compiler_filters_non_api_rol
     assert "--reasoning-budget" in l_spec2.argv and "0" in l_spec2.argv
 
     # 2. Strata JSON config includes sampling, reasoning, and mmproj
-    st_spec = StrataAdapter().build_launch_spec(
+    st_spec = registry.get("strata:baseline").build_launch_spec(
         slot, artifact, bin_file, 18080, hw, tmp_path / "s3", None, {}
     )
     st_cfg = json.loads(st_spec.synthesized_files["engine_config.json"])
@@ -283,7 +282,7 @@ def test_adapters_wire_sampler_reasoning_mmproj_and_compiler_filters_non_api_rol
     assert st_cfg["models"][0]["mmproj"] == str(mmproj_file.resolve())
 
     # 3. NInfer TOML includes [sampling], reasoning_effort, mmproj_path, and ro_bind
-    ni_spec = NInferAdapter().build_launch_spec(
+    ni_spec = registry.get("ninfer:official").build_launch_spec(
         slot, artifact, bin_file, 18080, hw, tmp_path / "s4", None, {}
     )
     ni_toml = ni_spec.synthesized_files["engine_config.toml"]
@@ -293,8 +292,14 @@ def test_adapters_wire_sampler_reasoning_mmproj_and_compiler_filters_non_api_rol
     assert str(mmproj_file.resolve()) in ni_spec.ro_bind_paths
 
     # 4. ExLlamaV3 YAML includes sampling, reasoning_effort, and mmproj_path
-    ex_spec = ExLlamaV3Adapter().build_launch_spec(
-        slot, artifact, bin_file, 18080, hw, tmp_path / "s5", None, {}
+    tabby_venv = tmp_path / "tabby_venv"
+    tabby_py = tabby_venv / "bin" / "python"
+    tabby_py.parent.mkdir(parents=True, exist_ok=True)
+    tabby_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    (tabby_venv / "src").mkdir(parents=True, exist_ok=True)
+    (tabby_venv / "src" / "main.py").write_text("print('ok')\n", encoding="utf-8")
+    ex_spec = registry.get("exllamav3:tabbyapi").build_launch_spec(
+        slot, artifact, tabby_py, 18080, hw, tmp_path / "s5", None, {}
     )
     ex_cfg = yaml.safe_load(ex_spec.synthesized_files["config.yml"])
     assert ex_cfg["sampling"]["temperature"] == 0.25

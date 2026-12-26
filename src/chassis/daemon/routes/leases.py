@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
-from chassis.daemon.security import require_scope
+from chassis.daemon.security import require_scope, require_scope_dep
 from chassis.ecosystem.leases import LeaseConflictError
 
 router = APIRouter(prefix="/api/v1/leases", tags=["leases"])
@@ -25,16 +25,14 @@ class RenewLeaseRequest(BaseModel):
     extend_seconds: int = 300
 
 
-@router.get("")
+@router.get("", dependencies=[Depends(require_scope_dep("leases:read"))])
 async def list_leases(request: Request) -> dict[str, Any]:
-    require_scope(request, "leases:read")
     state = request.app.state.chassis
     return {"leases": state.lease_manager.list_leases()}
 
 
-@router.post("", status_code=201)
+@router.post("", status_code=201, dependencies=[Depends(require_scope_dep("leases:write"))])
 async def acquire_lease(body: CreateLeaseRequest, request: Request) -> dict[str, Any]:
-    require_scope(request, "leases:write")
     if body.power_limits_w:
         require_scope(request, "power:write")
     state = request.app.state.chassis
@@ -56,9 +54,11 @@ async def acquire_lease(body: CreateLeaseRequest, request: Request) -> dict[str,
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-@router.post("/{lease_id}/renew")
+@router.post(
+    "/{lease_id}/renew",
+    dependencies=[Depends(require_scope_dep("leases:write"))],
+)
 async def renew_lease(lease_id: str, body: RenewLeaseRequest, request: Request) -> dict[str, Any]:
-    require_scope(request, "leases:write")
     state = request.app.state.chassis
     try:
         return await state.lease_manager.renew(lease_id, extend_seconds=body.extend_seconds)
@@ -66,9 +66,11 @@ async def renew_lease(lease_id: str, body: RenewLeaseRequest, request: Request) 
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
-@router.delete("/{lease_id}")
+@router.delete(
+    "/{lease_id}",
+    dependencies=[Depends(require_scope_dep("leases:write"))],
+)
 async def release_lease(lease_id: str, request: Request) -> dict[str, Any]:
-    require_scope(request, "leases:write")
     state = request.app.state.chassis
     released = await state.lease_manager.release(lease_id)
     if not released:

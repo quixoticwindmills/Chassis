@@ -1,0 +1,25 @@
+schema_version: 1
+id: "ninfer:community"
+extends: "ninfer:official"
+tier: "specialized"
+default_on_match: false
+priority: 55
+display_name: "NInfer (Community)"
+description: "Community NInfer fork supporting Linux & Windows on Ampere/Ada/Blackwell"
+
+provisioning:
+  repo: null
+  strategies: []
+
+hardware:
+  os: ["linux", "windows"]
+  sm_in: null
+  sm_min: "8.0"
+
+accepts:
+  - format: "ninfer"
+    detect:
+      extensions: [".ninfer"]
+  - format: "gguf"
+    detect:
+      extensions: [".gguf"]

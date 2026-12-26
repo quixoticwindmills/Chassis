@@ -42,9 +42,13 @@ def register_worker_commands(app: typer.Typer) -> None:
         port: Annotated[int, typer.Option("--port", help="Port of the running worker")],
         chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
     ) -> None:
-        """Signal a Windows worker's named Win32 stop Event cleanly."""
+        """Signal a Windows worker's named Win32 stop Event cleanly (idempotent)."""
         _ = chassis_home
-        signal_windows_worker_stop(slot, port)
+        try:
+            signal_windows_worker_stop(slot, port)
+        except (OSError, FileNotFoundError):
+            # Already-exited worker or missing stop event is a clean idempotent stop
+            return
 
     @app.command(
         name="_sandbox-init",

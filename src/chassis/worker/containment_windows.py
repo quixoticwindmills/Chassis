@@ -11,7 +11,8 @@ import subprocess
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from ctypes import wintypes
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,7 @@ WAIT_TIMEOUT = 0x00000102
 ERROR_MORE_DATA = 234
 CREATE_SUSPENDED = 0x00000004
 CREATE_NEW_PROCESS_GROUP = 0x00000200
+CREATE_NO_WINDOW = 0x08000000
 THREAD_SUSPEND_RESUME = 0x0002
 
 _EVENT_SAFE_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
@@ -43,7 +45,59 @@ class _Win32Backend:
     def __init__(self) -> None:
         if os.name != "nt":
             raise RuntimeError("Real Win32 backend is only available on Windows")
-        self.kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+        self.kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        self._configure_prototypes()
+
+    def _configure_prototypes(self) -> None:
+        k32 = self.kernel32
+        k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        k32.CreateJobObjectW.restype = wintypes.HANDLE
+
+        k32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        k32.SetInformationJobObject.restype = wintypes.BOOL
+
+        k32.QueryInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        k32.QueryInformationJobObject.restype = wintypes.BOOL
+
+        k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        k32.AssignProcessToJobObject.restype = wintypes.BOOL
+
+        k32.CreateEventW.argtypes = [
+            ctypes.c_void_p,
+            wintypes.BOOL,
+            wintypes.BOOL,
+            wintypes.LPCWSTR,
+        ]
+        k32.CreateEventW.restype = wintypes.HANDLE
+
+        k32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.OpenEventW.restype = wintypes.HANDLE
+
+        k32.SetEvent.argtypes = [wintypes.HANDLE]
+        k32.SetEvent.restype = wintypes.BOOL
+
+        k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.WaitForSingleObject.restype = wintypes.DWORD
+
+        k32.ResumeThread.argtypes = [wintypes.HANDLE]
+        k32.ResumeThread.restype = wintypes.DWORD
+
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+
+        k32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+        k32.TerminateJobObject.restype = wintypes.BOOL
 
     def create_kill_on_close_job(self) -> int:
         job = self.kernel32.CreateJobObjectW(None, None)
@@ -124,7 +178,7 @@ class _Win32Backend:
             if ok:
                 count = min(int(buf.NumberOfProcessIdsInList), max_pids)
                 return {int(buf.ProcessIdList[i]) for i in range(count) if buf.ProcessIdList[i]}
-            err = int(self.kernel32.GetLastError())
+            err = int(ctypes.get_last_error())
             if err == ERROR_MORE_DATA and buf.NumberOfAssignedProcesses > max_pids:
                 max_pids = int(buf.NumberOfAssignedProcesses) + 32
                 continue
@@ -178,6 +232,14 @@ class WindowsContainmentHandle:
     event_name: str
     backend: Any
     mode: str = "windows_job_object"
+    _job: int | None = field(default=None, init=False, repr=False)
+    _event: int | None = field(default=None, init=False, repr=False)
+    _stop_thread: threading.Thread | None = field(default=None, init=False, repr=False)
+    _stop_flag: threading.Event | None = field(default=None, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self._job = self.job_handle
+        self._event = self.stop_event_handle
 
     @property
     def pid(self) -> int:
@@ -190,23 +252,28 @@ class WindowsContainmentHandle:
         return self.process.wait(timeout=timeout)
 
     def snapshot_pids(self) -> set[int]:
-        pids = set(self.backend.query_job_pids(self.job_handle))
+        pids = set(self.backend.query_job_pids(self.job_handle)) if self._job else set()
         pids.add(self.process.pid)
         return pids
 
     def start_stop_listener(self, on_stop: Callable[[], None], stop_flag: threading.Event) -> threading.Thread:
         """Listen for the named Win32 Event on a daemon thread and invoke `on_stop` when signaled."""
+        self._stop_flag = stop_flag
 
         def _watch() -> None:
             while not stop_flag.is_set():
+                ev_handle = self._event
+                if not ev_handle:
+                    return
                 try:
-                    if self.backend.wait_event(self.stop_event_handle, 100):
+                    if self.backend.wait_event(ev_handle, 100):
                         on_stop()
                         return
                 except Exception:
                     return
 
         thread = threading.Thread(target=_watch, name=f"win-stop-{self.event_name}", daemon=True)
+        self._stop_thread = thread
         thread.start()
         return thread
 
@@ -241,10 +308,25 @@ class WindowsContainmentHandle:
         return pids
 
     def close(self) -> None:
-        with contextlib.suppress(Exception):
-            self.backend.close_handle(self.stop_event_handle)
-        with contextlib.suppress(Exception):
-            self.backend.close_handle(self.job_handle)
+        if self._stop_flag is not None:
+            self._stop_flag.set()
+        if (
+            self._stop_thread is not None
+            and self._stop_thread.is_alive()
+            and self._stop_thread is not threading.current_thread()
+        ):
+            self._stop_thread.join(timeout=2.0)
+        self._stop_thread = None
+        if self._event:
+            with contextlib.suppress(Exception):
+                self.backend.close_handle(self._event)
+        if self._job:
+            with contextlib.suppress(Exception):
+                self.backend.close_handle(self._job)
+        self._event = None
+        self._job = None
+        self.stop_event_handle = 0
+        self.job_handle = 0
 
 
 def spawn_windows_contained(
@@ -261,27 +343,45 @@ def spawn_windows_contained(
     job_handle = backend.create_kill_on_close_job()
     ev_name = stop_event_name(slot_id, port)
     event_handle = backend.create_event(ev_name)
+    proc: subprocess.Popen[bytes] | None = None
     try:
         popen_kwargs: dict[str, Any] = {
             "env": env,
             "cwd": str(cwd) if cwd is not None else None,
         }
         if os.name == "nt" and win32_backend is None:
-            # Create suspended + new process group so Job Object assignment is race-free
+            # Create suspended + no window + new process group so Job Object assignment is race-free
             # and CTRL_BREAK_EVENT targets only this worker's group.
-            popen_kwargs["creationflags"] = CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED
+            popen_kwargs["creationflags"] = (
+                CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED
+            )
         proc = subprocess.Popen(argv, **popen_kwargs)
         proc_handle = int(getattr(proc, "_handle", proc.pid))
-        backend.assign_process(job_handle, proc_handle)
-        if os.name == "nt" and win32_backend is None:
-            # Resume main thread after Job Object assignment completes
+        try:
+            backend.assign_process(job_handle, proc_handle)
+        except Exception:
             with contextlib.suppress(Exception):
+                proc.terminate()
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=2.0)
+            raise
+        if os.name == "nt" and win32_backend is None:
+            # Resume main thread after Job Object assignment completes (never suppress failures)
+            try:
                 import psutil
 
                 psutil.Process(proc.pid).resume()
+            except Exception:
+                with contextlib.suppress(Exception):
+                    proc.terminate()
+                with contextlib.suppress(Exception):
+                    proc.wait(timeout=2.0)
+                raise
     except Exception:
-        backend.close_handle(event_handle)
-        backend.close_handle(job_handle)
+        with contextlib.suppress(Exception):
+            backend.close_handle(event_handle)
+        with contextlib.suppress(Exception):
+            backend.close_handle(job_handle)
         raise
     return WindowsContainmentHandle(
         process=proc,

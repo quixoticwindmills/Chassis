@@ -1,0 +1,101 @@
+schema_version: 1
+id: "ninfer:official"
+tier: "specialized"
+default_on_match: false
+priority: 70
+display_name: "NInfer (Official)"
+description: "Official Blackwell sm_120/sm_121 Linux NInfer inference server with TOML config"
+
+hardware:
+  os: ["linux"]
+  gpu_vendor: "nvidia"
+  allow_cpu_only: false
+  sm_in: ["12.0", "12.1"]
+
+provisioning:
+  repo: "n-infer/ninfer"
+  binary_names: ["ninfer-serve", "ninfer-serve.exe"]
+  binary_relpath:
+    linux: "ninfer-serve"
+    windows: "ninfer-serve.exe"
+  strategies:
+    - method: "github_release"
+    - method: "git_auto_native"
+
+accepts:
+  - format: "ninfer"
+    detect:
+      extensions: [".ninfer"]
+
+serving:
+  protocols: ["openai", "anthropic"]
+  check_endpoint: "/health"
+  startup_timeout_s: 45
+  upstream_model_name: null
+  lora_capability: "none"
+  lora_routing_mode: "none"
+
+launch:
+  runtime: "binary"
+  base_args: ["--config", "{{config_file.path}}"]
+  config_file:
+    filename: "engine_config.toml"
+    format: "toml"
+    omit_nulls: true
+    template:
+      server:
+        host: "127.0.0.1"
+        port: "{{port | int}}"
+        cors: false
+        log_level: "{{overrides.log_level | default('info') | str}}"
+      model:
+        path: "{{artifact.path}}"
+        model_id: "{{slot.slot_id}}"
+        chat_template_file: "{{template.path}}"
+        mmproj_path: "{{mmproj}}"
+      engine:
+        max_context: "{{slot.runtime.n_ctx | int}}"
+        context_capacity: "{{overrides.context_capacity | default('auto')}}"
+        max_concurrency: "{{slot.runtime.parallel | int}}"
+        kv_dtype: "{{overrides.kv_dtype | default(kv.k) | str}}"
+        kv_capacity: "{{slot.runtime.n_ctx | int}}"
+        cuda_graph_decode: "{{overrides.cuda_graph_decode | default(true) | bool}}"
+        shared_prefix_cache: "{{overrides.shared_prefix_cache | default(true) | bool}}"
+      features:
+        vision: "{{mmproj | bool}}"
+        preserve_thinking: "{{overrides.preserve_thinking | default(true) | bool}}"
+        enable_thinking: "{{false if reasoning == 'off' else (true if reasoning in ['low', 'medium', 'high'] else null)}}"
+        reasoning_effort: "{{reasoning if reasoning in ['low', 'medium', 'high'] else null}}"
+      sampling: "{{sampler.non_null if sampler.non_null else null}}"
+      speculative:
+        backend: "{{overrides.speculative_backend | opt_str}}"
+        draft_tokens: "{{overrides.draft_tokens | default(3) | int if overrides.speculative_backend else null}}"
+        drafter_path: "{{drafter if overrides.speculative_backend else null}}"
+  p2p_disabled:
+    env: { NCCL_P2P_DISABLE: "1" }
+
+memory:
+  kv_default: "int8"
+  kv_aliases:
+    q8_0: "int8"
+    f16: "fp16"
+    bf16: "fp16"
+  kv_bits_per_element:
+    fp16: 16.0
+    int8: 8.2
+    fp8: 8.0
+    nvfp4: 4.5
+  supports_asymmetric_kv: false
+  offload_strategies: ["vram_only"]
+
+quality_shortcut_rules:
+  - id: "lossy_kv"
+    when_kv_in: ["nvfp4", "fp8", "int8"]
+    tag: "kv_dtype:{{kv.k}}"
+
+diagnostics:
+  help_args: ["--help"]
+  timings_paths:
+    prefill_tps: ["timings.prompt_per_second", "timings.prefill_tps"]
+    decode_tps: ["timings.predicted_per_second", "timings.decode_tps"]
+    prompt_eval_ms: ["timings.prompt_ms", "timings.prompt_eval_ms"]

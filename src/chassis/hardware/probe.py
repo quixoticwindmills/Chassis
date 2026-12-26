@@ -160,7 +160,8 @@ def probe_cpu(
     arch = platform.machine().lower() or "unknown"
     logical = int(psutil.cpu_count(logical=True) or 1)
     physical = int(psutil.cpu_count(logical=False) or logical)
-    model_name = platform.processor() or ""
+    raw_proc = (platform.processor() or "").strip()
+    model_name = "" if raw_proc.lower() in {"x86_64", "aarch64"} else raw_proc
     raw_flags: set[str] = set()
 
     if cpuinfo_path.exists():
@@ -208,12 +209,21 @@ def _check_cublas_major(major: int) -> bool:
         return False
 
     soname = f"libcublas.so.{major}"
-    search_dirs = [
-        Path(f"/usr/local/cuda-{major}/lib64"),
-        Path("/usr/local/cuda/lib64"),
+    search_dirs: list[Path] = [Path(f"/usr/local/cuda-{major}/lib64")]
+    for versioned in sorted(Path("/usr/local").glob(f"cuda-{major}*/lib64"), reverse=True):
+        if versioned not in search_dirs:
+            search_dirs.append(versioned)
+    search_dirs.append(Path("/usr/local/cuda/lib64"))
+    for versioned in sorted(Path("/usr/local").glob("cuda-*/lib64"), reverse=True):
+        if versioned not in search_dirs:
+            search_dirs.append(versioned)
+    for lib_dir in (
         Path("/usr/lib/x86_64-linux-gnu"),
+        Path("/usr/lib/aarch64-linux-gnu"),
         Path("/usr/lib64"),
-    ]
+    ):
+        if lib_dir not in search_dirs:
+            search_dirs.append(lib_dir)
     for env_dir in os.environ.get("LD_LIBRARY_PATH", "").split(os.pathsep):
         if env_dir:
             search_dirs.insert(0, Path(env_dir))
@@ -496,6 +506,7 @@ def probe_hardware(
     nvml = nvml_backend if nvml_backend is not None else _load_default_nvml()
     gpus: list[GpuInfo] = []
     p2p_links: list[P2PLink] = []
+    p2p_pairs: list[tuple[int, int]] = []
     driver_version: str | None = None
     cuda_version: str | None = None
 
@@ -683,6 +694,8 @@ def probe_hardware(
                         link_status = "ok"
                     else:
                         link_status = "unsupported"
+                    if link_status == "ok":
+                        p2p_pairs.append((i, j))
                     p2p_links.append(
                         P2PLink(
                             src_gpu_uuid=gpus[i].gpu_uuid,
@@ -731,6 +744,7 @@ def probe_hardware(
         cuda_version=cuda_version,
         gpus=gpus,
         p2p_links=p2p_links,
+        p2p_pairs=p2p_pairs,
         p2p_ready=p2p_ready,
         host_memory=host_memory,
         cpu=cpu,

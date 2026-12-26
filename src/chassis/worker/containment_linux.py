@@ -18,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from chassis.core.config_store import atomic_write_text
+from chassis.core.proc import ProcessIdentity, capture_process_identity, is_pid_alive
 from chassis.worker.nvml_barrier import (
     collect_linux_descendant_pids,
     find_linux_cgroup_procs_path,
@@ -95,14 +96,31 @@ class LinuxContainmentHandle:
         pids.discard(os.getpid())
         return pids
 
+    def snapshot_identities(self) -> dict[int, ProcessIdentity]:
+        """Snapshot active PIDs mapped to their OS `ProcessIdentity` (pid + start_time)."""
+        return {pid: capture_process_identity(pid) for pid in self.snapshot_pids()}
+
     def terminate_gracefully(
         self,
         *,
         grace_s: float = 5.0,
         snapshotted_pids: set[int] | None = None,
+        pid_identities: dict[int, ProcessIdentity] | None = None,
     ) -> set[int]:
         """Send SIGTERM to scope/process group, wait up to `grace_s`, then force-kill survivors."""
-        pids = set(snapshotted_pids) if snapshotted_pids is not None else self.snapshot_pids()
+        identities = dict(pid_identities) if pid_identities is not None else {}
+        pids = set(snapshotted_pids) if snapshotted_pids is not None else set(identities.keys()) or self.snapshot_pids()
+
+        def _signal_verified_pids(sig: int) -> None:
+            for pid in pids:
+                if pid <= 0 or pid == os.getpid():
+                    continue
+                ident = identities.get(pid)
+                expected = ident.start_time if ident is not None else None
+                if not is_pid_alive(pid, expected_start_time=expected):
+                    continue
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.kill(pid, sig)
 
         if self.process.poll() is None:
             if self.mode == "systemd_user_scope" and self.unit_name:
@@ -117,13 +135,11 @@ class LinuxContainmentHandle:
                 os.killpg(self.process.pid, signal.SIGTERM)
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 self.process.terminate()
-            for pid in pids:
-                with contextlib.suppress(ProcessLookupError, PermissionError):
-                    os.kill(pid, signal.SIGTERM)
+            _signal_verified_pids(signal.SIGTERM)
 
         deadline = time.monotonic() + max(0.1, grace_s)
         while time.monotonic() < deadline:
-            if self.process.poll() is not None and not self._any_pid_alive(pids):
+            if self.process.poll() is not None and not self._any_pid_alive(pids, identities):
                 return pids
             time.sleep(0.05)
 
@@ -138,24 +154,22 @@ class LinuxContainmentHandle:
                 )
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(self.process.pid, signal.SIGKILL)
-        for pid in pids:
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.kill(pid, signal.SIGKILL)
+        _signal_verified_pids(signal.SIGKILL)
         with contextlib.suppress(Exception):
             self.process.wait(timeout=2.0)
         return pids
 
     @staticmethod
-    def _any_pid_alive(pids: set[int]) -> bool:
+    def _any_pid_alive(
+        pids: set[int],
+        pid_identities: dict[int, ProcessIdentity] | None = None,
+    ) -> bool:
         for pid in pids:
             if pid <= 0 or pid == os.getpid():
                 continue
-            try:
-                os.kill(pid, 0)
-                return True
-            except ProcessLookupError:
-                continue
-            except PermissionError:
+            ident = pid_identities.get(pid) if pid_identities is not None else None
+            expected = ident.start_time if ident is not None else None
+            if is_pid_alive(pid, expected_start_time=expected):
                 return True
         return False
 

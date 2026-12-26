@@ -25,7 +25,7 @@ from chassis.core.models import (
 )
 from chassis.core.secrets import SecretsStore
 from chassis.core.workspace import Workspace
-from chassis.engines.llama_cpp import LlamaCppAdapter
+from chassis.engines.registry import build_registry
 from chassis.library.artifacts import inspect_gguf_artifact
 from chassis.worker.containment_windows import (
     signal_windows_worker_stop,
@@ -194,7 +194,7 @@ async def test_direct_worker_lifecycle_sse_and_nvml_barrier(
             workspace=ws,
             slot=slot,
             artifact=artifact,
-            adapter=LlamaCppAdapter(),
+            adapter=build_registry().get("llama.cpp:baseline"),
             binary_path=fake_bin,
             port=port,
             hw=hw,
@@ -301,7 +301,7 @@ async def test_linux_bwrap_unshare_net_isolation_and_uds_sse_bridge(
             workspace=ws,
             slot=slot,
             artifact=artifact,
-            adapter=LlamaCppAdapter(),
+            adapter=build_registry().get("llama.cpp:baseline"),
             binary_path=fake_bin,
             port=port,
             hw=hw,
@@ -460,7 +460,7 @@ async def test_windows_job_object_and_named_event_stop_contract(tmp_path: Path) 
             workspace=ws,
             slot=slot,
             artifact=artifact,
-            adapter=LlamaCppAdapter(),
+            adapter=build_registry().get("llama.cpp:baseline"),
             binary_path=fake_bin,
             port=port,
             hw=hw,

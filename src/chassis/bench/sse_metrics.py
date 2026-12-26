@@ -122,6 +122,11 @@ async def measure_sse_completion(
             raw_chunks += 1
             now = time.perf_counter()
 
+            if "error" in frame and frame["error"]:
+                err = frame["error"]
+                err_msg = err.get("message", err) if isinstance(err, dict) else err
+                raise RuntimeError(f"SSE stream returned error payload: {err_msg}")
+
             # Optional engine-reported timings (e.g. llama-server / ninfer-serve)
             if adapter is not None:
                 extracted = adapter.extract_engine_timings(frame)
@@ -148,6 +153,8 @@ async def measure_sse_completion(
                 if isinstance(delta, dict):
                     content = delta.get("content")
                     reasoning = delta.get("reasoning_content")
+                    if not (isinstance(reasoning, str) and reasoning):
+                        reasoning = delta.get("reasoning")
                     has_non_empty = False
                     if isinstance(content, str) and content:
                         content_parts.append(content)
@@ -173,6 +180,8 @@ async def measure_sse_completion(
         else (estimated_prompt_tokens if estimated_prompt_tokens is not None else max(1, len(prompt) // 4))
     )
     n_gen = usage_completion_tokens if usage_completion_tokens is not None else chunk_token_count
+    if n_gen <= 0:
+        raise RuntimeError("SSE stream completed with zero generated tokens")
 
     return compute_sse_metrics(
         t_request_sent=t_request_sent,

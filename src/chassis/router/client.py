@@ -10,9 +10,11 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urlparse, urlunparse
 
 import httpx
+
+from chassis.core.network import connect_host_for_bind
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +36,13 @@ class RouterLiveState:
     active_profile: str | None = None
     recent_stats: deque[dict[str, Any]] = field(default_factory=lambda: deque(maxlen=50))
 
+    def reset_on_disconnect(self) -> None:
+        """Reset transient live state when the SSE stream drops."""
+        self.connected = False
+        self.in_flight_requests = 0
+        self.in_flight_by_model.clear()
+        self.model_states.clear()
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "connected": self.connected,
@@ -51,6 +60,19 @@ EventCallback = Callable[[RouterEvent], Awaitable[None]]
 IdleCallback = Callable[[], Awaitable[None]]
 
 
+def _normalize_router_base_url(base_url: str) -> str:
+    raw = base_url.strip().rstrip("/")
+    parsed = urlparse(raw)
+    if not parsed.scheme or not parsed.hostname:
+        return raw
+    connect_host = connect_host_for_bind(parsed.hostname)
+    if connect_host == parsed.hostname:
+        return raw
+    host_part = f"[{connect_host}]" if ":" in connect_host else connect_host
+    netloc = f"{host_part}:{parsed.port}" if parsed.port is not None else host_part
+    return urlunparse(parsed._replace(netloc=netloc)).rstrip("/")
+
+
 class RouterClient:
     """Communicates with the decoupled llama-swap HTTP admin API and `/api/events` SSE stream."""
 
@@ -59,10 +81,12 @@ class RouterClient:
         base_url: str = "http://127.0.0.1:8080",
         *,
         api_key: str | None = None,
+        api_key_provider: Callable[[], str | None] | None = None,
         timeout_s: float = 10.0,
     ) -> None:
-        self.base_url = base_url.rstrip("/")
+        self.base_url = _normalize_router_base_url(base_url)
         self.api_key = api_key
+        self.api_key_provider = api_key_provider
         self.timeout_s = timeout_s
         self.state = RouterLiveState()
         self._stop_event = asyncio.Event()
@@ -70,9 +94,17 @@ class RouterClient:
         self._on_event: EventCallback | None = None
         self._on_idle: IdleCallback | None = None
 
+    def _current_api_key(self) -> str | None:
+        if self.api_key_provider is not None:
+            key = self.api_key_provider()
+            if key:
+                return key
+        return self.api_key
+
     def _headers(self) -> dict[str, str]:
-        if self.api_key:
-            return {"Authorization": f"Bearer {self.api_key}"}
+        key = self._current_api_key()
+        if key:
+            return {"Authorization": f"Bearer {key}"}
         return {}
 
     def _make_client(self, timeout: float | None = None) -> httpx.AsyncClient:
@@ -194,7 +226,17 @@ class RouterClient:
                     self.state.in_flight_requests = sum(self.state.in_flight_by_model.values())
 
         elif ev_type in ("ChatCompletionStats", "metrics"):
-            self.state.recent_stats.append(event_data)
+            if isinstance(payload.get("data"), list):
+                for item in payload["data"]:
+                    if isinstance(item, dict):
+                        self.state.recent_stats.append(item)
+            else:
+                self.state.recent_stats.append(event_data)
+
+        elif ev_type == "logData":
+            # Real llama-swap streams log frames on /api/events; forward without erroring
+            if not isinstance(event_data, dict):
+                event_data = {"raw": str(event_data)}
 
         elif ev_type == "ProfileChange" and (name := event_data.get("name")):
             self.state.active_profile = str(name)
@@ -250,10 +292,10 @@ class RouterClient:
                         elif line.startswith("data:"):
                             data_lines.append(line[5:].lstrip())
             except asyncio.CancelledError:
-                self.state.connected = False
+                self.state.reset_on_disconnect()
                 raise
             except Exception:
-                self.state.connected = False
+                self.state.reset_on_disconnect()
                 with contextlib.suppress(TimeoutError):
                     await asyncio.wait_for(self._stop_event.wait(), timeout=backoff_s)
                 backoff_s = min(5.0, backoff_s * 2.0)

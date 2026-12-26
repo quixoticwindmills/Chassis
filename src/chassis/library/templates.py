@@ -15,22 +15,27 @@ from pydantic import BaseModel, Field
 
 from chassis.core.config_store import atomic_write_json, atomic_write_text, read_json
 from chassis.core.models import utc_now_iso
+from chassis.core.paths import safe_resolve_under, validate_safe_segment
 from chassis.core.workspace import Workspace
 
 # Patterns known to break or diverge in llama.cpp's C++ `minja` Jinja subset
 _MINJA_UNSUPPORTED_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\{%\s*(import|from|include|extends)\b"), "Template uses import/include/extends (unsupported by minja)."),
     (re.compile(r"\|\s*regex_replace\b"), "Filter `regex_replace` is not supported in minja."),
-    (re.compile(r"\b(enumerate|zip)\s*\("), "Python builtin `enumerate()`/`zip()` is unsupported in minja."),
-    (re.compile(r"\.update\s*\("), "Mutating dict `.update()` is unsupported in minja; use namespace or explicit dict literals."),
+    (re.compile(r"\b(enumerate|zip|isinstance)\s*\("), "Python builtin `enumerate()`/`zip()`/`isinstance()` is unsupported in minja."),
+    (re.compile(r"\.(update|setdefault|pop)\s*\("), "Mutating dict methods `.update()`/`.setdefault()`/`.pop()` are unsupported in minja."),
     (re.compile(r"\[\s*[a-zA-Z0-9_]+\s+for\s+[a-zA-Z0-9_]+\s+in\s+"), "Python list comprehensions are unsupported in minja."),
+    (re.compile(r"\{[^{}%]+:[^{}%]+\s+for\s+[a-zA-Z0-9_]+\s+in\s+"), "Python dict comprehensions are unsupported in minja."),
 ]
+
+_HF_REPO_ID_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 
 STANDARD_FIXTURE_MESSAGES: list[dict[str, Any]] = [
     {"role": "system", "content": "You are a concise coding assistant."},
     {"role": "user", "content": "Check the weather in Boston."},
     {
         "role": "assistant",
+        "reasoning_content": "I should call the weather tool for Boston.",
         "content": "",
         "tool_calls": [
             {
@@ -43,6 +48,21 @@ STANDARD_FIXTURE_MESSAGES: list[dict[str, Any]] = [
     {"role": "tool", "tool_call_id": "call_001", "name": "get_weather", "content": '{"temp_f": 42}'},
     {"role": "assistant", "content": "It is 42F in Boston."},
     {"role": "user", "content": "Thanks! Summarize in one word."},
+]
+
+DICT_ARGS_FIXTURE_MESSAGES: list[dict[str, Any]] = [
+    {"role": "user", "content": "Check the weather in Boston."},
+    {
+        "role": "assistant",
+        "content": "",
+        "tool_calls": [
+            {
+                "id": "call_001",
+                "type": "function",
+                "function": {"name": "get_weather", "arguments": {"city": "Boston"}},
+            }
+        ],
+    },
 ]
 
 STANDARD_FIXTURE_TOOLS: list[dict[str, Any]] = [
@@ -129,6 +149,18 @@ def validate_template_dialect(jinja_source: str) -> TemplateDialectReport:
             errors.append("Template rendered empty output against standard multi-turn fixture.")
         else:
             jinja2_ok = True
+            # Secondary smoke test with dict-typed tool_calls arguments (do not fail valid templates).
+            try:
+                tpl.render(
+                    messages=DICT_ARGS_FIXTURE_MESSAGES,
+                    tools=STANDARD_FIXTURE_TOOLS,
+                    bos_token="<s>",
+                    eos_token="</s>",
+                    add_generation_prompt=True,
+                    enable_thinking=True,
+                )
+            except Exception as dict_exc:
+                warnings.append(f"Dict-typed tool_calls arguments render error: {dict_exc}")
     except Exception as exc:
         errors.append(f"Jinja2 render error: {exc}")
 
@@ -144,11 +176,40 @@ def validate_template_dialect(jinja_source: str) -> TemplateDialectReport:
     )
 
 
-def _sanitize_template_id(raw_id: str) -> str:
-    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "-", raw_id.strip()).strip("-")
-    if not cleaned:
-        raise ValueError(f"Invalid template_id: {raw_id!r}")
+def _validate_hf_repo_id(repo_id: str) -> str:
+    cleaned = repo_id.strip()
+    if not _HF_REPO_ID_RE.match(cleaned):
+        raise ValueError(f"Invalid Hugging Face repo_id: {repo_id!r}")
+    owner, name = cleaned.split("/", 1)
+    if owner in {".", ".."} or name in {".", ".."} or ".." in owner or ".." in name:
+        raise ValueError(f"Invalid Hugging Face repo_id: {repo_id!r}")
     return cleaned
+
+
+def _extract_chat_template_from_tokenizer_config(
+    tok_cfg: dict[str, Any],
+    *,
+    preferred_name: str | None = None,
+) -> str:
+    tpl = tok_cfg.get("chat_template")
+    if isinstance(tpl, str) and tpl.strip():
+        return tpl
+    if isinstance(tpl, list):
+        entries = [e for e in tpl if isinstance(e, dict) and isinstance(e.get("template"), str) and e["template"].strip()]
+        if preferred_name:
+            for e in entries:
+                if e.get("name") == preferred_name:
+                    return str(e["template"])
+        for e in entries:
+            if e.get("name") == "default":
+                return str(e["template"])
+        if entries:
+            return str(entries[0]["template"])
+    raise ValueError("No valid chat_template found in tokenizer_config.json")
+
+
+def _sanitize_template_id(raw_id: str) -> str:
+    return validate_safe_segment(raw_id, field_name="template_id", allow_dot_inside=True)
 
 
 class ChatTemplateRegistry:
@@ -159,11 +220,11 @@ class ChatTemplateRegistry:
 
     def template_path(self, template_id: str) -> Path:
         safe = _sanitize_template_id(template_id)
-        return self.workspace.templates_dir / f"{safe}.jinja"
+        return safe_resolve_under(self.workspace.templates_dir, f"{safe}.jinja", allow_self=False)
 
     def meta_path(self, template_id: str) -> Path:
         safe = _sanitize_template_id(template_id)
-        return self.workspace.templates_dir / f"{safe}.meta.json"
+        return safe_resolve_under(self.workspace.templates_dir, f"{safe}.meta.json", allow_self=False)
 
     def register_source(
         self,
@@ -219,25 +280,36 @@ class ChatTemplateRegistry:
         strict: bool = True,
     ) -> ChatTemplateRecord:
         """Fetch a `.jinja` template (or `tokenizer_config.json` fallback) from Hugging Face."""
+        safe_repo = _validate_hf_repo_id(repo_id)
+        if not filename or "\x00" in filename or "\\" in filename:
+            raise ValueError(f"Invalid template filename: {filename!r}")
+        rel_path = safe_resolve_under(self.workspace.templates_dir, filename, allow_self=False)
+        safe_filename = rel_path.relative_to(self.workspace.templates_dir.resolve()).as_posix()
+
         headers = {"Authorization": f"Bearer {hf_token}"} if hf_token else {}
-        url = f"https://huggingface.co/{repo_id}/resolve/main/{filename}"
+        url = f"https://huggingface.co/{safe_repo}/resolve/main/{safe_filename}"
         async with httpx.AsyncClient(proxy=proxy_url, headers=headers, follow_redirects=True, timeout=30.0) as client:
             resp = await client.get(url)
             if resp.status_code == 200:
                 jinja_text = resp.text
             else:
-                # Fallback to tokenizer_config.json["chat_template"]
-                tok_url = f"https://huggingface.co/{repo_id}/resolve/main/tokenizer_config.json"
+                # Fallback to tokenizer_config.json["chat_template"] (supports str and HF list format)
+                tok_url = f"https://huggingface.co/{safe_repo}/resolve/main/tokenizer_config.json"
                 tok_resp = await client.get(tok_url)
                 tok_resp.raise_for_status()
                 tok_cfg = tok_resp.json()
-                tpl = tok_cfg.get("chat_template")
-                if not isinstance(tpl, str) or not tpl.strip():
-                    raise ValueError(f"No chat_template found in {repo_id}")
-                jinja_text = tpl
+                preferred_name = Path(safe_filename).stem if Path(safe_filename).stem != "chat_template" else None
+                jinja_text = _extract_chat_template_from_tokenizer_config(
+                    tok_cfg, preferred_name=preferred_name
+                )
 
-        tid = template_id or repo_id.replace("/", "-")
-        return self.register_source(tid, jinja_text, source=f"hf:{repo_id}/{filename}", strict=strict)
+        if template_id:
+            tid = template_id
+        else:
+            stem = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(safe_filename).stem).strip("-")
+            repo_slug = safe_repo.replace("/", "-")
+            tid = f"{repo_slug}-{stem}" if stem else repo_slug
+        return self.register_source(tid, jinja_text, source=f"hf:{safe_repo}/{safe_filename}", strict=strict)
 
     def list_templates(self) -> list[ChatTemplateRecord]:
         if not self.workspace.templates_dir.is_dir():

@@ -47,17 +47,20 @@ MATRIX_COLUMNS: tuple[str, ...] = (
 
 # Regexes to scrub accidental local file paths, home dirs, IPv4 addresses, or tokens
 _PATH_SCRUB_RE = re.compile(r"(?:/home/[^/\s]+|/Users/[^/\s]+|[A-Za-z]:\\Users\\[^\\\s]+)")
-_IP_SCRUB_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_IPV4_OCTET = r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)"
+_IP_SCRUB_RE = re.compile(rf"(?<![\w.])(?:{_IPV4_OCTET}\.){{3}}{_IPV4_OCTET}(?![\w.])")
 _SECRET_SCRUB_RE = re.compile(r"\b(?:hf_[A-Za-z0-9]{10,}|chs_[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9]{10,})\b")
+_VERSION_COLUMNS = frozenset({"OS & Driver", "Version"})
 
 
-def scrub_text(value: Any) -> str:
+def scrub_text(value: Any, *, skip_ip: bool = False) -> str:
     """Strip hostnames, usernames, local home paths, IPs, and tokens from exported matrix fields."""
     if value is None:
         return ""
     s = str(value)
     s = _PATH_SCRUB_RE.sub("<redacted-path>", s)
-    s = _IP_SCRUB_RE.sub("<redacted-ip>", s)
+    if not skip_ip:
+        s = _IP_SCRUB_RE.sub("<redacted-ip>", s)
     s = _SECRET_SCRUB_RE.sub("<redacted-secret>", s)
     return s
 
@@ -82,11 +85,24 @@ def build_matrix_row(
         peak_vram_mib = 0
 
     ram_gib = round(hw.host_memory.ram_total_mib / 1024.0, 1)
-    pcie_desc = (
-        f"Gen{hw.gpus[0].pcie_gen}x{hw.gpus[0].pcie_width}/P2P={'yes' if hw.p2p_ready else 'no'}"
-        if hw.gpus and hw.gpus[0].pcie_gen and hw.gpus[0].pcie_width
-        else f"P2P={'yes' if hw.p2p_ready else 'no'}"
-    )
+    trial_gpus = []
+    if gpu_metrics:
+        metric_uuids = {str(m.get("gpu_uuid")) for m in gpu_metrics if m.get("gpu_uuid")}
+        metric_pcis = {str(m.get("pci_bus_id")) for m in gpu_metrics if m.get("pci_bus_id")}
+        for g in hw.gpus:
+            if (metric_uuids and g.gpu_uuid in metric_uuids) or (metric_pcis and g.pci_bus_id in metric_pcis):
+                trial_gpus.append(g)
+    if not trial_gpus and hw.gpus:
+        trial_gpus = [hw.gpus[0]]
+    pcie_parts = [
+        f"Gen{g.pcie_gen}x{g.pcie_width}"
+        for g in trial_gpus
+        if g.pcie_gen and g.pcie_width
+    ]
+    if pcie_parts:
+        pcie_desc = f"{'/'.join(dict.fromkeys(pcie_parts))}/P2P={'yes' if hw.p2p_ready else 'no'}"
+    else:
+        pcie_desc = f"P2P={'yes' if hw.p2p_ready else 'no'}"
     os_driver = f"{hw.os_name} / {hw.driver_version or 'n/a'}"
     model_col = f"{scrub_text(artifact_label)} ({artifact_sha256[:12]})"
 
@@ -156,14 +172,24 @@ async def query_local_matrix_rows(
     trials = [dict(r) for r in await cur.fetchall()]
     await cur.close()
 
+    # Batch-fetch per-GPU metrics for all trials in one query to avoid N+1 SQLite round-trips.
+    metrics_by_trial: dict[str, list[dict[str, Any]]] = {}
+    trial_ids = [str(t["trial_id"]) for t in trials]
+    if trial_ids:
+        placeholders = ",".join("?" for _ in trial_ids)
+        g_cur = await db.conn.execute(
+            f"SELECT * FROM benchmark_gpu_metrics WHERE trial_id IN ({placeholders}) "
+            "ORDER BY trial_id ASC, pci_bus_id ASC",
+            tuple(trial_ids),
+        )
+        for r in await g_cur.fetchall():
+            d = dict(r)
+            metrics_by_trial.setdefault(str(d["trial_id"]), []).append(d)
+        await g_cur.close()
+
     rows: list[dict[str, Any]] = []
     for trial in trials:
-        g_cur = await db.conn.execute(
-            "SELECT * FROM benchmark_gpu_metrics WHERE trial_id = ? ORDER BY pci_bus_id ASC",
-            (trial["trial_id"],),
-        )
-        g_metrics = [dict(r) for r in await g_cur.fetchall()]
-        await g_cur.close()
+        g_metrics = metrics_by_trial.get(str(trial["trial_id"]), [])
 
         sha = str(trial["artifact_sha256"])
         art_label, quant = (
@@ -189,7 +215,9 @@ def export_matrix_csv(rows: list[dict[str, Any]], *, delimiter: str = ",") -> st
     writer = csv.DictWriter(buf, fieldnames=list(MATRIX_COLUMNS), delimiter=delimiter, extrasaction="ignore")
     writer.writeheader()
     for row in rows:
-        writer.writerow({col: scrub_text(row.get(col, "")) for col in MATRIX_COLUMNS})
+        writer.writerow(
+            {col: scrub_text(row.get(col, ""), skip_ip=col in _VERSION_COLUMNS) for col in MATRIX_COLUMNS}
+        )
     return buf.getvalue()
 
 
@@ -200,7 +228,17 @@ def export_matrix_tsv(rows: list[dict[str, Any]]) -> str:
 
 def export_matrix_jsonl(rows: list[dict[str, Any]]) -> str:
     lines = [
-        json.dumps({col: row.get(col, "") for col in MATRIX_COLUMNS}, ensure_ascii=False)
+        json.dumps(
+            {
+                col: (
+                    scrub_text(row.get(col, ""), skip_ip=col in _VERSION_COLUMNS)
+                    if isinstance(row.get(col, ""), str)
+                    else row.get(col, "")
+                )
+                for col in MATRIX_COLUMNS
+            },
+            ensure_ascii=False,
+        )
         for row in rows
     ]
     return "\n".join(lines) + ("\n" if lines else "")
@@ -210,7 +248,12 @@ def export_matrix_markdown(rows: list[dict[str, Any]]) -> str:
     header = "| " + " | ".join(MATRIX_COLUMNS) + " |"
     sep = "| " + " | ".join("---" for _ in MATRIX_COLUMNS) + " |"
     body = [
-        "| " + " | ".join(scrub_text(row.get(col, "")).replace("|", "\\|") for col in MATRIX_COLUMNS) + " |"
+        "| "
+        + " | ".join(
+            scrub_text(row.get(col, ""), skip_ip=col in _VERSION_COLUMNS).replace("|", "\\|")
+            for col in MATRIX_COLUMNS
+        )
+        + " |"
         for row in rows
     ]
     return "\n".join([header, sep, *body]) + "\n"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -43,6 +44,10 @@ class Workspace:
     @property
     def slots_dir(self) -> Path:
         return self.config_dir / "slots.d"
+
+    @property
+    def engines_dir(self) -> Path:
+        return self.config_dir / "engines.d"
 
     @property
     def roles_yaml(self) -> Path:
@@ -152,6 +157,7 @@ class Workspace:
             self.root,
             self.config_dir,
             self.slots_dir,
+            self.engines_dir,
             self.bench_profiles_dir,
             self.plugins_dir,
             self.data_dir,
@@ -216,12 +222,55 @@ class Workspace:
                 f"Version '{target_version}' not found for component '{component}'"
             )
 
-        candidate = (self.root / ver_info.install_dir / ver_info.binary_relpath).resolve()
-        pkg_root = self.bin_pkg_dir.resolve()
-        try:
-            candidate.relative_to(pkg_root)
-        except ValueError as exc:
+        # Lexical containment check (reject `..` traversal) without dereferencing
+        # the final `bin/python` symlink inside `data/venvs/` so `pyvenv.cfg` stays active.
+        raw_parts = (*Path(ver_info.install_dir).parts, *Path(ver_info.binary_relpath).parts)
+        if any(part == ".." for part in raw_parts) or Path(ver_info.install_dir).is_absolute() or Path(ver_info.binary_relpath).is_absolute():
             raise WorkspaceError(
-                f"Resolved binary path {candidate} escapes confined bin/pkg directory {pkg_root}"
-            ) from exc
-        return candidate
+                f"Resolved path escapes confined bin/pkg or venvs directory (traversal/absolute segment in '{component}')"
+            )
+
+        lexical_candidate = Path(os.path.normpath(str(self.root / ver_info.install_dir / ver_info.binary_relpath)))
+        pkg_root = self.bin_pkg_dir.resolve()
+        venvs_root = self.venvs_dir.resolve()
+        py_root = self.python_dir.resolve()
+
+        in_pkg = lexical_candidate.is_relative_to(pkg_root)
+        in_venvs = lexical_candidate.is_relative_to(venvs_root)
+
+        if not (in_pkg or in_venvs):
+            raise WorkspaceError(
+                f"Resolved binary path {lexical_candidate} escapes confined bin/pkg or venvs directory"
+            )
+
+        if in_pkg:
+            resolved_pkg = lexical_candidate.resolve()
+            if not resolved_pkg.is_relative_to(pkg_root):
+                raise WorkspaceError(
+                    f"Resolved binary path {resolved_pkg} escapes confined bin/pkg directory {pkg_root}"
+                )
+            return resolved_pkg
+
+        # For data/venvs/ entries: ensure no intermediate directory symlink escapes venvs/,
+        # while still permitting the final `bin/python` symlink to point into confined data/python/
+        # or allowed system Python prefixes.
+        if not lexical_candidate.parent.resolve().is_relative_to(venvs_root):
+            raise WorkspaceError(
+                f"Venv directory path {lexical_candidate.parent} resolves outside confined venvs directory {venvs_root}"
+            )
+        if lexical_candidate.is_symlink():
+            target = lexical_candidate.resolve()
+            allowed_targets = [
+                venvs_root,
+                py_root,
+                Path(sys.base_prefix).resolve(),
+                Path("/usr"),
+                Path("/opt"),
+                Path("/bin"),
+                Path("/lib"),
+            ]
+            if not any(target.is_relative_to(root) for root in allowed_targets):
+                raise WorkspaceError(
+                    f"Venv symlink target {target} escapes allowed Python roots"
+                )
+        return lexical_candidate

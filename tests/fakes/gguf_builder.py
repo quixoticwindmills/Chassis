@@ -21,11 +21,21 @@ def _pack_string(s: str) -> bytes:
     return struct.pack("<Q", len(encoded)) + encoded
 
 
-def write_synthetic_gguf(path: Path, metadata: dict[str, Any], *, version: int = 3) -> Path:
-    """Write a minimal valid GGUF binary header with the given metadata KV entries."""
+def write_synthetic_gguf(
+    path: Path,
+    metadata: dict[str, Any],
+    *,
+    version: int = 3,
+    tensors: list[tuple[str, list[int], int, int]] | None = None,
+) -> Path:
+    """Write a minimal valid GGUF binary header with optional tensor info entries.
+
+    Each entry in `tensors` is `(name, dims, ggml_type_id, offset)`.
+    """
+    tensor_list = tensors or []
     chunks: list[bytes] = [
         GGUF_MAGIC,
-        struct.pack("<IQQ", version, 0, len(metadata)),
+        struct.pack("<IQQ", version, len(tensor_list), len(metadata)),
     ]
     for key, value in metadata.items():
         chunks.append(_pack_string(key))
@@ -44,6 +54,12 @@ def write_synthetic_gguf(path: Path, metadata: dict[str, Any], *, version: int =
                 chunks.append(struct.pack("<I", v))
         else:
             raise TypeError(f"Unsupported test GGUF metadata type for {key}: {type(value)}")
+    for t_name, t_dims, t_type, t_offset in tensor_list:
+        chunks.append(_pack_string(t_name))
+        chunks.append(struct.pack("<I", len(t_dims)))
+        for d in t_dims:
+            chunks.append(struct.pack("<Q", d))
+        chunks.append(struct.pack("<IQ", t_type, t_offset))
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(b"".join(chunks))
     return path

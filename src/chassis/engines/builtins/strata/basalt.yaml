@@ -1,0 +1,156 @@
+schema_version: 1
+id: "strata:basalt"
+tier: "specialized"
+default_on_match: false
+priority: 75
+display_name: "Basalt (Blackwell)"
+description: "Blackwell sm_120 NVFP4 inference engine with strict v2 JSON config"
+
+hardware:
+  os: ["linux", "windows"]
+  gpu_vendor: "nvidia"
+  allow_cpu_only: false
+  sm_in: ["12.0"]
+
+runtime_prereqs:
+  cuda_min: "13.0"
+  required_libs: ["cublas_13"]
+  required_cpu_simd: ["avx2"]
+
+provisioning:
+  repo: "jesdga95/basalt"
+  binary_names: ["basalt", "basalt.exe"]
+  binary_relpath:
+    linux: "basalt"
+    windows: "basalt.exe"
+  strategies:
+    - method: "github_release"
+    - method: "git_auto_native"
+
+accepts:
+  - format: "basalt"
+    detect:
+      extensions: [".basalt"]
+
+serving:
+  protocols: ["openai", "anthropic"]
+  check_endpoint: "/health"
+  startup_timeout_s: 45
+  upstream_model_name: "{{slot.slot_id}}"
+  lora_capability: "none"
+  lora_routing_mode: "none"
+
+launch:
+  runtime: "binary"
+  base_args: ["serve", "--config", "{{config_file.path}}"]
+  config_file:
+    filename: "engine_config.json"
+    format: "json"
+    omit_nulls: true
+    template:
+      version: 2
+      models:
+        - model: "{{artifact.path}}"
+          alias: "{{slot.slot_id}}"
+          kv: "{{kv.k}}"
+          max-context: "{{slot.runtime.n_ctx | int}}"
+          max-running: "{{slot.runtime.parallel | int}}"
+          gpu: "{{overrides.gpu | default(gpu_ordinals_csv if placement.gpu_count > 1 else null)}}"
+          gpu-mode: "{{overrides.gpu_mode}}"
+          vision: "{{overrides.vision | default('dynamic' if (slot.runtime.enable_vision and artifact.mmproj_path) else null)}}"
+          drafter: "{{overrides.drafter | in_set(['mtp', 'dflash2', 'dmtp'])}}"
+          spec: "{{overrides.spec | opt_int}}"
+          relaxed-drafting: "{{overrides.relaxed_drafting | opt_float}}"
+          temperature: "{{sampler.temperature}}"
+          top-p: "{{sampler.top_p}}"
+          top-k: "{{sampler.top_k}}"
+          min-p: "{{sampler.min_p}}"
+          repetition-penalty: "{{sampler.repeat_penalty}}"
+          presence-penalty: "{{sampler.presence_penalty}}"
+          frequency-penalty: "{{sampler.frequency_penalty}}"
+          seed: "{{sampler.seed}}"
+          reasoning-budget-tokens: "{{0 if reasoning == 'off' else null}}"
+          reasoning-effort: "{{reasoning if reasoning in ['low', 'medium', 'high'] else null}}"
+          kv-resident: "{{overrides.kv_resident}}"
+          route-tail-skip: "{{overrides.route_tail_skip | default(true if overrides.tail_skip else null)}}"
+          route-prior: "{{overrides.route_prior}}"
+          thinking-loop-tokens: "{{overrides.thinking_loop_tokens | opt_int | default(overrides.thinking_loop_guard | int_or_default(4096))}}"
+      engine:
+        release-vram-commit: true
+        ram-reserve-mib: "{{overrides.ram_reserve_mib | default(4096) | int}}"
+        gpu-only-full: "{{true if (offload == 'vram_only' and overrides.gpu_only_full) else null}}"
+        resident-experts: "{{true if offload == 'moe_ram_offload' else null}}"
+        resident-budget-gib: "{{overrides.resident_budget_gib if offload == 'moe_ram_offload' else null}}"
+        mmap-experts: "{{true if offload == 'tiered_ssd_offload' else null}}"
+        vram-reserve-mib: "{{overrides.vram_reserve_mib | opt_int}}"
+        $merge: "{{overrides.engine}}"
+      server:
+        host: "127.0.0.1"
+        port: "{{port | int}}"
+  p2p_disabled:
+    env: { NCCL_P2P_DISABLE: "1" }
+
+memory:
+  kv_default: "int8"
+  kv_aliases:
+    f16: "fp16"
+    bf16: "fp16"
+    fp32: "f32"
+    q8_0: "int8"
+    fp8_e4m3: "fp8"
+    q4_0: "nvfp4"
+  kv_bits_per_element:
+    fp16: 16.0
+    f32: 32.0
+    int8: 8.2
+    fp8: 8.0
+    k8v5: 6.8
+    k8v4: 6.2
+    nvfp4: 4.5
+  supports_asymmetric_kv: false
+  offload_strategies: ["vram_only", "moe_ram_offload", "tiered_ssd_offload"]
+
+quality_shortcut_rules:
+  - id: "nvfp4_intrinsic"
+    always: true
+    tag: "quant:nvfp4"
+    skip_if_contains: "nvfp4"
+  - id: "lossy_kv"
+    when_kv_in: ["int8", "fp8", "nvfp4", "k8v4", "k8v5"]
+    tag: "kv_quant:{{kv.k}}"
+  - id: "tail_skip"
+    when_override_truthy: ["tail_skip", "route_tail_skip"]
+    or_extra_arg: "--route-tail-skip"
+    tag: "tail_skip"
+  - id: "thinking_loop_guard"
+    when_override_truthy: ["thinking_loop_guard", "thinking_loop_tokens"]
+    or_extra_arg: "--thinking-loop-tokens"
+    tag: "thinking_loop_guard"
+  - id: "relaxed_drafting"
+    when_override_present: "relaxed_drafting"
+    tag: "relaxed_drafting"
+  - id: "route_prior"
+    when_override_present: "route_prior"
+    tag: "route_prior"
+
+tuning_knobs:
+  - name: "kv_quant"
+    tier: "quick"
+    applies_to: "runtime.kv_quant"
+    values: ["fp16", "int8", "k8v4"]
+    quality_shortcut_when_not: ["fp16"]
+  - name: "kv_resident"
+    tier: "reasonable"
+    override_key: "kv_resident"
+    values: [true, false]
+    default: true
+
+diagnostics:
+  help_args: ["serve", "--help"]
+  fallback_help_args: ["--help"]
+  doctor_commands:
+    - { name: "native_basalt_doctor", args: ["doctor"], timeout_s: 15 }
+  timings_paths:
+    prefill_tps: ["timings.prompt_per_second", "timings.prefill_tps"]
+    decode_tps: ["timings.predicted_per_second", "timings.decode_tps"]
+    prompt_eval_ms: ["timings.prompt_ms", "timings.prompt_eval_ms"]

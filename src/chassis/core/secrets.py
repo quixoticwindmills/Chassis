@@ -3,12 +3,23 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
+import re
 import secrets as py_secrets
 from pathlib import Path
 from typing import Any
 
 from chassis.core.config_store import atomic_write_text, atomic_write_yaml, read_yaml
 from chassis.core.workspace import Workspace
+
+_ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+
+
+def _validate_env_entry(key: str, value: str) -> None:
+    if not _ENV_KEY_RE.fullmatch(key):
+        raise ValueError(f"Invalid secret key name: {key!r}")
+    if any(ch in value for ch in ("\r", "\n", "\x00")):
+        raise ValueError(f"Secret value for {key!r} must not contain newlines or NUL bytes")
 
 
 def hash_api_key(plaintext_key: str) -> str:
@@ -66,6 +77,7 @@ class SecretsStore:
             "# Chassis control-plane secrets (chmod 0600). Never mounted into workers.",
         ]
         for key in sorted(values):
+            _validate_env_entry(key, values[key])
             val = values[key].replace("\\", "\\\\").replace('"', '\\"')
             lines.append(f'{key}="{val}"')
         content = "\n".join(lines) + "\n"
@@ -156,7 +168,11 @@ class SecretsStore:
 
     def verify_router_api_key(self, plaintext_key: str) -> bool:
         hashed = hash_api_key(plaintext_key)
-        return hashed in self.load_auth_keys()
+        matched = False
+        for candidate in self.load_auth_keys():
+            if hmac.compare_digest(hashed, candidate):
+                matched = True
+        return matched
 
     def backup_auth_yaml(self, backup_name: str = "auth.yaml.lease.bak") -> Path | None:
         """Atomically copy current auth.yaml (if present) to a chmod-0600 backup file."""

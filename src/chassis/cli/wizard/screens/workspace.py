@@ -10,6 +10,8 @@ from textual.screen import Screen
 from textual.widgets import Button, Footer, Header, Input, Static
 
 from chassis.cli.wizard.state import quick_scan_model_roots
+from chassis.core.workspace import Workspace
+from chassis.engines.registry import build_registry
 
 
 class WorkspaceScreen(Screen[None]):
@@ -79,7 +81,9 @@ class WorkspaceScreen(Screen[None]):
         if not valid:
             hint.update("")
             return
-        found = quick_scan_model_roots(valid, limit=50)
+        cfg = self.app.wizard_config  # type: ignore[attr-defined]
+        home_val = self.query_one("#input-home", Input).value.strip() or cfg.chassis_home
+        found = quick_scan_model_roots(valid, limit=50, registry=build_registry(Workspace(home_val)))
         if found:
             suffix = "+" if len(found) >= 50 else ""
             hint.update(f"✓ Found {len(found)}{suffix} existing model file(s) in external folder(s).")

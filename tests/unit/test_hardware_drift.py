@@ -76,6 +76,7 @@ def test_probe_heterogeneous_dual_gpu_and_p2p() -> None:
     assert hw_ok.gpus[1].display_attached is False
     assert hw_ok.gpus[1].pci_bus_id == "0000:0a:00.0"
     assert hw_ok.p2p_ready is True
+    assert hw_ok.p2p_pairs == [(0, 1)]
     assert len(hw_ok.p2p_links) == 1
     assert hw_ok.p2p_links[0].status == "ok"
 
@@ -85,6 +86,7 @@ def test_probe_heterogeneous_dual_gpu_and_p2p() -> None:
         host_memory_reader=_fixed_host_mem,
     )
     assert hw_no_p2p.p2p_ready is False
+    assert hw_no_p2p.p2p_pairs == []
     assert hw_no_p2p.p2p_links[0].status == "unsupported"
 
 
@@ -293,3 +295,82 @@ def test_probe_pcie_max_vs_idle_curr_rebar_nvlink_cpu_and_readiness(tmp_path: Pa
     assert "RLIMIT_MEMLOCK" in joined
     assert "glibc 2.35" in joined
     assert "libcublas.so.13" in joined
+
+
+def test_probe_cpu_ignores_arch_only_processor_string(tmp_path: Path, monkeypatch) -> None:
+    from chassis.hardware.probe import probe_cpu
+
+    fake_cpuinfo = tmp_path / "cpuinfo"
+    fake_cpuinfo.write_text(
+        "processor\t: 0\nmodel name\t: AMD Ryzen 9 9950X\nflags\t\t: avx2 fma\n",
+        encoding="utf-8",
+    )
+    fake_numa = tmp_path / "online"
+    fake_numa.write_text("0\n", encoding="utf-8")
+
+    monkeypatch.setattr("chassis.hardware.probe.platform.processor", lambda: "x86_64")
+    cpu_x86 = probe_cpu(cpuinfo_path=fake_cpuinfo, numa_online_path=fake_numa)
+    assert cpu_x86.model_name == "AMD Ryzen 9 9950X"
+
+    monkeypatch.setattr("chassis.hardware.probe.platform.processor", lambda: "aarch64")
+    cpu_arm = probe_cpu(cpuinfo_path=fake_cpuinfo, numa_online_path=fake_numa)
+    assert cpu_arm.model_name == "AMD Ryzen 9 9950X"
+
+
+def test_drift_gpu_pool_swap_rekeys_capacities_and_observed_peaks(tmp_path: Path) -> None:
+    ws = Workspace(tmp_path / "ws")
+    ws.ensure_layout()
+    store = ConfigStore(ws)
+
+    nvml_boot1 = make_heterogeneous_dual_nvml(p2p_ok=True)
+    hw1 = probe_hardware(nvml_backend=nvml_boot1, host_memory_reader=_fixed_host_mem)
+    store.save_hardware(hw1)
+
+    slot_dual = SlotConfig(
+        slot_id="dual-swap-slot",
+        status="ready",
+        artifact_id="sha256:swap",
+        engine_component="llama.cpp:baseline",
+        placement=SlotPlacement(
+            gpus=[
+                SlotGpuBinding(
+                    pool="gpu0",
+                    pci_bus_id=hw1.gpus[0].pci_bus_id,
+                    gpu_uuid=hw1.gpus[0].gpu_uuid,
+                ),
+                SlotGpuBinding(
+                    pool="gpu1",
+                    pci_bus_id=hw1.gpus[1].pci_bus_id,
+                    gpu_uuid=hw1.gpus[1].gpu_uuid,
+                ),
+            ],
+            observed_peak_mib={"gpu0": 20000, "gpu1": 28000},
+            calibrated_capacities_mib={"gpu0": 22000, "gpu1": 30000},
+        ),
+    )
+    store.save_slot(slot_dual)
+
+    # Swap GPU enumeration order on boot 2 (gpu0 <-> gpu1)
+    nvml_boot2 = FakeNVML(
+        gpus=[
+            FakeGpuState(**nvml_boot1.gpus[1].__dict__),
+            FakeGpuState(**nvml_boot1.gpus[0].__dict__),
+        ],
+        driver_version=nvml_boot1.driver_version,
+        cuda_driver_version=nvml_boot1.cuda_driver_version,
+        p2p_ok=True,
+    )
+    hw2 = probe_hardware(nvml_backend=nvml_boot2, host_memory_reader=_fixed_host_mem)
+    report = reconcile_hardware_drift(store, hw2)
+
+    assert report.drifted is True
+    assert "dual-swap-slot" in report.affected_slots
+
+    reloaded = store.load_slot("dual-swap-slot")
+    assert reloaded is not None
+    assert reloaded.status == "needs_recalibration"
+    assert reloaded.placement.gpus[0].pool == "gpu1"
+    assert reloaded.placement.gpus[1].pool == "gpu0"
+    assert reloaded.placement.calibrated_capacities_mib == {"gpu1": 22000, "gpu0": 30000}
+    assert reloaded.placement.observed_peak_mib == {"gpu1": 20000, "gpu0": 28000}
+    assert any("gpu_pool_reindexed" in r for r in reloaded.drift_reasons)

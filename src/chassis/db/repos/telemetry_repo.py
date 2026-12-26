@@ -45,6 +45,7 @@ class RollupResult:
     rollup_buckets_written: int
     gpu_samples_pruned: int
     host_samples_pruned: int
+    host_rollup_buckets_written: int = 0
 
 
 class TelemetryRepository:
@@ -165,13 +166,34 @@ class TelemetryRepository:
         await cur.close()
         return [dict(r) for r in rows]
 
+    async def query_host_rollups(
+        self,
+        *,
+        since_ts: int | None = None,
+        limit: int = 1000,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if since_ts is not None:
+            clauses.append("bucket_ts >= ?")
+            params.append(int(since_ts))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(int(limit))
+        cur = await self.db.conn.execute(
+            f"SELECT * FROM telemetry_host_1m_rollups {where} ORDER BY bucket_ts ASC LIMIT ?",
+            params,
+        )
+        rows = await cur.fetchall()
+        await cur.close()
+        return [dict(r) for r in rows]
+
     async def rollup_and_prune(
         self,
         *,
         now_ts: int | None = None,
         retention_hours: int = 48,
     ) -> RollupResult:
-        """Roll up raw GPU samples older than `retention_hours` into 1m buckets and prune raw rows."""
+        """Roll up raw GPU & host samples older than `retention_hours` into 1m buckets and prune raw rows."""
         now = int(time.time()) if now_ts is None else int(now_ts)
         cutoff_raw = now - retention_hours * 3600
         # Align to a strict 60-second boundary so rolled-up buckets are always complete
@@ -224,6 +246,51 @@ class TelemetryRepository:
                     ],
                 )
 
+            cur_h_rollup = await conn.execute(
+                """
+                SELECT
+                    (ts / 60) * 60 AS bucket_ts,
+                    MAX(ram_total_mib) AS ram_total_mib,
+                    CAST(ROUND(AVG(ram_used_mib)) AS INTEGER) AS ram_used_avg_mib,
+                    MAX(ram_used_mib) AS ram_used_max_mib,
+                    MIN(ram_available_mib) AS ram_available_min_mib,
+                    MAX(swap_used_mib) AS swap_used_max_mib,
+                    AVG(cpu_pct) AS cpu_avg_pct,
+                    MAX(cpu_pct) AS cpu_max_pct
+                FROM telemetry_host_samples
+                WHERE ts < ?
+                GROUP BY bucket_ts
+                """,
+                (cutoff_bucket_ts,),
+            )
+            host_buckets = await cur_h_rollup.fetchall()
+            await cur_h_rollup.close()
+
+            if host_buckets:
+                await conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO telemetry_host_1m_rollups (
+                        bucket_ts, ram_total_mib,
+                        ram_used_avg_mib, ram_used_max_mib,
+                        ram_available_min_mib, swap_used_max_mib,
+                        cpu_avg_pct, cpu_max_pct
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    [
+                        (
+                            int(b["bucket_ts"]),
+                            int(b["ram_total_mib"]),
+                            int(b["ram_used_avg_mib"]),
+                            int(b["ram_used_max_mib"]),
+                            int(b["ram_available_min_mib"]),
+                            int(b["swap_used_max_mib"]),
+                            float(b["cpu_avg_pct"]),
+                            float(b["cpu_max_pct"]),
+                        )
+                        for b in host_buckets
+                    ],
+                )
+
             cur_gpu = await conn.execute(
                 "DELETE FROM telemetry_gpu_samples WHERE ts < ?",
                 (cutoff_bucket_ts,),
@@ -243,4 +310,5 @@ class TelemetryRepository:
             rollup_buckets_written=len(buckets),
             gpu_samples_pruned=gpu_pruned,
             host_samples_pruned=host_pruned,
+            host_rollup_buckets_written=len(host_buckets),
         )

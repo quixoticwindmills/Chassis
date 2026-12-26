@@ -1,0 +1,26 @@
+schema_version: 1
+id: "llama-swap"
+display_name: "llama-swap"
+description: "Hot-swapping OpenAI/Anthropic reverse proxy router for Chassis"
+
+hardware:
+  os: ["linux", "windows"]
+  gpu_vendor: "any"
+  allow_cpu_only: true
+
+provisioning:
+  repo: "mostlygeek/llama-swap"
+  binary_names: ["llama-swap", "llama-swap.exe"]
+  binary_relpath:
+    linux: "llama-swap"
+    windows: "llama-swap.exe"
+  strategies:
+    - method: "github_release"
+      asset_patterns:
+        linux-amd64: "*linux*amd64*.tar.gz"
+        windows-amd64: "*windows*amd64*.zip"
+    - method: "git_go"
+
+diagnostics:
+  help_args: ["--help"]
+  required_help_flags: ["-config"]

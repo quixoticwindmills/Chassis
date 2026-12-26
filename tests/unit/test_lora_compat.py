@@ -14,7 +14,7 @@ from chassis.core.models import (
     VirtualAlias,
 )
 from chassis.core.workspace import Workspace
-from chassis.engines.llama_cpp import LlamaCppAdapter
+from chassis.engines.registry import build_registry
 from chassis.library.artifacts import ArtifactRegistry
 from chassis.library.hf_downloader import load_starter_models
 from chassis.library.loras import LoraRegistry, is_lora_compatible, validate_slot_lora_binding
@@ -84,7 +84,7 @@ def test_lora_registry_gguf_and_peft_compatibility_filtering(tmp_path: Path) -> 
         arch="qwen3moe",
     )
 
-    llama_adapter = LlamaCppAdapter()
+    llama_adapter = build_registry().get("llama.cpp:baseline")
     compat = lora_reg.compatible_for(qwen_artifact, llama_adapter)
     assert [c.lora_id for c in compat] == ["qwen-coding-v2"]
 

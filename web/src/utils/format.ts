@@ -1,5 +1,6 @@
 import type {
-  AdapterMeta,
+  ArtifactFormat,
+  EngineSummary,
   MatrixRow,
   MemorySimulation,
   ModelArtifact,
@@ -48,45 +49,54 @@ export function findRole(roles: RoleDefinition[], roleId: string | null | undefi
   );
 }
 
-const KV_BITS_PER_ELEMENT: Record<string, number> = {
-  f32: 32.0,
-  fp32: 32.0,
-  f16: 16.0,
-  fp16: 16.0,
-  bf16: 16.0,
-  q8_0: 8.5,
-  sjkvarn8: 8.3,
-  int8: 8.2,
-  fp8: 8.0,
-  fp8_e4m3: 8.0,
-  q6_k: 6.6,
-  k8v5: 6.8,
-  sjkvarn6: 6.3,
-  k8v4: 6.2,
-  turbo6: 6.2,
-  tq6: 6.2,
-  q5_1: 5.8,
-  q5_0: 5.5,
-  sjkvarn5: 5.3,
-  turbo5: 5.2,
-  tq5: 5.2,
-  q4_1: 4.8,
-  q4_0: 4.5,
-  nvfp4: 4.5,
-  iq4_nl: 4.5,
-  sjkvarn4: 4.3,
-  turbo4: 4.2,
-  tq4: 4.2,
-  sjkvarn3: 3.3,
-  turbo3: 3.2,
-  tq3: 3.2,
-  sjkvarn2: 2.3,
-  turbo2: 2.2,
-  tq2: 2.2,
-};
+export function kvBitsForQuant(quantName: string, engine?: EngineSummary): number {
+  const key = quantName.trim().toLowerCase();
+  if (engine?.memory) {
+    const bitsRaw = engine.memory.kv_bits_per_element ?? {};
+    const aliasesRaw = engine.memory.kv_aliases ?? {};
+    const bitsLower: Record<string, number> = {};
+    for (const [k, v] of Object.entries(bitsRaw)) {
+      bitsLower[k.trim().toLowerCase()] = v;
+    }
+    const aliasesLower: Record<string, string> = {};
+    for (const [k, v] of Object.entries(aliasesRaw)) {
+      aliasesLower[k.trim().toLowerCase()] = v.trim().toLowerCase();
+    }
+    if (key in bitsLower) return bitsLower[key];
+    const mapped = aliasesLower[key];
+    if (mapped && mapped in bitsLower) return bitsLower[mapped];
+  }
+  if (key.startsWith("f32") || key.startsWith("fp32")) return 32.0;
+  if (key === "f16" || key === "fp16" || key === "bf16") return 16.0;
+  if (key.includes("fp8") || key.includes("int8") || key.includes("q8")) return 8.5;
+  if (key.includes("q4") || key.includes("nvfp4") || key.includes("iq4")) return 4.5;
+  return 8.5;
+}
 
-function kvBitsForQuant(quantName: string): number {
-  return KV_BITS_PER_ELEMENT[quantName.trim().toLowerCase()] ?? 8.5;
+export function kvOptionsForEngine(engine?: EngineSummary): string[] {
+  const keys = Object.keys(engine?.memory?.kv_bits_per_element ?? {});
+  if (keys.length > 0) return keys;
+  return ["f16", "bf16", "fp8", "int8", "q8_0", "q4_0"];
+}
+
+export function defaultKvQuantForEngine(engine?: EngineSummary): string {
+  return engine?.memory?.kv_default || "q8_0";
+}
+
+export function hfExtensionsFromEngines(engines: EngineSummary[]): string[] {
+  const exts = new Set<string>();
+  for (const engine of engines) {
+    for (const rule of engine.accepts ?? []) {
+      for (const ext of rule.detect?.extensions ?? []) {
+        const norm = ext.trim().toLowerCase();
+        if (norm) exts.add(norm.startsWith(".") ? norm : `.${norm}`);
+      }
+    }
+  }
+  if (exts.size === 0) {
+    return [".gguf", ".basalt"];
+  }
+  return [...exts];
 }
 
 export function estimateClientMemory(
@@ -94,6 +104,7 @@ export function estimateClientMemory(
   slot: SlotConfig,
   poolVramMib: number,
   targetRamMib: number,
+  engine?: EngineSummary,
 ): MemorySimulation {
   const weightsMib = artifact ? Math.max(1, Math.round(artifact.size_bytes / (1024 * 1024))) : 8192;
   const rawAttnLayers = artifact?.metadata?.attention_layer_count;
@@ -108,15 +119,16 @@ export function estimateClientMemory(
     nLayer *
     nHeadKv *
     headDim *
-    ((kvBitsForQuant(slot.runtime.kv_quant.k) + kvBitsForQuant(slot.runtime.kv_quant.v)) / 8.0);
+    ((kvBitsForQuant(slot.runtime.kv_quant.k, engine) + kvBitsForQuant(slot.runtime.kv_quant.v, engine)) / 8.0);
 
   const nCtx = Math.max(1, Math.round(slot.runtime.n_ctx));
   let effTokens = nCtx;
-  if ((artifact?.arch ?? "").toLowerCase() === "muse-glimmer") {
-    const rawSwa = artifact?.metadata?.sliding_window;
+  const rawRatio = artifact?.metadata?.effective_kv_ratio;
+  const rawSwa = artifact?.metadata?.sliding_window;
+  if (typeof rawRatio === "number" && rawRatio > 0 && rawRatio < 1) {
     const window = typeof rawSwa === "number" && rawSwa > 0 ? rawSwa : 2048;
     if (nCtx > window) {
-      effTokens = 0.25 * nCtx + 0.75 * window;
+      effTokens = rawRatio * nCtx + (1 - rawRatio) * window;
     }
   }
 
@@ -261,41 +273,19 @@ export function computeEngineRelativePerf(
 }
 
 export function compatibleEnginesForFormat(
-  format: ModelArtifact["format"],
-  adapters?: AdapterMeta[],
+  format: ArtifactFormat,
+  engines?: EngineSummary[],
+  opts?: { requireHardwareMatch?: boolean },
 ): string[] {
-  if (adapters && adapters.some((a) => Array.isArray(a.supported_formats) && a.supported_formats.length > 0)) {
-    const matched = adapters
-      .filter((a) => a.supported_formats?.includes(format))
-      .map((a) => a.component);
-    if (matched.length > 0) return matched;
+  if (!engines || engines.length === 0) return [];
+  const norm = format.trim().toLowerCase();
+  const formatMatched = engines.filter((e) =>
+    (e.supported_formats ?? []).some((f) => f.trim().toLowerCase() === norm),
+  );
+  if (opts?.requireHardwareMatch) {
+    const hwMatched = formatMatched.filter((e) => e.matches_hardware !== false);
+    if (hwMatched.length > 0) return hwMatched.map((e) => e.id);
+    return [];
   }
-  switch (format) {
-    case "gguf":
-      return [
-        "llama.cpp:llamAmpere",
-        "llama.cpp:baseline",
-        "llama.cpp:custom",
-        "strata:baseline",
-        "strata:PolyStrata",
-        "strata:pancake-strata",
-        "strata:UnbiasedStrata",
-        "ninfer:community",
-      ];
-    case "basalt":
-      return ["strata:basalt", "strata:basalt-ampere"];
-    case "ninfer":
-      return ["ninfer:official", "ninfer:community"];
-    case "exl3":
-      return ["exllamav3:tabbyapi"];
-    case "strata":
-      return [
-        "strata:baseline",
-        "strata:PolyStrata",
-        "strata:pancake-strata",
-        "strata:UnbiasedStrata",
-      ];
-    default:
-      return ["llama.cpp:baseline", "exllamav3:tabbyapi"];
-  }
+  return formatMatched.map((e) => e.id);
 }

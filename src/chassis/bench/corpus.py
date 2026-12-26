@@ -87,9 +87,16 @@ def build_corpus_prompt(
     *,
     seed: int = 42,
     nonce: str | None = None,
+    max_n_ctx: int | None = None,
+    gen_tokens: int = 0,
 ) -> str:
     """Build a non-repetitive mixed code + prose prompt targeting ~`target_tokens` tokens."""
-    target_chars = max(64, int(target_tokens) * 4)
+    safe_tokens = max(1, int(target_tokens))
+    if max_n_ctx is not None:
+        headroom_cap = max(1, int(max_n_ctx) - max(0, int(gen_tokens)) - 256)
+        safe_tokens = min(safe_tokens, headroom_cap)
+    # Conservative 3.0 chars/token estimate ensures high-fill trials (e.g. 85%) never overflow `n_ctx`.
+    target_chars = max(64, int(safe_tokens * 3.0))
     parts: list[str] = []
     if nonce is not None:
         parts.append(f"[bench-nonce:{nonce}]\n")
@@ -111,7 +118,22 @@ def build_corpus_prompt(
     return text
 
 
-def make_cold_prompt(target_tokens: int, *, seed: int = 42) -> tuple[str, str]:
+def make_cold_prompt(
+    target_tokens: int,
+    *,
+    seed: int = 42,
+    max_n_ctx: int | None = None,
+    gen_tokens: int = 0,
+) -> tuple[str, str]:
     """Build a cache-busted prompt prepended with a unique random nonce for Cold Prefill trials."""
     nonce = secrets.token_hex(8)
-    return build_corpus_prompt(target_tokens, seed=seed, nonce=nonce), nonce
+    return (
+        build_corpus_prompt(
+            target_tokens,
+            seed=seed,
+            nonce=nonce,
+            max_n_ctx=max_n_ctx,
+            gen_tokens=gen_tokens,
+        ),
+        nonce,
+    )

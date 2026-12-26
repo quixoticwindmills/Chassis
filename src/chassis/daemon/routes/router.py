@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Request
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
+from chassis.daemon.security import require_admin
 from chassis.router.compiler import RouterCompileError, RouterValidationError
 
-router = APIRouter(prefix="/api/v1/router", tags=["router"])
+router = APIRouter(
+    prefix="/api/v1/router",
+    tags=["router"],
+    dependencies=[Depends(require_admin)],
+)
 
 
 class RouterApplyRequest(BaseModel):
@@ -74,6 +81,55 @@ async def pause_router(body: RouterPauseRequest, request: Request) -> dict:
     state.recovery.record_paused_slots(["*"])
     await state.router_client.pause_all()
     return {"paused": ["*"]}
+
+
+class RouterChatTestRequest(BaseModel):
+    model: str
+    prompt: str = "Reply with a single word: ok"
+    max_tokens: int = 32
+    temperature: float | None = None
+
+
+@router.post("/chat-test")
+async def router_chat_test(body: RouterChatTestRequest, request: Request) -> dict[str, Any]:
+    """Daemon-authenticated Quick Test proxy so LAN browsers never connect directly to router_host:router_port."""
+    state = request.app.state.chassis
+    payload: dict[str, Any] = {
+        "model": body.model,
+        "messages": [{"role": "user", "content": body.prompt}],
+        "max_tokens": max(1, min(int(body.max_tokens), 512)),
+        "stream": False,
+    }
+    if body.temperature is not None:
+        payload["temperature"] = body.temperature
+    try:
+        async with state.router_client._make_client(timeout=60.0) as client:
+            resp = await client.post("/v1/chat/completions", json=payload)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Router unreachable: {exc}") from exc
+    if resp.status_code >= 400:
+        raise HTTPException(status_code=resp.status_code, detail=resp.text[:500])
+    return resp.json()
+
+
+@router.post("/slots/{slot_id}/warm")
+async def router_warm_slot(slot_id: str, request: Request) -> dict[str, Any]:
+    """Daemon-authenticated warm-launch proxy that triggers model load via local llama-swap."""
+    state = request.app.state.chassis
+    payload = {
+        "model": slot_id,
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 1,
+        "stream": False,
+    }
+    try:
+        async with state.router_client._make_client(timeout=180.0) as client:
+            resp = await client.post("/v1/chat/completions", json=payload)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Router unreachable: {exc}") from exc
+    if resp.status_code >= 400:
+        raise HTTPException(status_code=resp.status_code, detail=resp.text[:500])
+    return {"slot_id": slot_id, "warmed": True, "status_code": resp.status_code}
 
 
 @router.post("/resume")

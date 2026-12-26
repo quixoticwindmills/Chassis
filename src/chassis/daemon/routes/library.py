@@ -2,17 +2,23 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
-from chassis.library.hf_downloader import load_starter_models
+from chassis.daemon.security import require_admin
+from chassis.library.hf_downloader import DownloadJobManager, load_starter_models
 from chassis.library.templates import validate_template_dialect
 
-router = APIRouter(prefix="/api/v1", tags=["library"])
+router = APIRouter(
+    prefix="/api/v1",
+    tags=["library"],
+    dependencies=[Depends(require_admin)],
+)
 
 
 class ExternalRootRequest(BaseModel):
@@ -44,8 +50,16 @@ class HfTokenRequest(BaseModel):
 
 class HfDownloadRequest(BaseModel):
     repo_id: str
-    filename: str
+    filename: str | None = None
+    include_patterns: list[str] | None = None
+    family_slug: str | None = None
+    variant_slug: str | None = None
     expected_sha256: str | None = None
+
+
+def _get_download_manager(state: Any) -> DownloadJobManager:
+    """Return the typed DownloadJobManager owned by DaemonState."""
+    return state.download_manager
 
 
 # ---------------------------------------------------------------------------
@@ -56,7 +70,7 @@ class HfDownloadRequest(BaseModel):
 @router.get("/artifacts")
 async def list_artifacts(request: Request, rescan: bool = False) -> dict[str, Any]:
     state = request.app.state.chassis
-    artifacts = state.artifact_registry.list_artifacts(rescan=rescan)
+    artifacts = await asyncio.to_thread(state.artifact_registry.list_artifacts, rescan=rescan)
     return {
         "roots": state.artifact_registry.list_roots(),
         "artifacts": [a.model_dump(mode="json") for a in artifacts],
@@ -66,7 +80,9 @@ async def list_artifacts(request: Request, rescan: bool = False) -> dict[str, An
 @router.post("/artifacts/scan")
 async def scan_artifacts(request: Request, compute_sha256: bool = False) -> dict[str, Any]:
     state = request.app.state.chassis
-    artifacts = state.artifact_registry.scan(compute_sha256=compute_sha256)
+    artifacts = await asyncio.to_thread(
+        state.artifact_registry.scan, compute_sha256=compute_sha256
+    )
     return {"count": len(artifacts), "artifacts": [a.model_dump(mode="json") for a in artifacts]}
 
 
@@ -137,7 +153,10 @@ async def import_template(body: TemplateImportRequest, request: Request) -> dict
 @router.delete("/templates/{template_id}")
 async def delete_template(template_id: str, request: Request) -> dict[str, Any]:
     state = request.app.state.chassis
-    deleted = state.template_registry.delete_template(template_id)
+    try:
+        deleted = state.template_registry.delete_template(template_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not deleted:
         raise HTTPException(status_code=404, detail=f"Template {template_id!r} not found")
     return {"deleted": True, "template_id": template_id}
@@ -186,7 +205,10 @@ async def import_lora(body: LoraImportRequest, request: Request) -> dict[str, An
 @router.delete("/loras/{lora_id}")
 async def delete_lora(lora_id: str, request: Request) -> dict[str, Any]:
     state = request.app.state.chassis
-    deleted = state.lora_registry.delete_lora(lora_id)
+    try:
+        deleted = state.lora_registry.delete_lora(lora_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not deleted:
         raise HTTPException(status_code=404, detail=f"LoRA {lora_id!r} not found")
     return {"deleted": True, "lora_id": lora_id}
@@ -220,7 +242,10 @@ async def set_hf_token(body: HfTokenRequest, request: Request) -> dict[str, Any]
     state = request.app.state.chassis
     if not body.token.strip():
         raise HTTPException(status_code=400, detail="Token must not be empty")
-    state.hf_client.save_token(body.token)
+    try:
+        state.hf_client.save_token(body.token)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     await state.audit_repo.record(
         category="auth",
         actor=request.scope.get("chassis_auth_actor", "user"),
@@ -243,25 +268,50 @@ async def list_hf_repo_files(owner: str, repo: str, request: Request) -> dict[st
     return {"repo_id": f"{owner}/{repo}", "files": files}
 
 
-@router.post("/downloads/hf")
+@router.post("/downloads/hf", status_code=202)
 async def download_hf_file(body: HfDownloadRequest, request: Request) -> dict[str, Any]:
     state = request.app.state.chassis
+    mgr = _get_download_manager(state)
     try:
-        res = await state.hf_client.download_file(
-            body.repo_id,
-            body.filename,
+        job = mgr.submit(
+            repo_id=body.repo_id,
+            filename=body.filename,
+            include_patterns=body.include_patterns,
+            family_slug=body.family_slug,
+            variant_slug=body.variant_slug,
             expected_sha256=body.expected_sha256,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
-    return {
-        "repo_id": res.repo_id,
-        "filename": res.filename,
-        "dest_path": str(res.dest_path),
-        "size_bytes": res.size_bytes,
-        "sha256": res.sha256,
-        "xet_enabled": res.xet_enabled,
-    }
+    return job.to_dict()
+
+
+@router.get("/downloads")
+async def list_downloads(request: Request) -> dict[str, Any]:
+    state = request.app.state.chassis
+    mgr = _get_download_manager(state)
+    return {"downloads": [j.to_dict() for j in mgr.list_jobs()]}
+
+
+@router.get("/downloads/{job_id}")
+async def get_download(job_id: str, request: Request) -> dict[str, Any]:
+    state = request.app.state.chassis
+    mgr = _get_download_manager(state)
+    job = mgr.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Download job {job_id!r} not found")
+    return job.to_dict()
+
+
+@router.delete("/downloads/{job_id}")
+async def delete_download(job_id: str, request: Request) -> dict[str, Any]:
+    state = request.app.state.chassis
+    mgr = _get_download_manager(state)
+    result = await mgr.cancel_or_remove(job_id)
+    if result is None:
+        raise HTTPException(status_code=404, detail=f"Download job {job_id!r} not found")
+    job, was_cancelled = result
+    return {"deleted": True, "cancelled": was_cancelled, **job.to_dict()}
 
 
 @router.get("/egress/events")

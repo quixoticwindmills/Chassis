@@ -19,6 +19,11 @@ class HardwareDriftReport:
     affected_slots: dict[str, list[str]] = field(default_factory=dict)
 
 
+def _rekey_pool_map(values: dict[str, int], remap: dict[str, str]) -> dict[str, int]:
+    """Re-key a pool-indexed dict simultaneously so swaps (gpu0 <-> gpu1) do not collide."""
+    return {remap.get(key, key): val for key, val in values.items()}
+
+
 def detect_hardware_drift(
     previous: HardwareProfile | None,
     current: HardwareProfile,
@@ -77,6 +82,8 @@ def detect_hardware_drift(
             old_p2p, new_p2p = report.p2p_changed
             reasons.append(f"p2p_status_changed:{old_p2p}->{new_p2p}")
 
+        pool_remap: dict[str, str] = {}
+        live_bindings = []
         for binding in slot.placement.gpus:
             live_gpu = current_by_uuid.get(binding.gpu_uuid)
             if live_gpu is None:
@@ -96,10 +103,24 @@ def detect_hardware_drift(
                 reasons.append(
                     f"gpu_pool_reindexed:{binding.gpu_uuid}:{binding.pool}->{live_gpu.pool}"
                 )
+                pool_remap[binding.pool] = live_gpu.pool
                 binding.pool = live_gpu.pool
                 slot_changed = True
                 report.drifted = True
 
+            live_bindings.append(live_gpu)
+
+        if pool_remap:
+            if slot.placement.calibrated_capacities_mib:
+                slot.placement.calibrated_capacities_mib = _rekey_pool_map(
+                    slot.placement.calibrated_capacities_mib, pool_remap
+                )
+            if slot.placement.observed_peak_mib:
+                slot.placement.observed_peak_mib = _rekey_pool_map(
+                    slot.placement.observed_peak_mib, pool_remap
+                )
+
+        for live_gpu in live_bindings:
             calibrated = slot.placement.calibrated_capacities_mib.get(live_gpu.pool)
             if calibrated is not None and calibrated > live_gpu.vram_usable_mib:
                 reasons.append(

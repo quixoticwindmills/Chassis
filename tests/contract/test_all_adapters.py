@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from chassis.core.config_store import ConfigStore
 from chassis.core.models import (
     GpuInfo,
     HardwareProfile,
@@ -23,8 +24,8 @@ from chassis.core.models import (
 )
 from chassis.core.workspace import Workspace
 from chassis.engines.base import EngineAdapter
-from chassis.engines.exllamav3 import ExLlamaV3Adapter
-from chassis.engines.registry import build_default_registry
+from chassis.engines.provisioner import EngineProvisioner
+from chassis.engines.registry import build_registry
 
 
 def _hw_dual_ampere_blackwell(*, cuda_version: str = "13.0", os_name: str = "Linux") -> HardwareProfile:
@@ -84,7 +85,7 @@ ALL_COMPONENT_IDS = [
 @pytest.mark.parametrize("component_id", ALL_COMPONENT_IDS)
 @pytest.mark.asyncio
 async def test_all_engine_adapters_unified_contract(tmp_path: Path, component_id: str) -> None:
-    registry = build_default_registry()
+    registry = build_registry()
     adapter = registry.get(component_id)
     assert isinstance(adapter, EngineAdapter)
     assert adapter.family in {"llama.cpp", "strata", "ninfer", "exllamav3"}
@@ -95,7 +96,16 @@ async def test_all_engine_adapters_unified_contract(tmp_path: Path, component_id
     assert adapter.matches_hardware(hw) is True
 
     # Create fake executable supporting both `--help` and `doctor`
-    fake_bin = tmp_path / f"bin_{component_id.replace(':', '_')}"
+    if getattr(adapter, "manifest", None) is not None and adapter.manifest.launch.runtime == "python_script":
+        venv_root = tmp_path / f"venv_{component_id.replace(':', '_')}"
+        fake_bin = venv_root / "bin" / "python"
+        fake_bin.parent.mkdir(parents=True, exist_ok=True)
+        script_rel = adapter.manifest.launch.script_relpath or "src/main.py"
+        script_file = venv_root / script_rel
+        script_file.parent.mkdir(parents=True, exist_ok=True)
+        script_file.write_text("print('ok')\n", encoding="utf-8")
+    else:
+        fake_bin = tmp_path / f"bin_{component_id.replace(':', '_')}"
     fake_bin.write_text(
         "#!/bin/sh\n"
         "if [ \"$1\" = \"doctor\" ]; then echo 'cuBLAS CUDA 13 OK'; exit 0; fi\n"
@@ -183,7 +193,7 @@ async def test_all_engine_adapters_unified_contract(tmp_path: Path, component_id
 
 @pytest.mark.asyncio
 async def test_basalt_cuda13_doctor_and_exllamav3_confined_uv_plan(tmp_path: Path) -> None:
-    registry = build_default_registry()
+    registry = build_registry()
     basalt = registry.get("strata:basalt")
     ninfer_official = registry.get("ninfer:official")
 
@@ -199,8 +209,7 @@ async def test_basalt_cuda13_doctor_and_exllamav3_confined_uv_plan(tmp_path: Pat
     assert any(c.name == "cuda13_cublas" and not c.passed for c in doc_fail.checks)
 
     ws = Workspace(tmp_path / "ws")
-    exl3 = ExLlamaV3Adapter()
-    plan = exl3.build_uv_venv_plan(ws)
+    plan = EngineProvisioner(ws, ConfigStore(ws), registry).build_uv_venv_plan("exllamav3:tabbyapi")
     assert plan["env"]["UV_PYTHON_INSTALL_DIR"] == str(ws.python_dir)
     assert plan["env"]["UV_CACHE_DIR"] == str(ws.uv_cache_dir)
     assert str(ws.venvs_dir) in plan["venv_dir"]
@@ -210,13 +219,12 @@ async def test_basalt_cuda13_doctor_and_exllamav3_confined_uv_plan(tmp_path: Pat
 async def test_basalt_ampere_predicate_and_strict_v010_schema(tmp_path: Path) -> None:
     from chassis.bench.estimator import kv_bits_for_quant
     from chassis.core.models import SamplerSettings
-    from chassis.updates.fetcher import DEFAULT_COMPONENT_REPOS
 
-    registry = build_default_registry()
+    registry = build_registry()
     basalt_bw = registry.get("strata:basalt")
     basalt_amp = registry.get("strata:basalt-ampere")
 
-    assert DEFAULT_COMPONENT_REPOS["strata:basalt-ampere"] == "dunkman/Basalt-Ampere"
+    assert registry.get_repo("strata:basalt-ampere") == "dunkman/Basalt-Ampere"
     assert set(basalt_bw.protocols) == {"openai", "anthropic"}
     assert set(basalt_amp.protocols) == {"openai", "anthropic"}
     assert kv_bits_for_quant("nvfp4") == 4.5

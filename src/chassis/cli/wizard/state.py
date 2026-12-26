@@ -18,7 +18,6 @@ from pydantic import BaseModel, Field
 
 from chassis.cli.wizard.installer import (
     ProvisionReport,
-    ProvisionTaskResult,
     clone_and_build_component,
     ensure_uv_installed,
 )
@@ -37,29 +36,26 @@ from chassis.core.models import (
 from chassis.core.secrets import SecretsStore
 from chassis.core.workspace import Workspace
 from chassis.db.engine import Database
-from chassis.engines.registry import build_default_registry
+from chassis.engines.registry import EngineRegistry, build_registry
 from chassis.hardware.probe import probe_hardware
 from chassis.library.artifacts import ArtifactRegistry
 from chassis.library.egress_watchdog import EgressWatchdog
 from chassis.library.hf_downloader import HuggingFaceClient, load_starter_models
 
 
-def detect_local_binaries() -> dict[str, str]:
-    """Detect existing router/engine binaries already available on PATH."""
-    candidates = {
-        "llama-swap": ("llama-swap",),
-        "llama.cpp:baseline": ("llama-server",),
-        "strata:baseline": ("strata",),
-        "strata:basalt": ("basalt",),
-        "strata:basalt-ampere": ("basalt",),
-        "ninfer:official": ("ninfer-serve",),
-    }
+def detect_local_binaries(
+    *,
+    workspace: Workspace | None = None,
+    registry: EngineRegistry | None = None,
+) -> dict[str, str]:
+    """Detect existing router/engine binaries already available on PATH from component manifests."""
+    reg = registry or build_registry(workspace)
     found: dict[str, str] = {}
-    for comp, names in candidates.items():
-        for exe in names:
+    for comp in reg.list_components():
+        for exe in comp.provisioning.binary_names:
             path = shutil.which(exe)
             if path:
-                found[comp] = str(Path(path).resolve())
+                found[comp.id] = str(Path(path).resolve())
                 break
     return found
 
@@ -118,9 +114,21 @@ def parse_hf_link(raw: str) -> tuple[str, str | None]:
     return repo_id, filename
 
 
-def quick_scan_model_roots(roots: list[str], *, limit: int = 200) -> list[Path]:
-    """Fast non-hashing scan for existing model files (.gguf/.basalt/.strata/.ninfer) in external roots."""
-    exts = {".gguf", ".basalt", ".strata", ".ninfer"}
+def quick_scan_model_roots(
+    roots: list[str],
+    *,
+    limit: int = 200,
+    registry: EngineRegistry | None = None,
+) -> list[Path]:
+    """Fast non-hashing scan for existing model files using manifest `accepts[].detect.extensions`."""
+    reg = registry or build_registry()
+    exts: set[str] = set()
+    for manifest in reg.list_manifests():
+        for acc in manifest.accepts:
+            for ext in acc.detect.extensions:
+                exts.add(ext.lower())
+    if not exts:
+        exts = {".gguf", ".basalt", ".strata", ".ninfer"}
     found: list[Path] = []
     for raw in roots:
         root = Path(raw).expanduser()
@@ -129,7 +137,7 @@ def quick_scan_model_roots(roots: list[str], *, limit: int = 200) -> list[Path]:
         for dirpath, _dirnames, filenames in os.walk(root):
             for fname in filenames:
                 low = fname.lower()
-                if low.startswith("mmproj"):
+                if low.startswith("mmproj") or low.endswith(".part") or fname.startswith("."):
                     continue
                 if Path(low).suffix in exts:
                     found.append(Path(dirpath) / fname)
@@ -177,6 +185,7 @@ class WizardConfig(BaseModel):
     custom_hf_url: str | None = None  # legacy single custom HF URL; merged with custom_hf_urls
     custom_hf_urls: list[str] = Field(default_factory=list)
     download_models_now: bool = True
+    provision_local: bool = False
     install_uv: bool = True
     install_router: bool = True
     install_engines: bool = True
@@ -216,9 +225,12 @@ class WizardConfig(BaseModel):
         for mid in self.selected_starter_models:
             if mid and mid not in {"skip", "custom_hf"} and mid not in items:
                 items.append(mid)
-        if self.selected_starter_model and self.selected_starter_model not in {"skip", "custom_hf"}:
-            if self.selected_starter_model not in items:
-                items.append(self.selected_starter_model)
+        if (
+            self.selected_starter_model
+            and self.selected_starter_model not in {"skip", "custom_hf"}
+            and self.selected_starter_model not in items
+        ):
+            items.append(self.selected_starter_model)
         return items
 
     def effective_custom_hf_urls(self) -> list[str]:
@@ -374,10 +386,11 @@ async def apply_wizard_config(
     starter_ids = cfg.effective_starter_models()
     custom_urls = cfg.effective_custom_hf_urls()
     should_download_now = download_starter and cfg.download_models_now
+    effective_provision = bool(provision_local or cfg.provision_local)
 
     # Compute total progress steps for smooth ProgressBar updates
     total_steps = 5  # workspace, hardware, settings/db/auth, model handling, artifact scan
-    if provision_local:
+    if effective_provision:
         if cfg.install_uv:
             total_steps += 1
         if cfg.install_router:
@@ -532,7 +545,7 @@ async def apply_wizard_config(
 
     # 7b. Optional real provisioning: uv, llama-swap, and git-clone + local builds for selected engines
     provision_report = ProvisionReport()
-    if provision_local:
+    if effective_provision:
         if cfg.install_uv:
             _emit("Setting up uv toolchain...", advance=True)
             uv_res = await ensure_uv_installed(on_log=on_log)
@@ -574,7 +587,7 @@ async def apply_wizard_config(
     doctor_results: dict[str, str] = {}
     if cfg.run_smoke_test:
         _emit("Running engine doctor() health checks...", advance=True)
-        reg = build_default_registry()
+        reg = build_registry(ws)
         for comp_id in cfg.selected_engines:
             if comp_id in recorded_bins:
                 _emit(f"Running doctor() check for {comp_id}...")
@@ -711,6 +724,7 @@ def apply_wizard_config_sync(
     nvml_backend: Any | None = None,
     hf_client: HuggingFaceClient | None = None,
     download_starter: bool = True,
+    provision_local: bool | None = None,
 ) -> WizardApplySummary:
     return asyncio.run(
         apply_wizard_config(
@@ -719,5 +733,6 @@ def apply_wizard_config_sync(
             nvml_backend=nvml_backend,
             hf_client=hf_client,
             download_starter=download_starter,
+            provision_local=cfg.provision_local if provision_local is None else provision_local,
         )
     )

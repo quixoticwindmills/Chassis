@@ -1,0 +1,12 @@
+schema_version: 1
+id: "strata:PolyStrata"
+extends: "strata:baseline"
+tier: "specialized"
+default_on_match: false
+priority: 45
+display_name: "PolyStrata"
+description: "Community Strata fork (PolyStrata)"
+
+provisioning:
+  repo: null
+  strategies: []

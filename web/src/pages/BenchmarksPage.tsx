@@ -65,6 +65,7 @@ export function BenchmarksPage({
   const [activeRuns, setActiveRuns] = useState<
     { run_id: string; status: string; profile_name: string; slot_id: string | null }[]
   >([]);
+  const [pollTrigger, setPollTrigger] = useState(0);
 
   useEffect(() => {
     let cancelled = false;
@@ -92,7 +93,7 @@ export function BenchmarksPage({
       cancelled = true;
       if (timer !== null) window.clearTimeout(timer);
     };
-  }, [onRefreshAll]);
+  }, [onRefreshAll, pollTrigger]);
 
   const combined = useMemo(() => {
     const localTagged = rows.map((r) => ({ ...r, source: "local" as const }));
@@ -226,6 +227,11 @@ export function BenchmarksPage({
     try {
       const res = await api.startBenchmarkRun(target, sweepProfile);
       setSweepModalOpen(false);
+      setActiveRuns((prev) => [
+        { run_id: res.run_id, status: res.status, profile_name: sweepProfile, slot_id: target },
+        ...prev.filter((r) => r.run_id !== res.run_id),
+      ]);
+      setPollTrigger((n) => n + 1);
       await onRefreshAll();
       onToast(`Queued ${sweepProfile} sweep (${res.run_id}) for ${target}`);
     } catch (err) {

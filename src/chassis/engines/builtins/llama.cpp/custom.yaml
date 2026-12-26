@@ -1,0 +1,12 @@
+schema_version: 1
+id: "llama.cpp:custom"
+extends: "llama.cpp:baseline"
+tier: "specialized"
+default_on_match: false
+priority: 40
+display_name: "llama.cpp (Custom)"
+description: "User-supplied drop-in llama.cpp build or custom fork"
+
+provisioning:
+  repo: null
+  strategies: []

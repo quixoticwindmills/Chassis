@@ -179,51 +179,53 @@ class PowerSandboxScreen(Screen[None]):
         hw = self.app.hardware  # type: ignore[attr-defined]
         gpus = hw.gpus if hw else []
         err_widget = self.query_one("#error-banner", Static)
+        power_enabled = bool(self.query_one("#chk-power", Checkbox).value)
 
-        raw_cap = self.query_one("#input-psu-cap", Input).value.strip()
-        if raw_cap:
-            if not raw_cap.isdigit() or int(raw_cap) < 50:
-                err_widget.update("Combined PSU cap must be a whole number of Watts (>= 50) or left blank.")
-                return
-            cfg.power_psu_cap_w = int(raw_cap)
-        else:
-            cfg.power_psu_cap_w = None
-
-        # Collect customized power profiles and validate each GPU limit against NVML bounds
-        custom_profiles: list[PowerProfile] = []
-        seen_ids: set[str] = set()
-        for idx, orig in enumerate(self._profile_rows):
-            name_val = self.query_one(f"#prof-name-{idx}", Input).value.strip()
-            if not name_val:
-                continue
-            pid = _slug(name_val, orig.id)
-            if pid in seen_ids:
-                pid = f"{pid}_{idx + 1}"
-            seen_ids.add(pid)
-            limits: dict[str, int] = {}
-            for g_idx, gpu in enumerate(gpus):
-                raw_w = self.query_one(f"#prof-w-{idx}-{g_idx}", Input).value.strip()
-                if not raw_w.isdigit():
-                    err_widget.update(
-                        f"Profile '{name_val}' {gpu.pool} wattage must be a whole number (got {raw_w!r})."
-                    )
+        if power_enabled:
+            raw_cap = self.query_one("#input-psu-cap", Input).value.strip()
+            if raw_cap:
+                if not raw_cap.isdigit() or int(raw_cap) < 50:
+                    err_widget.update("Combined PSU cap must be a whole number of Watts (>= 50) or left blank.")
                     return
-                w = int(raw_w)
-                min_w = int(gpu.power_min_w) if gpu.power_min_w is not None else 50
-                max_w = int(gpu.power_max_w) if gpu.power_max_w is not None else 1000
-                if w < min_w or w > max_w:
-                    err_widget.update(
-                        f"Profile '{name_val}' {gpu.pool} wattage {w}W is outside GPU bounds [{min_w}W, {max_w}W]."
-                    )
-                    return
-                limits[gpu.pci_bus_id] = w
-            custom_profiles.append(PowerProfile(id=pid, label=name_val, limits_w=limits))
+                cfg.power_psu_cap_w = int(raw_cap)
+            else:
+                cfg.power_psu_cap_w = None
 
-        if custom_profiles:
-            cfg.power_profiles = custom_profiles
+            # Collect customized power profiles and validate each GPU limit against NVML bounds
+            custom_profiles: list[PowerProfile] = []
+            seen_ids: set[str] = set()
+            for idx, orig in enumerate(self._profile_rows):
+                name_val = self.query_one(f"#prof-name-{idx}", Input).value.strip()
+                if not name_val:
+                    continue
+                pid = _slug(name_val, orig.id)
+                if pid in seen_ids:
+                    pid = f"{pid}_{idx + 1}"
+                seen_ids.add(pid)
+                limits: dict[str, int] = {}
+                for g_idx, gpu in enumerate(gpus):
+                    raw_w = self.query_one(f"#prof-w-{idx}-{g_idx}", Input).value.strip()
+                    if not raw_w.isdigit():
+                        err_widget.update(
+                            f"Profile '{name_val}' {gpu.pool} wattage must be a whole number (got {raw_w!r})."
+                        )
+                        return
+                    w = int(raw_w)
+                    min_w = int(gpu.power_min_w) if gpu.power_min_w is not None else 50
+                    max_w = int(gpu.power_max_w) if gpu.power_max_w is not None else 1000
+                    if w < min_w or w > max_w:
+                        err_widget.update(
+                            f"Profile '{name_val}' {gpu.pool} wattage {w}W is outside GPU bounds [{min_w}W, {max_w}W]."
+                        )
+                        return
+                    limits[gpu.pci_bus_id] = w
+                custom_profiles.append(PowerProfile(id=pid, label=name_val, limits_w=limits))
+
+            if custom_profiles:
+                cfg.power_profiles = custom_profiles
 
         err_widget.update("")
-        cfg.power_enabled = bool(self.query_one("#chk-power", Checkbox).value)
+        cfg.power_enabled = power_enabled
         chk_sandbox = self.query_one("#chk-sandbox", Checkbox)
         cfg.sandbox_profile = (
             "linux_bwrap_offline"

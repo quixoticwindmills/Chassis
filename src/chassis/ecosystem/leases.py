@@ -16,15 +16,22 @@ import httpx
 
 from chassis.core.config_store import ConfigStore
 from chassis.core.models import HardwareProfile, LeaseRecord, SlotConfig, utc_now_iso
-from chassis.core.recovery import RecoveryJournalManager
+from chassis.core.recovery import AUTH_NOT_EXISTED_SENTINEL, RecoveryJournalManager
 from chassis.core.secrets import SecretsStore, generate_api_key, hash_api_key
 from chassis.core.workspace import Workspace
 from chassis.db.repos.audit_repo import AuditRepository
 from chassis.engines.registry import EngineRegistry
 from chassis.hardware.power import PowerController
 from chassis.library.artifacts import ArtifactRegistry
+from chassis.library.loras import LoraRegistry
+from chassis.library.templates import ChatTemplateRegistry
 from chassis.router.client import RouterClient
-from chassis.worker.supervisor import run_supervised_worker
+from chassis.worker.supervisor import (
+    WorkerSpecFile,
+    resolve_slot_launch_assets,
+    run_supervised_worker,
+    spawn_ephemeral_worker,
+)
 
 
 class LeaseConflictError(RuntimeError):
@@ -156,6 +163,10 @@ class LeaseManager:
             target_pools = _slot_pools(slot)
             # Check for pool conflict against existing leases
             for existing in self._leases.values():
+                if restrict_router_auth and existing.record.scoped_auth_active:
+                    raise LeaseConflictError(
+                        f"Router auth is already restricted by lease {existing.record.lease_id} ({existing.record.owner})"
+                    )
                 overlap = set(existing.record.target_pools) & target_pools
                 if overlap:
                     raise LeaseConflictError(
@@ -181,15 +192,16 @@ class LeaseManager:
             )
 
             try:
-                # 1. Pause conflicting slots (journaled BEFORE mutating router)
+                # 1. Pause conflicting slots (journaled BEFORE mutating router; fail loudly on pause error)
                 exclude = target_slot_id if mode == "router_exclusive" else None
                 to_pause = self._find_conflicting_slots(target_pools, exclude_slot_id=exclude)
                 if to_pause:
                     self.recovery.record_paused_slots(to_pause)
+                    paused_ok: list[str] = []
                     for sid in to_pause:
-                        with contextlib.suppress(Exception):
-                            await self.router_client.pause_slot(sid)
-                    state.paused_slots = to_pause
+                        await self.router_client.pause_slot(sid)
+                        paused_ok.append(sid)
+                        state.paused_slots = list(paused_ok)
 
                 # 2. Optional rig power cap lock (journaled)
                 if power_limits_w and self.power_controller is not None and self.power_controller.enabled:
@@ -199,7 +211,9 @@ class LeaseManager:
                         if gpu and gpu.power_default_w:
                             state.power_baselines_w[pci] = int(gpu.power_default_w)
                             self.recovery.record_power_baseline(pci, int(gpu.power_default_w))
-                        await self.power_controller.set_power_limit(hw, pci, watts)
+                        await self.power_controller.set_power_limit(
+                            hw, pci, watts, record_recovery=True
+                        )
 
                 # 3. Mode-specific isolation setup
                 if mode == "router_exclusive":
@@ -207,10 +221,19 @@ class LeaseManager:
                     if restrict_router_auth:
                         backup = self.secrets.backup_auth_yaml(f"auth.yaml.{lease_id}.bak")
                         if backup is not None:
-                            self.recovery.record_auth_backup(backup)
+                            self.recovery.record_auth_backup(backup, prior_existed=True)
                             state.auth_backup_path = backup
+                        else:
+                            self.recovery.record_auth_backup(
+                                AUTH_NOT_EXISTED_SENTINEL, prior_existed=False
+                            )
                         scoped_key = generate_api_key("chs_lease_")
-                        self.secrets.write_auth_keys([hash_api_key(scoped_key)])
+                        keys_to_write = [hash_api_key(scoped_key)]
+                        # Preserve Chassis daemon's own router admin key so control-plane calls never self-lock
+                        daemon_router_key = self.secrets.get_secret("CHASSIS_ROUTER_API_KEY")
+                        if daemon_router_key:
+                            keys_to_write.append(hash_api_key(daemon_router_key))
+                        self.secrets.write_auth_keys(keys_to_write)
                         state.scoped_router_key = scoped_key
                         state.record.scoped_auth_active = True
 
@@ -219,7 +242,7 @@ class LeaseManager:
                         while True:
                             await asyncio.sleep(30.0)
                             with contextlib.suppress(Exception):
-                                await self.router_client.health()
+                                await self.router_client.running_models()
 
                     state.keepalive_task = asyncio.create_task(_keepalive(), name=f"lease-ka-{lease_id}")
 
@@ -236,31 +259,90 @@ class LeaseManager:
                         bin_path = self.workspace.resolve_component_binary(lock, slot.engine_component)
 
                     port = _free_port()
+                    template_path, lora_paths, mmproj_path = resolve_slot_launch_assets(
+                        slot,
+                        artifact,
+                        config_store=self.config_store,
+                        template_registry=ChatTemplateRegistry(self.workspace),
+                        lora_registry=LoraRegistry(self.workspace),
+                    )
+                    if mmproj_path is not None and not artifact.mmproj_path:
+                        artifact = artifact.model_copy(update={"mmproj_path": str(mmproj_path)})
                     stop_ev = asyncio.Event()
                     pid_box: list[int] = []
 
-                    worker_task = asyncio.create_task(
-                        run_supervised_worker(
-                            workspace=self.workspace,
+                    def _on_worker_started(h: Any) -> None:
+                        pid_box.append(h.pid)
+                        state.record.worker_pid = h.pid
+                        self.recovery.record_lease(state.record)
+
+                    if self.nvml_backend is None:
+                        # Production path: spawn isolated `chassis _worker --spec-file` subprocess
+                        spec = WorkerSpecFile(
                             slot=slot,
                             artifact=artifact,
-                            adapter=adapter,
-                            binary_path=bin_path,
-                            port=port,
-                            hw=hw,
+                            binary_path=str(bin_path),
+                            template_path=str(template_path) if template_path else None,
+                            lora_paths={str(k): str(v) for k, v in lora_paths.items()},
                             prefer_systemd=prefer_systemd,
-                            nvml_backend=self.nvml_backend,
-                            external_stop_event=stop_ev,
-                            on_started=lambda h: pid_box.append(h.pid),
-                        ),
-                        name=f"lease-worker-{lease_id}",
-                    )
+                        )
+
+                        async def _run_subproc_worker() -> None:
+                            async with spawn_ephemeral_worker(
+                                spec,
+                                port=port,
+                                chassis_home=self.workspace.root,
+                            ) as proc:
+                                if proc.pid:
+                                    pid_box.append(proc.pid)
+                                    state.record.worker_pid = proc.pid
+                                    self.recovery.record_lease(state.record)
+                                stop_wait = asyncio.create_task(stop_ev.wait())
+                                proc_wait = asyncio.create_task(proc.wait())
+                                try:
+                                    await asyncio.wait(
+                                        {stop_wait, proc_wait},
+                                        return_when=asyncio.FIRST_COMPLETED,
+                                    )
+                                finally:
+                                    stop_wait.cancel()
+                                    proc_wait.cancel()
+
+                        worker_task = asyncio.create_task(
+                            _run_subproc_worker(),
+                            name=f"lease-worker-{lease_id}",
+                        )
+                    else:
+                        worker_task = asyncio.create_task(
+                            run_supervised_worker(
+                                workspace=self.workspace,
+                                slot=slot,
+                                artifact=artifact,
+                                adapter=adapter,
+                                binary_path=bin_path,
+                                port=port,
+                                hw=hw,
+                                template_path=template_path,
+                                lora_paths=lora_paths,
+                                prefer_systemd=prefer_systemd,
+                                nvml_backend=self.nvml_backend,
+                                external_stop_event=stop_ev,
+                                on_started=_on_worker_started,
+                            ),
+                            name=f"lease-worker-{lease_id}",
+                        )
                     state.worker_stop_event = stop_ev
                     state.worker_task = worker_task
                     state.endpoint_url = f"http://127.0.0.1:{port}"
                     state.record.worker_port = port
+                    # Record lease BEFORE _wait_healthy so crashes during startup are cleanly recovered
+                    self.recovery.record_lease(state.record)
 
-                    healthy = await _wait_healthy(f"{state.endpoint_url}{adapter.check_endpoint}", timeout_s=15.0)
+                    startup_timeout = float(getattr(adapter, "startup_timeout_s", 30.0))
+                    healthy = await _wait_healthy(
+                        f"{state.endpoint_url}{adapter.check_endpoint}",
+                        timeout_s=startup_timeout,
+                    )
                     if not healthy:
                         raise RuntimeError(f"Ephemeral lease worker failed health check on port {port}")
                     if pid_box:
@@ -314,28 +396,41 @@ class LeaseManager:
         if state.worker_stop_event is not None:
             state.worker_stop_event.set()
         if state.worker_task is not None:
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(state.worker_task, timeout=10.0)
+            try:
+                await asyncio.wait_for(state.worker_task, timeout=20.0)
+            except TimeoutError:
+                state.worker_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await state.worker_task
+            except Exception:
+                pass
 
         if state.auth_backup_path is not None:
-            self.secrets.restore_auth_yaml(state.auth_backup_path)
-            self.recovery.clear_auth_backup()
+            if self.secrets.restore_auth_yaml(state.auth_backup_path):
+                self.recovery.clear_auth_backup()
         elif state.record.scoped_auth_active:
             # If there was no prior auth.yaml before lease, remove the temporary restriction
             self.workspace.auth_yaml.unlink(missing_ok=True)
             self.recovery.clear_auth_backup()
 
         if state.paused_slots:
+            resumed_ok: list[str] = []
             for sid in state.paused_slots:
-                with contextlib.suppress(Exception):
+                try:
                     await self.router_client.resume_slot(sid)
-            self.recovery.clear_paused_slots(state.paused_slots)
+                    resumed_ok.append(sid)
+                except Exception:
+                    pass
+            if resumed_ok:
+                self.recovery.clear_paused_slots(resumed_ok)
 
         if state.power_baselines_w and self.power_controller is not None and self.power_controller.enabled:
             for pci, watts in state.power_baselines_w.items():
-                with contextlib.suppress(Exception):
+                try:
                     await self.power_controller.set_power_limit(hw, pci, watts)
-                self.recovery.clear_power_baseline(pci)
+                    self.recovery.clear_power_baseline(pci)
+                except Exception:
+                    pass
 
         self.recovery.clear_lease(state.record.lease_id)
 

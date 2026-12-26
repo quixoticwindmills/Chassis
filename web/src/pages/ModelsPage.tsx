@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   ChevronRight,
   Download,
@@ -16,6 +16,8 @@ import type {
   ChatTemplateRecord,
   CompanionKind,
   DiscoveredMediaFile,
+  DownloadJob,
+  EngineSummary,
   HardwareProfile,
   LoraRecord,
   MatrixRow,
@@ -41,6 +43,7 @@ import { SlotCard } from "../components/SlotCard";
 interface ModelsPageProps {
   families: ModelFamily[];
   slots: SlotConfig[];
+  engines: EngineSummary[];
   templates: ChatTemplateRecord[];
   loras: LoraRecord[];
   matrixRows: MatrixRow[];
@@ -48,6 +51,7 @@ interface ModelsPageProps {
   settings: SettingsConfig;
   roles: RolesConfig | null;
   routerStatus: RouterStatus | null;
+  wsDownloads?: Record<string, DownloadJob>;
   selectedFamilyId: string | null;
   selectedVariantId: string | null;
   engineFilter: string;
@@ -67,6 +71,7 @@ interface ModelsPageProps {
 export function ModelsPage({
   families,
   slots,
+  engines,
   templates,
   loras,
   matrixRows,
@@ -74,6 +79,7 @@ export function ModelsPage({
   settings,
   roles,
   routerStatus,
+  wsDownloads,
   selectedFamilyId,
   selectedVariantId,
   engineFilter,
@@ -91,19 +97,64 @@ export function ModelsPage({
 }: ModelsPageProps) {
   const [addModalOpen, setAddModalOpen] = useState(false);
   const [hfQuery, setHfQuery] = useState("");
-  const [hfResults, setHfResults] = useState<{ id: string; downloads?: number }[]>([]);
+  const [hfResults, setHfResults] = useState<
+    { repo_id: string; downloads?: number; likes?: number }[]
+  >([]);
   const [hfSelectedRepo, setHfSelectedRepo] = useState<string>("");
-  const [hfFiles, setHfFiles] = useState<{ path: string; size?: number }[]>([]);
+  const [hfFiles, setHfFiles] = useState<
+    { path: string; size?: number; size_bytes?: number }[]
+  >([]);
   const [localRootInput, setLocalRootInput] = useState("");
   const [targetFamilyChoice, setTargetFamilyChoice] = useState<string>("auto");
   const [newFamilyName, setNewFamilyName] = useState("");
   const [scanning, setScanning] = useState(false);
   const [busyHf, setBusyHf] = useState(false);
+  const [downloadJobs, setDownloadJobs] = useState<Record<string, DownloadJob>>({});
+  const completedJobIdsRef = useRef<Set<string>>(new Set());
   const [companionModalFamily, setCompanionModalFamily] = useState<ModelFamily | null>(null);
   const [discoveredMedia, setDiscoveredMedia] = useState<DiscoveredMediaFile[]>([]);
   const [companionKind, setCompanionKind] = useState<CompanionKind>("mmproj");
   const [companionPath, setCompanionPath] = useState("");
   const [companionVariantId, setCompanionVariantId] = useState<string>("all");
+
+  // Hydrate initial download jobs from daemon
+  useEffect(() => {
+    api
+      .listDownloads()
+      .then((res) => {
+        const next: Record<string, DownloadJob> = {};
+        for (const j of res.downloads ?? []) {
+          next[j.job_id] = j;
+          if (j.status === "completed") {
+            completedJobIdsRef.current.add(j.job_id);
+          }
+        }
+        setDownloadJobs(next);
+      })
+      .catch(() => {});
+  }, []);
+
+  // Merge WS download_progress updates and refresh library on completion
+  useEffect(() => {
+    if (!wsDownloads || Object.keys(wsDownloads).length === 0) return;
+    let newlyCompleted = false;
+    for (const [id, incoming] of Object.entries(wsDownloads)) {
+      if (incoming.status === "completed" && !completedJobIdsRef.current.has(id)) {
+        completedJobIdsRef.current.add(id);
+        newlyCompleted = true;
+      }
+    }
+    setDownloadJobs((prev) => {
+      const next = { ...prev };
+      for (const [id, incoming] of Object.entries(wsDownloads)) {
+        next[id] = { ...prev[id], ...incoming };
+      }
+      return next;
+    });
+    if (newlyCompleted) {
+      void api.scanArtifacts().then(() => onRefreshAll()).catch(() => {});
+    }
+  }, [wsDownloads, onRefreshAll]);
 
   const openCompanionModal = (fam: ModelFamily, preselectVariant = "all") => {
     setCompanionModalFamily(fam);
@@ -327,14 +378,302 @@ export function ModelsPage({
   const handleDownloadHfFile = async (filename: string) => {
     if (!hfSelectedRepo) return;
     try {
-      await api.downloadHf(hfSelectedRepo, filename);
-      await onRefreshAll();
+      const rawNew = newFamilyName.trim();
+      const familySlug = rawNew
+        ? rawNew
+            .toLowerCase()
+            .replace(/[^a-z0-9._-]+/g, "-")
+            .replace(/^-+|-+$/g, "")
+        : targetFamilyChoice !== "auto"
+          ? targetFamilyChoice
+          : undefined;
+      const job = await api.downloadHf(hfSelectedRepo, filename, {
+        family_slug: familySlug,
+      });
+      setDownloadJobs((prev) => ({ ...prev, [job.job_id]: job }));
       setAddModalOpen(false);
-      onToast(`Downloaded ${filename} via EgressWatchdog`);
+      setNewFamilyName("");
+      onToast(`Queued download ${filename} (${job.job_id})`);
     } catch (err) {
       onToast(`Download error: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
+
+  const handleCancelOrRemoveDownload = async (jobId: string) => {
+    try {
+      const res = await api.deleteDownload(jobId);
+      setDownloadJobs((prev) => {
+        const next = { ...prev };
+        if (res.cancelled) {
+          next[jobId] = { ...prev[jobId], status: "cancelled" };
+        } else {
+          delete next[jobId];
+        }
+        return next;
+      });
+      onToast(res.cancelled ? `Cancelled download ${jobId}` : `Removed download ${jobId}`);
+    } catch (err) {
+      onToast(`Download action failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const activeJobsList = Object.values(downloadJobs);
+
+  const renderDownloadsTracker = () =>
+    activeJobsList.length > 0 ? (
+      <div className="ch-card rounded-xl p-3.5 space-y-2 text-xs">
+        <div className="font-semibold flex items-center justify-between">
+          <span>Download Jobs ({activeJobsList.length})</span>
+          <span className="text-[var(--ch-muted)] font-normal">Live progress via WebSocket</span>
+        </div>
+        <div className="space-y-1.5">
+          {activeJobsList.map((job) => {
+            const pct =
+              job.total_bytes > 0
+                ? Math.min(100, Math.round((job.bytes_downloaded / job.total_bytes) * 100))
+                : job.status === "completed"
+                  ? 100
+                  : 0;
+            const isActive = job.status === "queued" || job.status === "downloading";
+            return (
+              <div key={job.job_id} className="p-2.5 rounded-lg ch-surface space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                        job.status === "completed"
+                          ? "ch-pill-ok"
+                          : job.status === "failed"
+                            ? "ch-pill-err"
+                            : "ch-pill-warn"
+                      }`}
+                    >
+                      {job.status}
+                    </span>
+                    <span className="font-mono truncate">{job.repo_id}</span>
+                    {job.filename && (
+                      <span className="font-mono text-[var(--ch-muted)] truncate">
+                        {job.filename}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="font-mono text-[var(--ch-muted)] tnum">
+                      {fmtBytesGiB(job.bytes_downloaded)}
+                      {job.total_bytes > 0 ? ` / ${fmtBytesGiB(job.total_bytes)}` : ""} GB ({pct}%)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleCancelOrRemoveDownload(job.job_id)}
+                      className="px-2 py-0.5 rounded ch-btn"
+                    >
+                      {isActive ? "Cancel" : "Dismiss"}
+                    </button>
+                  </div>
+                </div>
+                {isActive && (
+                  <div
+                    className="h-1.5 rounded-full overflow-hidden"
+                    style={{ backgroundColor: "var(--ch-bg)" }}
+                  >
+                    <div
+                      className="h-full rounded-full transition-all duration-200"
+                      style={{ width: `${pct}%`, backgroundColor: "var(--ch-accent)" }}
+                    />
+                  </div>
+                )}
+                {job.error && (
+                  <div className="text-[var(--ch-err)] font-mono text-[11px]">{job.error}</div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    ) : null;
+
+  const renderAddModal = () =>
+    addModalOpen ? (
+      <div
+        className="fixed inset-0 z-50 flex items-center justify-center p-4"
+        style={{ backgroundColor: "rgba(0,0,0,0.52)" }}
+        onClick={(e) => {
+          if (e.target === e.currentTarget) setAddModalOpen(false);
+        }}
+      >
+        <div
+          className="w-full max-w-2xl max-h-[85vh] overflow-y-auto rounded-xl border ch-divider p-5 space-y-4 text-xs"
+          style={{ backgroundColor: "var(--ch-bg)" }}
+        >
+          <div className="flex items-center justify-between">
+            <h2 className="text-base font-semibold">Add / Download Model</h2>
+            <button
+              type="button"
+              onClick={() => setAddModalOpen(false)}
+              className="p-1.5 rounded-lg ch-btn"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          {/* Hugging Face Search & Downloader */}
+          <div className="ch-card rounded-xl p-4 space-y-3">
+            <div className="font-semibold text-sm">Hugging Face (EgressWatchdog)</div>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={hfQuery}
+                onChange={(e) => setHfQuery(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") handleHfSearch();
+                }}
+                placeholder="Search models or paste owner/repo (e.g. bartowski/Qwen3-27B-GGUF)"
+                className="flex-1 px-3 py-1.5 rounded-lg ch-btn font-mono"
+              />
+              <button
+                type="button"
+                disabled={busyHf}
+                onClick={handleHfSearch}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium ch-btn-primary"
+              >
+                <Search className="w-3.5 h-3.5" />
+                {busyHf ? "Searching..." : "Search"}
+              </button>
+            </div>
+
+            {hfResults.length > 0 && (
+              <div className="max-h-36 overflow-y-auto space-y-1">
+                {hfResults.slice(0, 8).map((r) => (
+                  <div
+                    key={r.repo_id}
+                    className="flex items-center justify-between px-2.5 py-1.5 rounded-lg ch-surface"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => handleInspectHfRepo(r.repo_id)}
+                      className="font-mono text-left hover:underline"
+                    >
+                      {r.repo_id}
+                    </button>
+                    <div className="flex items-center gap-2">
+                      <a
+                        href={`https://huggingface.co/${r.repo_id}`}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-[var(--ch-muted)] hover:text-[var(--ch-accent)]"
+                      >
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => handleInspectHfRepo(r.repo_id)}
+                        className="text-[var(--ch-accent)] underline"
+                      >
+                        Files
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {hfFiles.length > 0 && (
+              <div className="space-y-1.5 pt-2 border-t ch-divider">
+                <div className="font-medium text-[var(--ch-muted)]">
+                  Files in <code>{hfSelectedRepo}</code>
+                </div>
+                <div className="max-h-40 overflow-y-auto space-y-1">
+                  {hfFiles.map((f) => {
+                    const sizeBytes = f.size_bytes ?? f.size;
+                    return (
+                      <div
+                        key={f.path}
+                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg ch-surface"
+                      >
+                        <span className="font-mono truncate">{f.path}</span>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {sizeBytes != null && sizeBytes > 0 && (
+                            <span className="font-mono text-[var(--ch-muted)]">
+                              {fmtBytesGiB(sizeBytes)} GB
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleDownloadHfFile(f.path)}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded ch-btn-primary"
+                          >
+                            <Download className="w-3 h-3" />
+                            Download
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Zero-Copy External Folder */}
+          <div className="ch-card rounded-xl p-4 space-y-2.5">
+            <div className="font-semibold text-sm">Zero-Copy External Model Folder</div>
+            <p className="text-[var(--ch-muted)]">
+              Register an existing read-only directory of GGUF / .basalt / .ninfer / EXL3 weights
+              without copying or moving files.
+            </p>
+            <div className="flex gap-2">
+              <input
+                type="text"
+                value={localRootInput}
+                onChange={(e) => setLocalRootInput(e.target.value)}
+                placeholder="/mnt/models/gguf"
+                className="flex-1 px-3 py-1.5 rounded-lg ch-btn font-mono"
+              />
+              <button
+                type="button"
+                onClick={handleAddExternalRoot}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg ch-btn"
+              >
+                <FolderPlus className="w-3.5 h-3.5" />
+                Register Root
+              </button>
+            </div>
+          </div>
+
+          {/* Family Lineage Hint */}
+          <div className="ch-surface rounded-xl p-3.5 space-y-2">
+            <div className="font-semibold">Model Family Grouping</div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <label className="space-y-1">
+                <span className="text-[var(--ch-muted)]">Existing Family</span>
+                <select
+                  value={targetFamilyChoice}
+                  onChange={(e) => setTargetFamilyChoice(e.target.value)}
+                  className="w-full px-2.5 py-1.5 rounded-lg ch-btn"
+                >
+                  <option value="auto">Auto-infer from headers / HF base_model</option>
+                  {families.map((f) => (
+                    <option key={f.family_id} value={f.family_id}>
+                      {f.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="space-y-1">
+                <span className="text-[var(--ch-muted)]">Or New Family Name</span>
+                <input
+                  type="text"
+                  value={newFamilyName}
+                  onChange={(e) => setNewFamilyName(e.target.value)}
+                  placeholder="e.g. Qwen3 27B"
+                  className="w-full px-2.5 py-1.5 rounded-lg ch-btn"
+                />
+              </label>
+            </div>
+          </div>
+        </div>
+      </div>
+    ) : null;
 
   // Helper to get best local benchmark decode speed for an artifact or family
   const bestPerfForArtifact = (art: ModelArtifact) => {
@@ -364,7 +703,7 @@ export function ModelsPage({
     );
     const repoUrl = hfRepoUrl(activeFamily.hf_repo);
     const fileUrl = hfFileUrl(activeFamily.hf_repo, activeVariant.name);
-    const engines = compatibleEnginesForFormat(activeVariant.format);
+    const compatibleEngines = compatibleEnginesForFormat(activeVariant.format, engines);
 
     return (
       <div className="space-y-6">
@@ -450,6 +789,8 @@ export function ModelsPage({
             </div>
             <div className="text-[var(--ch-muted)]">
               Format: <code>{activeVariant.format}</code>
+              {activeVariant.quant_scheme ? ` · ${activeVariant.quant_scheme}` : ""}
+              {activeVariant.quant_bits != null ? ` (${activeVariant.quant_bits}b)` : ""}
               {activeVariant.n_layer ? ` · ${activeVariant.n_layer} layers` : ""}
               {activeVariant.n_ctx_train ? ` · train ${fmtCtx(activeVariant.n_ctx_train)}` : ""}
             </div>
@@ -458,7 +799,7 @@ export function ModelsPage({
           <div className="ch-card rounded-xl p-4 space-y-2">
             <div className="font-semibold">Compatible Engines &amp; Template</div>
             <div className="flex flex-wrap gap-1.5">
-              {engines.map((e) => (
+              {compatibleEngines.map((e) => (
                 <span key={e} className="px-2 py-0.5 rounded font-mono ch-surface">
                   {e}
                 </span>
@@ -561,7 +902,13 @@ export function ModelsPage({
                     slot={slot}
                     role={role}
                     artifact={activeVariant}
-                    memorySim={estimateClientMemory(activeVariant, slot, poolVram, targetRam)}
+                    memorySim={estimateClientMemory(
+                      activeVariant,
+                      slot,
+                      poolVram,
+                      targetRam,
+                      engines.find((e) => e.id === slot.engine_component),
+                    )}
                     isLoaded={isLoaded}
                     isPinnedRole={Boolean(role.api_exposed && activePins[role.id] === slot.slot_id)}
                     onInspect={onInspectSlot}
@@ -617,6 +964,7 @@ export function ModelsPage({
           </section>
         )}
         {renderCompanionModal()}
+        {renderAddModal()}
       </div>
     );
   }
@@ -701,7 +1049,7 @@ export function ModelsPage({
               </thead>
               <tbody>
                 {activeFamily.variants.map((v) => {
-                  const engines = compatibleEnginesForFormat(v.format);
+                  const compatibleEngines = compatibleEnginesForFormat(v.format, engines);
                   const best = bestPerfForArtifact(v);
                   const cfgCount = slots.filter((s) => s.artifact_id === v.artifact_id).length;
                   const fUrl = hfFileUrl(activeFamily.hf_repo, v.name);
@@ -723,7 +1071,7 @@ export function ModelsPage({
                       </td>
                       <td className="px-3 py-3">
                         <div className="flex flex-wrap gap-1">
-                          {engines.slice(0, 3).map((e) => (
+                          {compatibleEngines.slice(0, 3).map((e) => (
                             <span key={e} className="px-2 py-0.5 rounded font-mono ch-surface">
                               {e}
                             </span>
@@ -863,7 +1211,9 @@ export function ModelsPage({
           )}
         </section>
 
+        {renderDownloadsTracker()}
         {renderCompanionModal()}
+        {renderAddModal()}
       </div>
     );
   }
@@ -872,7 +1222,7 @@ export function ModelsPage({
   const visibleFamilies = families.filter(
     (f) =>
       engineFilter === "all" ||
-      f.variants.some((v) => compatibleEnginesForFormat(v.format).includes(engineFilter)),
+      f.variants.some((v) => compatibleEnginesForFormat(v.format, engines).includes(engineFilter)),
   );
 
   return (
@@ -908,6 +1258,8 @@ export function ModelsPage({
           </button>
         </div>
       </div>
+
+      {renderDownloadsTracker()}
 
       {engineFilter !== "all" && (
         <div className="flex items-center justify-between px-3.5 py-2 rounded-lg ch-surface text-xs">
@@ -1032,185 +1384,7 @@ export function ModelsPage({
         </div>
       )}
 
-      {/* Add / Download Model Modal */}
-      {addModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
-          style={{ backgroundColor: "rgba(0,0,0,0.52)" }}
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setAddModalOpen(false);
-          }}
-        >
-          <div
-            className="w-full max-w-2xl max-h-[85vh] overflow-y-auto rounded-xl border ch-divider p-5 space-y-4 text-xs"
-            style={{ backgroundColor: "var(--ch-bg)" }}
-          >
-            <div className="flex items-center justify-between">
-              <h2 className="text-base font-semibold">Add / Download Model</h2>
-              <button
-                type="button"
-                onClick={() => setAddModalOpen(false)}
-                className="p-1.5 rounded-lg ch-btn"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {/* Hugging Face Search & Xet Downloader */}
-            <div className="ch-card rounded-xl p-4 space-y-3">
-              <div className="font-semibold text-sm">Hugging Face (EgressWatchdog + Xet)</div>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  value={hfQuery}
-                  onChange={(e) => setHfQuery(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") handleHfSearch();
-                  }}
-                  placeholder="Search models or paste owner/repo (e.g. bartowski/Qwen3-27B-GGUF)"
-                  className="flex-1 px-3 py-1.5 rounded-lg ch-btn font-mono"
-                />
-                <button
-                  type="button"
-                  disabled={busyHf}
-                  onClick={handleHfSearch}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium ch-btn-primary"
-                >
-                  <Search className="w-3.5 h-3.5" />
-                  {busyHf ? "Searching..." : "Search"}
-                </button>
-              </div>
-
-              {hfResults.length > 0 && (
-                <div className="max-h-36 overflow-y-auto space-y-1">
-                  {hfResults.slice(0, 8).map((r) => (
-                    <div
-                      key={r.id}
-                      className="flex items-center justify-between px-2.5 py-1.5 rounded-lg ch-surface"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => handleInspectHfRepo(r.id)}
-                        className="font-mono text-left hover:underline"
-                      >
-                        {r.id}
-                      </button>
-                      <div className="flex items-center gap-2">
-                        <a
-                          href={`https://huggingface.co/${r.id}`}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-[var(--ch-muted)] hover:text-[var(--ch-accent)]"
-                        >
-                          <ExternalLink className="w-3 h-3" />
-                        </a>
-                        <button
-                          type="button"
-                          onClick={() => handleInspectHfRepo(r.id)}
-                          className="text-[var(--ch-accent)] underline"
-                        >
-                          Files
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {hfFiles.length > 0 && (
-                <div className="space-y-1.5 pt-2 border-t ch-divider">
-                  <div className="font-medium text-[var(--ch-muted)]">
-                    Files in <code>{hfSelectedRepo}</code>
-                  </div>
-                  <div className="max-h-40 overflow-y-auto space-y-1">
-                    {hfFiles.map((f) => (
-                      <div
-                        key={f.path}
-                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg ch-surface"
-                      >
-                        <span className="font-mono truncate">{f.path}</span>
-                        <div className="flex items-center gap-2 shrink-0">
-                          {f.size != null && (
-                            <span className="font-mono text-[var(--ch-muted)]">
-                              {fmtBytesGiB(f.size)} GB
-                            </span>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => handleDownloadHfFile(f.path)}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded ch-btn-primary"
-                          >
-                            <Download className="w-3 h-3" />
-                            Download
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </div>
-
-            {/* Zero-Copy External Folder */}
-            <div className="ch-card rounded-xl p-4 space-y-2.5">
-              <div className="font-semibold text-sm">Zero-Copy External Model Folder</div>
-              <p className="text-[var(--ch-muted)]">
-                Register an existing read-only directory of GGUF / .basalt / .ninfer / EXL3 weights
-                without copying or moving files.
-              </p>
-              <div className="flex gap-2">
-                <input
-                  type="text"
-                  value={localRootInput}
-                  onChange={(e) => setLocalRootInput(e.target.value)}
-                  placeholder="/mnt/models/gguf"
-                  className="flex-1 px-3 py-1.5 rounded-lg ch-btn font-mono"
-                />
-                <button
-                  type="button"
-                  onClick={handleAddExternalRoot}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg ch-btn"
-                >
-                  <FolderPlus className="w-3.5 h-3.5" />
-                  Register Root
-                </button>
-              </div>
-            </div>
-
-            {/* Family Lineage Hint */}
-            <div className="ch-surface rounded-xl p-3.5 space-y-2">
-              <div className="font-semibold">Model Family Grouping</div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <label className="space-y-1">
-                  <span className="text-[var(--ch-muted)]">Existing Family</span>
-                  <select
-                    value={targetFamilyChoice}
-                    onChange={(e) => setTargetFamilyChoice(e.target.value)}
-                    className="w-full px-2.5 py-1.5 rounded-lg ch-btn"
-                  >
-                    <option value="auto">Auto-infer from headers / HF base_model</option>
-                    {families.map((f) => (
-                      <option key={f.family_id} value={f.family_id}>
-                        {f.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label className="space-y-1">
-                  <span className="text-[var(--ch-muted)]">Or New Family Name</span>
-                  <input
-                    type="text"
-                    value={newFamilyName}
-                    onChange={(e) => setNewFamilyName(e.target.value)}
-                    placeholder="e.g. Qwen3 27B"
-                    className="w-full px-2.5 py-1.5 rounded-lg ch-btn"
-                  />
-                </label>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
+      {renderAddModal()}
     </div>
   );
 }

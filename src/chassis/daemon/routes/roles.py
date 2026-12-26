@@ -2,24 +2,22 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from chassis.core.models import RolesConfig
-from chassis.daemon.security import require_scope
+from chassis.daemon.security import require_scope_dep
 
 router = APIRouter(prefix="/api/v1", tags=["roles"])
 
 
-@router.get("/roles")
+@router.get("/roles", dependencies=[Depends(require_scope_dep("roles:read"))])
 async def get_roles(request: Request) -> dict:
-    require_scope(request, "roles:read")
     state = request.app.state.chassis
     return state.config_store.load_roles().model_dump(mode="json")
 
 
-@router.put("/roles")
+@router.put("/roles", dependencies=[Depends(require_scope_dep("roles:write"))])
 async def update_roles(roles: RolesConfig, request: Request) -> dict:
-    require_scope(request, "roles:write")
     state = request.app.state.chassis
     state.config_store.save_roles(roles)
     await state.audit_repo.record(
@@ -31,9 +29,11 @@ async def update_roles(roles: RolesConfig, request: Request) -> dict:
     return roles.model_dump(mode="json")
 
 
-@router.post("/modes/{mode_id}/activate")
+@router.post(
+    "/modes/{mode_id}/activate",
+    dependencies=[Depends(require_scope_dep("roles:write"))],
+)
 async def activate_mode(mode_id: str, request: Request) -> dict:
-    require_scope(request, "roles:write")
     state = request.app.state.chassis
     roles = state.config_store.load_roles()
     if mode_id not in roles.modes:
@@ -51,6 +51,29 @@ async def activate_mode(mode_id: str, request: Request) -> dict:
     live_switched = False
     recompiled = False
     router_error: str | None = None
+
+    # Apply Rig Mode's configured power profile (if any) without dirtying recovery_journal
+    power_profile_applied: str | None = None
+    if new_mode.power_profile:
+        settings = state.config_store.load_settings()
+        prof = next(
+            (p for p in settings.power_profiles if p.id == new_mode.power_profile),
+            None,
+        )
+        if prof is not None:
+            if prof.limits_w and settings.power_enabled and state.power_controller.enabled:
+                try:
+                    await state.power_controller.apply_power_limits(
+                        state.hardware,
+                        prof.limits_w,
+                        psu_cap_w=settings.power_psu_cap_w,
+                        record_recovery=False,
+                    )
+                except Exception as exc:
+                    router_error = str(exc)
+            settings.active_power_profile = prof.id
+            state.config_store.save_settings(settings)
+            power_profile_applied = prof.id
 
     # When `disable_ttl_eviction` changes (e.g., entering/leaving Eval Mode), recompile llama-swap.yaml
     # so per-model `ttl: 0` takes effect; otherwise use zero-reload `PUT /api/profiles/active`.
@@ -83,4 +106,5 @@ async def activate_mode(mode_id: str, request: Request) -> dict:
         "live_switched": live_switched,
         "recompiled": recompiled,
         "router_error": router_error,
+        "power_profile_applied": power_profile_applied,
     }

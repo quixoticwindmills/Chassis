@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from chassis.core.config_store import ConfigStore, atomic_write_json, atomic_write_text
+from chassis.core.config_store import ConfigStore, atomic_write_json, atomic_write_text, read_json
+from chassis.core.hashing import sha256_file
 from chassis.core.models import (
     ComponentLock,
     ComponentVersion,
@@ -15,11 +17,14 @@ from chassis.core.models import (
     SlotConfig,
     utc_now_iso,
 )
+from chassis.core.paths import safe_resolve_under
 from chassis.core.recovery import RecoveryJournalManager
-from chassis.core.workspace import Workspace
+from chassis.core.workspace import Workspace, WorkspaceError
 from chassis.db.engine import Database
 from chassis.db.repos.audit_repo import AuditRepository
 from chassis.engines.registry import EngineRegistry
+from chassis.library.loras import LoraRegistry
+from chassis.library.templates import ChatTemplateRegistry
 from chassis.router.client import RouterClient
 from chassis.router.compiler import (
     ConfigValidator,
@@ -28,14 +33,15 @@ from chassis.router.compiler import (
     stage_and_promote_router_config,
 )
 from chassis.router.lifecycle import RouterLifecycleManager
+from chassis.router.service import RouterService
 from chassis.updates.canary import CanaryReport, run_engine_canary, run_router_canary
 from chassis.updates.diff import FlagDiffReport, diff_engine_flags
 from chassis.updates.fetcher import (
-    DEFAULT_COMPONENT_REPOS,
     StagedCandidate,
     sanitize_pkg_segment,
     stage_candidate_binary,
 )
+from chassis.worker.supervisor import resolve_slot_launch_assets
 
 
 @dataclass
@@ -89,6 +95,10 @@ def render_assessment_markdown(report: AssessmentReport) -> str:
     return "\n".join(lines)
 
 
+def _sha256_file(path: Path) -> str:
+    return sha256_file(path)
+
+
 class UpdateManager:
     """Orchestrates `assess`, atomic `promote`, and 1-command `rollback` across engines & llama-swap."""
 
@@ -102,6 +112,8 @@ class UpdateManager:
         registry: EngineRegistry,
         router_client: RouterClient | None = None,
         router_lifecycle: RouterLifecycleManager | None = None,
+        router_service: RouterService | None = None,
+        lease_manager: Any | None = None,
         nvml_backend: Any | None = None,
         proxy_url: str | None = None,
     ) -> None:
@@ -113,9 +125,69 @@ class UpdateManager:
         self.registry = registry
         self.router_client = router_client
         self.router_lifecycle = router_lifecycle
+        self.router_service = router_service
+        self.lease_manager = lease_manager
         self.nvml_backend = nvml_backend
         self.proxy_url = proxy_url
         self._staged_cache: dict[tuple[str, str], StagedCandidate] = {}
+
+    def _staged_metadata_path(self, component: str, version: str) -> Path:
+        comp_seg = sanitize_pkg_segment(component)
+        ver_seg = sanitize_pkg_segment(version)
+        pkg_dir = safe_resolve_under(self.workspace.bin_pkg_dir, comp_seg, ver_seg, allow_self=False)
+        return pkg_dir / ".chassis-staged.json"
+
+    def _assessment_json_path(self, component: str, version: str) -> Path:
+        stem = f"{sanitize_pkg_segment(component)}_{sanitize_pkg_segment(version)}"
+        return self.workspace.logs_dir / "updates" / f"{stem}.assessment.json"
+
+    def _load_persisted_staged(
+        self, component: str, version: str
+    ) -> tuple[StagedCandidate | None, str | None]:
+        """Load staged candidate metadata and assessment verdict across processes/restarts."""
+        verdict: str | None = None
+        staged_data: dict[str, Any] | None = None
+
+        meta_path = self._staged_metadata_path(component, version)
+        if meta_path.is_file():
+            try:
+                raw = read_json(meta_path)
+                if isinstance(raw, dict):
+                    staged_data = raw.get("staged") if isinstance(raw.get("staged"), dict) else raw
+                    if isinstance(raw.get("verdict"), str):
+                        verdict = raw["verdict"]
+            except Exception:
+                pass
+
+        assess_path = self._assessment_json_path(component, version)
+        if assess_path.is_file():
+            try:
+                raw_assess = read_json(assess_path)
+                if isinstance(raw_assess, dict):
+                    if verdict is None and isinstance(raw_assess.get("verdict"), str):
+                        verdict = raw_assess["verdict"]
+                    if staged_data is None and isinstance(raw_assess.get("staged"), dict):
+                        staged_data = raw_assess["staged"]
+            except Exception:
+                pass
+
+        if staged_data is None:
+            return None, verdict
+        try:
+            cand = StagedCandidate(
+                component=str(staged_data["component"]),
+                version=str(staged_data["version"]),
+                platform=str(staged_data["platform"]),
+                asset=str(staged_data["asset"]),
+                url=str(staged_data["url"]),
+                sha256=str(staged_data["sha256"]),
+                install_dir=str(staged_data["install_dir"]),
+                binary_relpath=str(staged_data["binary_relpath"]),
+                binary_path=Path(str(staged_data["binary_path"])),
+            )
+            return cand, verdict
+        except Exception:
+            return None, verdict
 
     async def assess(
         self,
@@ -193,16 +265,56 @@ class UpdateManager:
                 )
 
             if canary_slot is not None and canary_artifact is not None:
+                template_path, lora_paths, mmproj_path = resolve_slot_launch_assets(
+                    canary_slot,
+                    canary_artifact,
+                    config_store=self.config_store,
+                    template_registry=ChatTemplateRegistry(self.workspace),
+                    lora_registry=LoraRegistry(self.workspace),
+                )
+                eff_artifact = canary_artifact
+                if mmproj_path is not None and not eff_artifact.mmproj_path:
+                    eff_artifact = eff_artifact.model_copy(
+                        update={"mmproj_path": str(mmproj_path)}
+                    )
+
+                eff_baseline_tps = baseline_decode_tps
+                if eff_baseline_tps is None:
+                    try:
+                        cur = await self.db.conn.execute(
+                            """
+                            SELECT t.client_decode_tps
+                            FROM benchmark_trials t
+                            JOIN benchmark_runs r ON r.run_id = t.run_id
+                            WHERE r.slot_id = ?
+                              AND t.engine_component = ?
+                              AND t.status = 'ok'
+                              AND t.client_decode_tps IS NOT NULL
+                              AND t.client_decode_tps > 0
+                            ORDER BY t.finished_at DESC, t.rowid DESC
+                            LIMIT 1
+                            """,
+                            (canary_slot.slot_id, component),
+                        )
+                        row = await cur.fetchone()
+                        await cur.close()
+                        if row is not None and row[0] is not None:
+                            eff_baseline_tps = float(row[0])
+                    except Exception:
+                        eff_baseline_tps = None
+
                 canary_report = await run_engine_canary(
                     workspace=self.workspace,
                     slot=canary_slot,
-                    artifact=canary_artifact,
+                    artifact=eff_artifact,
                     adapter=adapter,
                     candidate_binary=staged.binary_path,
                     hw=hw,
                     recovery=self.recovery,
                     router_client=self.router_client,
-                    baseline_decode_tps=baseline_decode_tps,
+                    baseline_decode_tps=eff_baseline_tps,
+                    template_path=template_path,
+                    lora_paths=lora_paths,
                     nvml_backend=self.nvml_backend,
                 )
                 if not canary_report.passed:
@@ -247,6 +359,19 @@ class UpdateManager:
         atomic_write_json(json_path, asdict(report))
         atomic_write_text(md_path, render_assessment_markdown(report))
 
+        # Persist staged candidate metadata alongside the package so cross-process `promote` works
+        meta_path = self._staged_metadata_path(component, candidate_version)
+        binary_sha = _sha256_file(staged.binary_path) if staged.binary_path.is_file() else None
+        atomic_write_json(
+            meta_path,
+            {
+                "verdict": verdict,
+                "assessed_at": report.assessed_at,
+                "binary_sha256": binary_sha,
+                "staged": report.staged,
+            },
+        )
+
         await self.audit_repo.record(
             category="update",
             actor="daemon",
@@ -265,15 +390,22 @@ class UpdateManager:
         staged: StagedCandidate | None = None,
         config_validator: ConfigValidator | None = None,
         restart_router_if_needed: bool = True,
+        force: bool = False,
     ) -> dict[str, Any]:
         """Atomically promote a staged version in `upstream.lock.json`, recompile router, and restart llama-swap only if promoting llama-swap."""
+        persisted_cand, persisted_verdict = self._load_persisted_staged(component, version)
+        if persisted_verdict == "fail" and not force:
+            raise ValueError(
+                f"Refusing to promote {component}@{version}: assessment verdict is 'fail' (pass force=True to override)"
+            )
+
         lock = self.config_store.load_upstream_lock()
         comp_lock = lock.components.get(component)
         if comp_lock is None:
-            comp_lock = ComponentLock(repo=DEFAULT_COMPONENT_REPOS.get(component))
+            comp_lock = ComponentLock(repo=self.registry.get_repo(component))
             lock.components[component] = comp_lock
 
-        cand = staged or self._staged_cache.get((component, version))
+        cand = staged or self._staged_cache.get((component, version)) or persisted_cand
         if cand is not None:
             comp_lock.versions[version] = ComponentVersion(
                 platform=cand.platform,
@@ -283,40 +415,66 @@ class UpdateManager:
                 install_dir=cand.install_dir,
                 binary_relpath=cand.binary_relpath,
             )
+            # Clear local_binary override when promoting a staged managed package
+            comp_lock.local_binary = None
         elif version not in comp_lock.versions:
             raise KeyError(f"Version {version!r} is not staged or registered for {component!r}")
 
         if comp_lock.active_version != version:
             comp_lock.previous_version = comp_lock.active_version
             comp_lock.active_version = version
-        self.config_store.save_upstream_lock(lock)
 
-        # Recompile llama-swap.yaml if slots exist
+        # Validate & compile llama-swap.yaml BEFORE mutating upstream.lock.json!
         recompiled = False
         slots = self.config_store.list_slots()
         if slots:
-            roles = self.config_store.load_roles()
-            compiled = compile_llama_swap_config(
-                workspace=self.workspace,
-                hw=hw,
-                slots=slots,
-                roles=roles,
-                registry=self.registry,
-            )
-            validator = config_validator
-            if validator is None and "llama-swap" in lock.components and lock.components["llama-swap"].active_version:
-                router_bin = self.workspace.resolve_component_binary(lock, "llama-swap")
-                validator = make_llama_swap_validator(router_bin)
-            if validator is not None:
-                stage_and_promote_router_config(
-                    workspace=self.workspace,
-                    compiled=compiled,
-                    validator=validator,
-                    in_flight_requests=(
-                        self.router_client.state.in_flight_requests if self.router_client else 0
-                    ),
+            eff_validator = config_validator
+            if (
+                eff_validator is None
+                and component == "llama-swap"
+                and "llama-swap" in lock.components
+                and lock.components["llama-swap"].active_version
+            ):
+                candidate_router_bin = self.workspace.resolve_component_binary(lock, "llama-swap")
+                eff_validator = make_llama_swap_validator(candidate_router_bin)
+
+            if self.router_service is not None:
+                await self.router_service.compile_and_apply(
+                    config_validator=eff_validator,
+                    hw_override=hw,
                 )
                 recompiled = True
+            else:
+                roles = self.config_store.load_roles()
+                settings = self.config_store.load_settings()
+                compiled = compile_llama_swap_config(
+                    workspace=self.workspace,
+                    hw=hw,
+                    slots=slots,
+                    roles=roles,
+                    settings=settings,
+                    registry=self.registry,
+                )
+                validator = eff_validator
+                if (
+                    validator is None
+                    and "llama-swap" in lock.components
+                    and lock.components["llama-swap"].active_version
+                ):
+                    router_bin = self.workspace.resolve_component_binary(lock, "llama-swap")
+                    validator = make_llama_swap_validator(router_bin)
+                if validator is not None:
+                    stage_and_promote_router_config(
+                        workspace=self.workspace,
+                        compiled=compiled,
+                        validator=validator,
+                        in_flight_requests=(
+                            self.router_client.state.in_flight_requests if self.router_client else 0
+                        ),
+                    )
+                    recompiled = True
+
+        self.config_store.save_upstream_lock(lock)
 
         # Restart decoupled sibling llama-swap ONLY when promoting llama-swap itself!
         router_restarted = False
@@ -327,9 +485,11 @@ class UpdateManager:
             and self.router_lifecycle.status().running
             and self.workspace.llama_swap_yaml.exists()
         ):
-                new_bin = self.workspace.resolve_component_binary(lock, "llama-swap")
-                self.router_lifecycle.restart(new_bin, self.workspace.llama_swap_yaml)
-                router_restarted = True
+            new_bin = self.workspace.resolve_component_binary(lock, "llama-swap")
+            await asyncio.to_thread(
+                self.router_lifecycle.restart, new_bin, self.workspace.llama_swap_yaml
+            )
+            router_restarted = True
 
         await self.audit_repo.record(
             category="update",
@@ -366,12 +526,43 @@ class UpdateManager:
 
         target_version = comp_lock.previous_version
         old_active = comp_lock.active_version
+
+        # Verify rollback target binary exists on disk and passes SHA-256 verification before mutating lock
+        ver_entry = comp_lock.versions.get(target_version)
+        if ver_entry is None:
+            raise FileNotFoundError(
+                f"Rollback version {target_version!r} metadata missing for {component!r}"
+            )
+        try:
+            rollback_bin = self.workspace.resolve_component_binary(
+                lock, component, version=target_version
+            )
+        except WorkspaceError as exc:
+            raise ValueError(str(exc)) from exc
+        if not rollback_bin.is_file():
+            raise FileNotFoundError(
+                f"Rollback binary missing on disk for {component}@{target_version}: {rollback_bin}"
+            )
+        meta_path = self._staged_metadata_path(component, target_version)
+        if meta_path.is_file():
+            meta = read_json(meta_path)
+            expected_bin_sha = meta.get("binary_sha256") if isinstance(meta, dict) else None
+            if isinstance(expected_bin_sha, str) and expected_bin_sha:
+                expected = expected_bin_sha.removeprefix("sha256:").lower()
+                actual = _sha256_file(rollback_bin.resolve()).lower()
+                if actual != expected:
+                    raise ValueError(
+                        f"Rollback binary SHA-256 mismatch for {component}@{target_version}: "
+                        f"expected {expected}, got {actual}"
+                    )
+
         result = await self.promote(
             component=component,
             version=target_version,
             hw=hw,
             config_validator=config_validator,
             restart_router_if_needed=restart_router_if_needed,
+            force=True,
         )
         await self.audit_repo.record(
             category="update",

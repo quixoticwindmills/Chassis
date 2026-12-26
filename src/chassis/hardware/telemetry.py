@@ -48,8 +48,10 @@ def detect_vram_drift(
     gpu_samples: list[GpuTelemetrySample],
     *,
     threshold_pct: float = 10.0,
+    process_vram_by_uuid: dict[str, int] | None = None,
+    active_slots_on_gpu: list[SlotConfig] | None = None,
 ) -> list[VramDriftAlert]:
-    """Compare live GPU VRAM usage against a calibrated slot's observed_peak_mib."""
+    """Compare live GPU/process VRAM usage against a calibrated slot's observed_peak_mib."""
     if slot.status != "ready" or not slot.placement.observed_peak_mib:
         return []
 
@@ -60,16 +62,36 @@ def detect_vram_drift(
         baseline = slot.placement.observed_peak_mib.get(binding.pool)
         if sample is None or not baseline or baseline <= 0:
             continue
-        limit = baseline * (1.0 + threshold_pct / 100.0)
-        if sample.vram_used_mib > limit:
-            excess_pct = round(((sample.vram_used_mib - baseline) / baseline) * 100.0, 2)
+
+        effective_baseline = baseline
+        live_vram_mib = sample.vram_used_mib
+        if process_vram_by_uuid is not None and binding.gpu_uuid in process_vram_by_uuid:
+            live_vram_mib = process_vram_by_uuid[binding.gpu_uuid]
+        elif active_slots_on_gpu is not None:
+            shared_total = 0
+            shared_count = 0
+            for other in active_slots_on_gpu:
+                if other.status != "ready" or not other.placement.observed_peak_mib:
+                    continue
+                for other_binding in other.placement.gpus:
+                    if other_binding.gpu_uuid == binding.gpu_uuid:
+                        other_base = other.placement.observed_peak_mib.get(other_binding.pool)
+                        if other_base and other_base > 0:
+                            shared_total += other_base
+                            shared_count += 1
+            if shared_count > 1:
+                effective_baseline = shared_total
+
+        limit = effective_baseline * (1.0 + threshold_pct / 100.0)
+        if live_vram_mib > limit:
+            excess_pct = round(((live_vram_mib - effective_baseline) / effective_baseline) * 100.0, 2)
             alerts.append(
                 VramDriftAlert(
                     slot_id=slot.slot_id,
                     pool=binding.pool,
                     gpu_uuid=binding.gpu_uuid,
-                    observed_peak_mib=baseline,
-                    live_vram_mib=sample.vram_used_mib,
+                    observed_peak_mib=effective_baseline,
+                    live_vram_mib=live_vram_mib,
                     excess_pct=excess_pct,
                 )
             )
@@ -86,6 +108,7 @@ class TelemetryCollector:
         *,
         nvml_backend: Any | None = None,
         config_store: ConfigStore | None = None,
+        settings_provider: Callable[[], SettingsConfig] | None = None,
         active_slot_ids_provider: Callable[[], set[str]] | None = None,
         on_tick: TickCallback | None = None,
         interval_s: float = 1.0,
@@ -95,10 +118,12 @@ class TelemetryCollector:
         self.db = db
         self.repo = TelemetryRepository(db)
         self.settings = settings or SettingsConfig()
+        self.settings_provider = settings_provider
         self._nvml_override = nvml_backend
         self._nvml: Any | None = None
         self._nvml_initialized = False
         self.config_store = config_store
+        self._slots_cache: list[SlotConfig] | None = None
         self.active_slot_ids_provider = active_slot_ids_provider
         self.on_tick = on_tick
         self.interval_s = interval_s
@@ -108,6 +133,7 @@ class TelemetryCollector:
         self._stop_event = asyncio.Event()
         self._sample_task: asyncio.Task[None] | None = None
         self._rollup_task: asyncio.Task[None] | None = None
+        self._last_process_vram_by_uuid: dict[str, int] = {}
         self.latest_snapshot: TelemetrySnapshot | None = None
 
     def _ensure_nvml(self) -> Any | None:
@@ -148,6 +174,7 @@ class TelemetryCollector:
             return []
 
         samples: list[GpuTelemetrySample] = []
+        proc_vram_by_uuid: dict[str, int] = {}
         count = int(_safe_nvml_call(nvml.nvmlDeviceGetCount, default=0) or 0)
         temp_gpu = getattr(nvml, "NVML_TEMPERATURE_GPU", 0)
         clock_sm = getattr(nvml, "NVML_CLOCK_SM", 1)
@@ -192,6 +219,18 @@ class TelemetryCollector:
                 nvml.nvmlDeviceGetCurrentClocksThrottleReasons, handle, default=0
             )
 
+            compute_fn = getattr(nvml, "nvmlDeviceGetComputeRunningProcesses", None)
+            if compute_fn is not None:
+                procs = _safe_nvml_call(compute_fn, handle, default=None)
+                if procs:
+                    total_bytes = 0
+                    for proc in procs:
+                        used_b = getattr(proc, "usedGpuMemory", None)
+                        if isinstance(used_b, int) and used_b > 0:
+                            total_bytes += used_b
+                    if total_bytes > 0:
+                        proc_vram_by_uuid[uuid] = int(total_bytes // MIB)
+
             samples.append(
                 GpuTelemetrySample(
                     ts=ts,
@@ -215,28 +254,56 @@ class TelemetryCollector:
                     throttle_mask=int(throttle_mask or 0),
                 )
             )
+        self._last_process_vram_by_uuid = proc_vram_by_uuid
         return samples
+
+    def invalidate_slots_cache(self) -> None:
+        """Clear cached slot definitions so the next tick reloads from disk."""
+        self._slots_cache = None
+
+    def _get_slots(self) -> list[SlotConfig]:
+        if self.config_store is None:
+            return []
+        if self._slots_cache is None:
+            self._slots_cache = self.config_store.list_slots()
+        return self._slots_cache
+
+    def _current_settings(self) -> SettingsConfig:
+        if self.settings_provider is not None:
+            with contextlib.suppress(Exception):
+                return self.settings_provider()
+        if self.config_store is not None and self.config_store.workspace.settings_json.exists():
+            with contextlib.suppress(Exception):
+                return self.config_store.load_settings()
+        return self.settings
+
+    def _poll_tick(self, ts: int) -> tuple[HostTelemetrySample, list[GpuTelemetrySample]]:
+        return self._poll_host(ts), self._poll_gpus(ts)
 
     async def sample_once(self, *, now_ts: int | None = None) -> TelemetrySnapshot:
         """Collect one host + N-GPU sample, persist to SQLite WAL, and evaluate VRAM drift."""
         ts = int(time.time()) if now_ts is None else int(now_ts)
-        host = self._poll_host(ts)
-        gpus = self._poll_gpus(ts)
+        host, gpus = await asyncio.to_thread(self._poll_tick, ts)
         await self.repo.insert_tick(host, gpus)
 
         alerts: list[VramDriftAlert] = []
         if self.config_store is not None and self.active_slot_ids_provider is not None:
             active_ids = self.active_slot_ids_provider()
             if active_ids:
-                for slot in self.config_store.list_slots():
-                    if slot.slot_id in active_ids:
-                        alerts.extend(
-                            detect_vram_drift(
-                                slot,
-                                gpus,
-                                threshold_pct=self.settings.vram_drift_threshold_pct,
-                            )
+                current_settings = await asyncio.to_thread(self._current_settings)
+                slots = await asyncio.to_thread(self._get_slots)
+                active_slots = [slot for slot in slots if slot.slot_id in active_ids]
+                proc_vram = self._last_process_vram_by_uuid or None
+                for slot in active_slots:
+                    alerts.extend(
+                        detect_vram_drift(
+                            slot,
+                            gpus,
+                            threshold_pct=current_settings.vram_drift_threshold_pct,
+                            process_vram_by_uuid=proc_vram,
+                            active_slots_on_gpu=active_slots,
                         )
+                    )
 
         snapshot = TelemetrySnapshot(host=host, gpus=gpus, vram_drift_alerts=alerts)
         self.latest_snapshot = snapshot

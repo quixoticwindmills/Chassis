@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from chassis.hardware.nvml import NvmlSession
+
 
 @dataclass
 class NvmlBarrierResult:
@@ -17,6 +19,7 @@ class NvmlBarrierResult:
     elapsed_s: float = 0.0
     timed_out: bool = False
     nvml_available: bool = True
+    error: str | None = None
 
 
 def read_cgroup_pids(cgroup_procs_path: Path) -> set[int]:
@@ -98,86 +101,112 @@ def wait_for_nvml_vram_release(
     if not pids:
         return NvmlBarrierResult(released=True, snapshotted_pids=set(), elapsed_s=0.0)
 
-    nvml = nvml_backend
-    if nvml is None:
-        try:
-            # Strict lazy import only during shutdown so shim startup/resident overhead stays tiny
-            import pynvml as _pynvml  # type: ignore[import-untyped]
-
-            nvml = _pynvml
-        except Exception:
-            return NvmlBarrierResult(
-                released=True,
-                snapshotted_pids=pids,
-                elapsed_s=round(time.monotonic() - started, 4),
-                nvml_available=False,
-            )
-
-    initialized = False
     try:
-        nvml.nvmlInit()
-        initialized = True
-
-        handles: list[Any] = []
-        if target_gpu_uuids:
-            for uuid in target_gpu_uuids:
-                with contextlib.suppress(Exception):
-                    handles.append(nvml.nvmlDeviceGetHandleByUUID(uuid))
-        if not handles:
-            count = int(nvml.nvmlDeviceGetCount())
-            for idx in range(count):
-                with contextlib.suppress(Exception):
-                    handles.append(nvml.nvmlDeviceGetHandleByIndex(idx))
-
-        deadline = started + max(0.05, timeout_s)
-        remaining: set[int] = set(pids)
-
-        while True:
-            active_on_gpus: set[int] = set()
-            for handle in handles:
-                for fn_name in (
-                    "nvmlDeviceGetComputeRunningProcesses",
-                    "nvmlDeviceGetGraphicsRunningProcesses",
-                ):
-                    fn = getattr(nvml, fn_name, None)
-                    if fn is None:
-                        continue
-                    with contextlib.suppress(Exception):
-                        for proc in fn(handle) or ():
-                            proc_pid = getattr(proc, "pid", None)
-                            if proc_pid is not None:
-                                active_on_gpus.add(int(proc_pid))
-
-            remaining = pids.intersection(active_on_gpus)
-            if not remaining:
+        with NvmlSession(nvml_backend) as nvml:
+            if nvml is None:
                 return NvmlBarrierResult(
                     released=True,
                     snapshotted_pids=pids,
-                    remaining_pids=set(),
                     elapsed_s=round(time.monotonic() - started, 4),
-                    timed_out=False,
-                    nvml_available=True,
+                    nvml_available=False,
                 )
 
-            now = time.monotonic()
-            if now >= deadline:
+            handles: list[Any] = []
+            last_error: Exception | None = None
+            if target_gpu_uuids:
+                for uuid in target_gpu_uuids:
+                    try:
+                        handles.append(nvml.nvmlDeviceGetHandleByUUID(uuid))
+                    except Exception as exc:
+                        last_error = exc
+            if not handles:
+                try:
+                    count = int(nvml.nvmlDeviceGetCount())
+                except Exception as exc:
+                    return NvmlBarrierResult(
+                        released=False,
+                        snapshotted_pids=pids,
+                        remaining_pids=pids,
+                        elapsed_s=round(time.monotonic() - started, 4),
+                        timed_out=False,
+                        nvml_available=True,
+                        error=str(exc),
+                    )
+                for idx in range(count):
+                    try:
+                        handles.append(nvml.nvmlDeviceGetHandleByIndex(idx))
+                    except Exception as exc:
+                        last_error = exc
+
+            if not handles and last_error is not None:
                 return NvmlBarrierResult(
                     released=False,
                     snapshotted_pids=pids,
-                    remaining_pids=remaining,
-                    elapsed_s=round(now - started, 4),
-                    timed_out=True,
+                    remaining_pids=pids,
+                    elapsed_s=round(time.monotonic() - started, 4),
+                    timed_out=False,
                     nvml_available=True,
+                    error=str(last_error),
                 )
-            time.sleep(min(poll_interval_s, max(0.005, deadline - now)))
-    except Exception:
+
+            deadline = started + max(0.05, timeout_s)
+            remaining: set[int] = set(pids)
+
+            while True:
+                active_on_gpus: set[int] = set()
+                for handle in handles:
+                    for fn_name in (
+                        "nvmlDeviceGetComputeRunningProcesses",
+                        "nvmlDeviceGetGraphicsRunningProcesses",
+                    ):
+                        fn = getattr(nvml, fn_name, None)
+                        if fn is None:
+                            continue
+                        try:
+                            for proc in fn(handle) or ():
+                                proc_pid = getattr(proc, "pid", None)
+                                if proc_pid is not None:
+                                    active_on_gpus.add(int(proc_pid))
+                        except Exception as exc:
+                            return NvmlBarrierResult(
+                                released=False,
+                                snapshotted_pids=pids,
+                                remaining_pids=remaining,
+                                elapsed_s=round(time.monotonic() - started, 4),
+                                timed_out=False,
+                                nvml_available=True,
+                                error=str(exc),
+                            )
+
+                remaining = pids.intersection(active_on_gpus)
+                if not remaining:
+                    return NvmlBarrierResult(
+                        released=True,
+                        snapshotted_pids=pids,
+                        remaining_pids=set(),
+                        elapsed_s=round(time.monotonic() - started, 4),
+                        timed_out=False,
+                        nvml_available=True,
+                    )
+
+                now = time.monotonic()
+                if now >= deadline:
+                    return NvmlBarrierResult(
+                        released=False,
+                        snapshotted_pids=pids,
+                        remaining_pids=remaining,
+                        elapsed_s=round(now - started, 4),
+                        timed_out=True,
+                        nvml_available=True,
+                    )
+                time.sleep(min(poll_interval_s, max(0.005, deadline - now)))
+    except Exception as exc:
         return NvmlBarrierResult(
-            released=True,
+            released=False,
             snapshotted_pids=pids,
+            remaining_pids=pids,
             elapsed_s=round(time.monotonic() - started, 4),
-            nvml_available=False,
+            timed_out=False,
+            nvml_available=True,
+            error=str(exc),
         )
-    finally:
-        if initialized:
-            with contextlib.suppress(Exception):
-                nvml.nvmlShutdown()

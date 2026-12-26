@@ -91,6 +91,7 @@ async def test_egress_watchdog_allow_block_audit_and_hf_download(tmp_path: Path)
             watchdog = EgressWatchdog(
                 allowlist=["127.0.0.1", "*.hf.co"],
                 audit_repo=audit,
+                allow_private_ips=True,
             )
             proxy_url = await watchdog.start()
 
@@ -129,7 +130,7 @@ async def test_egress_watchdog_allow_block_audit_and_hf_download(tmp_path: Path)
                 assert dl.dest_path.is_file()
                 assert dl.sha256 == expected_sha
                 assert dl.size_bytes == len(payload)
-                assert dl.xet_enabled is True
+                assert dl.xet_enabled is False
                 assert progress_events
                 assert "Bearer hf_test_token_xyz" in upstream.received_auth_headers
 

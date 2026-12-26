@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 from typing import Any
 
 from chassis.core.config_store import ConfigStore
+from chassis.core.hashing import sha256_file
 from chassis.core.models import HardwareProfile, SlotConfig, VirtualAlias, utc_now_iso
 from chassis.core.workspace import Workspace
 from chassis.engines.registry import EngineRegistry
@@ -107,6 +109,16 @@ def resolve_provenance_snapshot(
         for binding in matched_slot.placement.gpus
     ]
 
+    artifact_content_sha256: str | None = None
+    if artifact is not None and artifact.content_sha256:
+        artifact_content_sha256 = artifact.content_sha256
+
+    engine_binary_sha256: str | None = ver_meta.sha256 if ver_meta else None
+    if engine_binary_sha256 is None and comp_lock and comp_lock.local_binary:
+        local_bin_path = Path(comp_lock.local_binary).expanduser()
+        if local_bin_path.is_file():
+            engine_binary_sha256 = sha256_file(local_bin_path)
+
     canonical_body: dict[str, Any] = {
         "schema_version": 1,
         "target_id": target_id,
@@ -122,7 +134,8 @@ def resolve_provenance_snapshot(
             "format": artifact.format if artifact else None,
             "quant": artifact.quant if artifact else None,
             "arch": artifact.arch if artifact else None,
-            "sha256": artifact.sha256 if artifact else None,
+            "content_sha256": artifact_content_sha256,
+            "sha256": artifact_content_sha256,
             "size_bytes": artifact.size_bytes if artifact else None,
             "n_layer": artifact.n_layer if artifact else None,
             "n_head_kv": artifact.n_head_kv if artifact else None,
@@ -133,7 +146,8 @@ def resolve_provenance_snapshot(
             "family": adapter.family,
             "variant": adapter.variant,
             "version": active_ver,
-            "binary_sha256": ver_meta.sha256 if ver_meta else None,
+            "local_binary": comp_lock.local_binary if comp_lock else None,
+            "binary_sha256": engine_binary_sha256,
             "protocols": list(adapter.protocols),
             "lora_capability": adapter.lora_capability,
         },
@@ -144,12 +158,12 @@ def resolve_provenance_snapshot(
             "parallel": matched_slot.runtime.parallel,
             "kv_quant": matched_slot.runtime.kv_quant.model_dump(mode="json"),
             "offload_strategy": matched_slot.placement.offload_strategy,
+            "reasoning_mode": matched_slot.reasoning_mode,
+            "sampler": matched_slot.sampler.model_dump(mode="json"),
+            "mmproj_path": matched_slot.runtime.mmproj_path or (artifact.mmproj_path if artifact else None),
+            "drafter_path": matched_slot.runtime.drafter_path or (artifact.drafter_path if artifact else None),
             "quality_shortcuts": adapter.active_quality_shortcuts(matched_slot),
-            "strip_params": list(
-                dict.fromkeys(
-                    [*matched_slot.runtime.strip_params, *(matched_va.strip_params if matched_va else [])]
-                )
-            ),
+            "strip_params": list(dict.fromkeys(matched_slot.runtime.strip_params)),
             "virtual_alias_set_params": dict(matched_va.set_params) if matched_va else {},
             "extra_args": list(matched_slot.runtime.extra_args),
             "engine_config_overrides": dict(matched_slot.runtime.engine_config_overrides),

@@ -1,0 +1,143 @@
+schema_version: 1
+id: "vllm:baseline"
+tier: "core"
+default_on_match: true
+priority: 60
+display_name: "vLLM"
+description: "High-throughput paged-attention serving for safetensors, AWQ, GPTQ, FP8, NVFP4"
+
+hardware:
+  os: ["linux"]
+  gpu_vendor: "nvidia"
+  allow_cpu_only: false
+  sm_min: "8.0"
+
+runtime_prereqs:
+  cuda_min: "12.1"
+  required_libs: []
+  required_cpu_simd: []
+
+provisioning:
+  repo: "vllm-project/vllm"
+  binary_relpath:
+    linux: "bin/python"
+  strategies:
+    - method: "uv_venv"
+      venv_name: "vllm"
+      python_version: "3.12"
+      packages: ["vllm>=0.8.0"]
+      egress_hosts:
+        - "pypi.org"
+        - "files.pythonhosted.org"
+        - "download.pytorch.org"
+        - "pypi.nvidia.com"
+        - "developer.download.nvidia.com"
+        - "release-assets.githubusercontent.com"
+
+accepts:
+  - format: "safetensors"
+    detect:
+      dir_markers: ["config.json", "*.safetensors"]
+    quants_allow: ["BF16", "FP16", "FP8", "AWQ", "GPTQ", "MARLIN", "NVFP4", "MXFP4", "COMPRESSED_TENSORS"]
+    min_sm_by_quant:
+      FP8: "8.9"
+      NVFP4: "12.0"
+      MXFP4: "12.0"
+    companions:
+      lora: { formats: ["peft"], capability: "per_request" }
+      template: { formats: ["jinja"], flag: "--chat-template" }
+
+serving:
+  protocols: ["openai"]
+  check_endpoint: "/health"
+  startup_timeout_s: 120
+  exclusive_gpu_pool_default: true
+  upstream_model_name: null
+  requires_integer_cuda_mask: false
+  lora_capability: "per_request"
+  lora_routing_mode: "model_name"
+
+launch:
+  runtime: "python_module"
+  entrypoint_module: "vllm.entrypoints.openai.api_server"
+  config_file: null
+  base_args:
+    - "--model"
+    - "{{artifact.path}}"
+    - "--served-model-name"
+    - "{{slot.slot_id}}"
+    - "--host"
+    - "127.0.0.1"
+    - "--port"
+    - "{{port}}"
+  flag_map:
+    n_ctx: ["--max-model-len", "{{slot.runtime.n_ctx}}"]
+    parallel: ["--max-num-seqs", "{{slot.runtime.parallel}}"]
+    kv_quant_k: ["--kv-cache-dtype", "{{kv.k}}"]
+    gpu_mem_util:
+      args: ["--gpu-memory-utilization", "{{overrides.gpu_memory_utilization | default(placement.safe_gpu_mem_util)}}"]
+    tensor_parallel:
+      args: ["--tensor-parallel-size", "{{placement.gpu_count}}"]
+      when: "placement.gpu_count > 1"
+    lora_init: ["--enable-lora"]
+    lora_modules:
+      flag: "--lora-modules"
+      mode: "spread_items"
+      item: "{{lora.lora_id}}={{lora.path}}"
+  override_map:
+    reasoning_parser: { flag: "--reasoning-parser" }
+    enable_reasoning: { flag_true: ["--enable-reasoning"] }
+  p2p_disabled:
+    env:
+      NCCL_P2P_DISABLE: "1"
+  env:
+    VLLM_NO_USAGE_STATS: "1"
+  sandbox:
+    shm_mib: 4096
+  sandbox_env:
+    HF_HUB_OFFLINE: "1"
+    TRANSFORMERS_OFFLINE: "1"
+    CUDA_CACHE_PATH: "/tmp/nv_cache"
+    TORCH_EXTENSIONS_DIR: "/tmp/torch_ext"
+    TRITON_CACHE_DIR: "/tmp/triton"
+    TORCHINDUCTOR_CACHE_DIR: "/tmp/inductor"
+    VLLM_CACHE_ROOT: "/tmp/vllm"
+    FLASHINFER_WORKSPACE_BASE: "/tmp/flashinfer"
+
+memory:
+  kv_default: "auto"
+  kv_aliases:
+    q8_0: "auto"
+    f16: "auto"
+    fp16: "auto"
+    bf16: "auto"
+    int8: "auto"
+  kv_bits_per_element:
+    auto: 16.0
+    fp8: 8.0
+    fp8_e4m3: 8.0
+    fp8_e5m2: 8.0
+  supports_asymmetric_kv: false
+  offload_strategies: ["vram_only"]
+
+tuning_knobs:
+  - name: "gpu_memory_utilization"
+    tier: "reasonable"
+    override_key: "gpu_memory_utilization"
+    values: [0.80, 0.88, 0.92]
+    default: 0.88
+  - name: "enable_prefix_caching"
+    tier: "quick"
+    flag_true: ["--enable-prefix-caching"]
+    flag_false: ["--no-enable-prefix-caching"]
+    values: [true, false]
+    default: true
+  - name: "kv_cache_dtype"
+    tier: "quick"
+    applies_to: "runtime.kv_quant"
+    values: ["auto", "fp8"]
+    min_sm: { fp8: "8.9" }
+
+diagnostics:
+  help_args: ["--help"]
+  required_help_flags: ["--port", "--model"]

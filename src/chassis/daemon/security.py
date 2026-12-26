@@ -16,6 +16,16 @@ from chassis.core.secrets import SecretsStore
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
 _LOOPBACK_CLIENT_IPS = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
 _MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+_PUBLIC_LAN_SPA_EXACT = frozenset(
+    {"/", "/index.html", "/favicon.ico", "/favicon.svg", "/manifest.webmanifest"}
+)
+
+
+def is_lan_spa_asset(path: str) -> bool:
+    """Strict allowlist of static SPA files permitted without auth on allowed LAN hosts."""
+    if not path or ".." in path or "\\" in path:
+        return False
+    return path in _PUBLIC_LAN_SPA_EXACT or path.startswith("/assets/")
 
 
 def require_scope(request: Request, required_scope: str) -> None:
@@ -26,6 +36,46 @@ def require_scope(request: Request, required_scope: str) -> None:
             status_code=403,
             detail=f"Plugin token lacks required permission scope: {required_scope!r}",
         )
+
+
+def require_admin(request: Request) -> None:
+    """FastAPI dependency that denies scoped plugin tokens (`chassis_auth_scopes is not None`)."""
+    scopes = request.scope.get("chassis_auth_scopes")
+    if scopes is not None:
+        raise HTTPException(
+            status_code=403,
+            detail="Admin privileges required; scoped plugin tokens are not permitted on this endpoint",
+        )
+
+
+require_admin._chassis_auth_classification = ("admin", ())  # type: ignore[attr-defined]
+
+
+def allow_authenticated(request: Request) -> None:
+    """FastAPI dependency explicitly allowing any authenticated caller (admin or plugin)."""
+    _ = request
+
+
+allow_authenticated._chassis_auth_classification = ("authenticated", ())  # type: ignore[attr-defined]
+
+
+def require_scope_dep(*scopes: str) -> Callable[[Request], None]:
+    """Return a FastAPI dependency allowing admin or plugin tokens carrying all `scopes`."""
+    required = tuple(scopes)
+
+    def _check(request: Request) -> None:
+        token_scopes = request.scope.get("chassis_auth_scopes")
+        if token_scopes is None:
+            return
+        missing = [s for s in required if s not in token_scopes]
+        if missing:
+            raise HTTPException(
+                status_code=403,
+                detail=f"Plugin token lacks required permission scope(s): {', '.join(missing)}",
+            )
+
+    _check._chassis_auth_classification = ("scopes", required)  # type: ignore[attr-defined]
+    return _check
 
 
 def _split_host_port(host_header: str, *, default_port: int | None = None) -> tuple[str, int | None]:
@@ -48,16 +98,16 @@ def _split_host_port(host_header: str, *, default_port: int | None = None) -> tu
     return raw, default_port
 
 
-def _parse_origin_host_port(origin: str) -> tuple[str, int | None]:
+def _parse_origin_host_port(origin: str) -> tuple[str, int | None, str]:
     parsed = urlparse(origin.strip())
     scheme = (parsed.scheme or "").lower()
     if scheme not in {"http", "https"} or not parsed.hostname:
-        return "", None
+        return "", None, ""
     host = parsed.hostname.lower()
     if ":" in host:
         host = f"[{host}]"
     port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
-    return host, port
+    return host, port, scheme
 
 
 def _header_value(scope: Scope, target_name: bytes) -> str:
@@ -130,22 +180,38 @@ class ControlPlaneSecurityMiddleware:
         host_header = _header_value(scope, b"host")
         scheme = str(scope.get("scheme", "http")).lower()
         default_port = 443 if scheme in ("https", "wss") else 80
-        hostname, host_port = _split_host_port(host_header, default_port=default_port)
+        hostname, explicit_host_port = _split_host_port(host_header, default_port=None)
+        host_port = explicit_host_port if explicit_host_port is not None else default_port
         if not self._is_host_allowed(hostname, settings):
             await self._reject(scope, receive, send, 403, f"Forbidden Host header: {host_header!r}")
+            return
+
+        is_loopback_peer = _client_is_loopback(scope)
+        if hostname in _LOCAL_HOSTS and not is_loopback_peer:
+            await self._reject(
+                scope,
+                receive,
+                send,
+                403,
+                f"Loopback Host header {host_header!r} rejected from non-loopback peer",
+            )
             return
 
         # 2. Strict same-origin (host + port) CSRF check on mutating HTTP requests and WebSocket upgrades
         origin = _header_value(scope, b"origin")
         method = str(scope.get("method", "GET")).upper()
         if origin and (scope["type"] == "websocket" or method in _MUTATING_METHODS):
-            origin_host, origin_port = _parse_origin_host_port(origin)
+            origin_host, origin_port, origin_scheme = _parse_origin_host_port(origin)
             # Must match exact target host AND port (blocks cross-port localhost:9999 -> :8420 CSRF!)
-            # Note: Tailscale Serve HTTPS (:443) forwards Host=<ts-host> (default 443 when origin is https)
             same_host = bool(origin_host) and origin_host == hostname
-            same_port = origin_port == host_port or (
-                self._is_tailscale_host(hostname, settings) and origin_port == 443 and host_port in (80, 443)
-            )
+            is_ts_loopback = self._is_tailscale_host(hostname, settings) and is_loopback_peer
+            if explicit_host_port is not None:
+                same_port = origin_port == explicit_host_port
+            elif is_ts_loopback and origin_scheme == "https" and origin_port is not None:
+                # Tailscale Serve terminates HTTPS on 443 or a custom HTTPS port and proxies over loopback HTTP
+                same_port = True
+            else:
+                same_port = origin_port == host_port
             if not (same_host and same_port):
                 await self._reject(scope, receive, send, 403, f"Forbidden cross-origin request: {origin!r}")
                 return
@@ -155,6 +221,7 @@ class ControlPlaneSecurityMiddleware:
         ts_user = _header_value(scope, b"tailscale-user-login")
         scope["chassis_auth_actor"] = "user"
         scope["chassis_auth_scopes"] = None  # None => full local admin access
+        scope.setdefault("state", {})["chassis_auth_scopes"] = None
 
         bearer_token: str | None = None
         if auth_header.lower().startswith("bearer "):
@@ -174,36 +241,38 @@ class ControlPlaneSecurityMiddleware:
             if admin_token and hmac.compare_digest(bearer_token, admin_token):
                 scope["chassis_auth_actor"] = "admin_token"
                 scope["chassis_auth_scopes"] = None
+                scope["state"]["chassis_auth_scopes"] = None
             elif self.plugin_token_lookup is not None and (
                 plugin_scopes := self.plugin_token_lookup(bearer_token)
             ) is not None:
                 scope["chassis_auth_actor"] = "plugin"
                 scope["chassis_auth_scopes"] = plugin_scopes
+                scope["state"]["chassis_auth_scopes"] = plugin_scopes
             else:
                 await self._reject(scope, receive, send, 401, "Invalid Bearer token")
                 return
-        elif hostname not in _LOCAL_HOSTS:
+        elif not (is_loopback_peer and hostname in _LOCAL_HOSTS):
             path = str(scope.get("path", ""))
-            is_lan_spa_asset = (
+            allow_public_spa = (
                 settings.lan_enabled
                 and not self._is_tailscale_host(hostname, settings)
                 and scope["type"] == "http"
                 and method in {"GET", "HEAD"}
-                and bool(path)
-                and not path.startswith("/api/")
-                and not path.startswith("/plugins/")
+                and is_lan_spa_asset(path)
             )
             # Tailscale-User-Login is ONLY trusted when delivered from a local loopback Tailscale Serve proxy
             # matching the configured tailnet hostname!
             if (
                 self._is_tailscale_host(hostname, settings)
                 and ts_user
-                and _client_is_loopback(scope)
+                and is_loopback_peer
             ):
                 scope["chassis_auth_actor"] = f"tailscale:{ts_user}"
-            elif is_lan_spa_asset:
-                # Allow the static Web SPA bundle to load on allowed LAN hosts so the UI can prompt for Bearer auth
+            elif allow_public_spa:
+                # Allow only strict static Web SPA bundle assets on allowed LAN hosts so the UI can prompt for Bearer auth
                 scope["chassis_auth_actor"] = "anonymous_spa"
+                scope["chassis_auth_scopes"] = frozenset()
+                scope["state"]["chassis_auth_scopes"] = frozenset()
             else:
                 await self._reject(scope, receive, send, 401, "Authentication required for remote access")
                 return

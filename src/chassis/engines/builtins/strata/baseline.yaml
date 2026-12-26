@@ -1,0 +1,118 @@
+schema_version: 1
+id: "strata:baseline"
+tier: "core"
+default_on_match: true
+priority: 50
+display_name: "Strata"
+description: "High-efficiency GPU + tiered RAM/SSD inference engine for Strata and GGUF models"
+
+hardware:
+  os: ["linux", "windows"]
+  gpu_vendor: "nvidia"
+  allow_cpu_only: false
+  sm_min: "7.5"
+
+provisioning:
+  repo: "niko1221/strata"
+  binary_names: ["strata", "strata.exe"]
+  binary_relpath:
+    linux: "strata"
+    windows: "strata.exe"
+  strategies:
+    - method: "github_release"
+    - method: "git_auto_native"
+
+accepts:
+  - format: "strata"
+    detect:
+      extensions: [".strata"]
+    companions:
+      lora: { formats: ["gguf"], capability: "static_slot_only" }
+  - format: "gguf"
+    detect:
+      extensions: [".gguf"]
+    companions:
+      lora: { formats: ["gguf"], capability: "static_slot_only" }
+
+serving:
+  protocols: ["openai", "anthropic"]
+  check_endpoint: "/health"
+  startup_timeout_s: 45
+  upstream_model_name: "{{slot.slot_id}}"
+  lora_capability: "static_slot_only"
+  lora_routing_mode: "static_config"
+
+launch:
+  runtime: "binary"
+  base_args: ["serve", "--config", "{{config_file.path}}"]
+  config_file:
+    filename: "engine_config.json"
+    format: "json"
+    omit_nulls: true
+    template:
+      version: 2
+      models:
+        - model: "{{artifact.path}}"
+          alias: "{{slot.slot_id}}"
+          kv: "{{kv.k}}"
+          max-context: "{{slot.runtime.n_ctx | int}}"
+          parallel: "{{slot.runtime.parallel | int}}"
+          chat-template-file: "{{template.path}}"
+          vision: "{{'dynamic' if mmproj else null}}"
+          mmproj: "{{mmproj}}"
+          drafter: "{{drafter}}"
+          lora: "{{lora.path}}"
+          sampling: "{{sampler.non_null if sampler.non_null else null}}"
+          reasoning:
+            enabled: "{{false if reasoning == 'off' else (true if reasoning in ['low', 'medium', 'high'] else null)}}"
+            effort: "{{reasoning if reasoning in ['low', 'medium', 'high'] else null}}"
+          route-tail-skip: "{{overrides.route_tail_skip | default(true if overrides.tail_skip else null)}}"
+          thinking-loop-guard: "{{overrides.thinking_loop_guard if overrides.thinking_loop_guard else null}}"
+      engine:
+        release-vram-commit: true
+        offload-strategy: "{{offload}}"
+        ram-reserve-mib: "{{overrides.ram_reserve_mib | default(4096) | int}}"
+        tiered-disk-offload: "{{true if offload == 'tiered_ssd_offload' else null}}"
+        ssd-cache-dir: "{{overrides.ssd_cache_dir | opt_str if offload == 'tiered_ssd_offload' else null}}"
+        $merge: "{{overrides.engine}}"
+      server:
+        host: "127.0.0.1"
+        port: "{{port | int}}"
+  p2p_disabled:
+    env: { NCCL_P2P_DISABLE: "1" }
+
+memory:
+  kv_default: "q8_0"
+  kv_aliases:
+    fp16: "f16"
+    fp32: "f32"
+  kv_bits_per_element:
+    f32: 32.0
+    f16: 16.0
+    bf16: 16.0
+    q8_0: 8.5
+    int8: 8.2
+    fp8: 8.0
+    q4_0: 4.5
+  supports_asymmetric_kv: false
+  offload_strategies: ["vram_only", "moe_ram_offload", "tiered_ssd_offload"]
+
+quality_shortcut_rules:
+  - id: "tail_skip"
+    when_override_truthy: ["tail_skip", "route_tail_skip"]
+    or_extra_arg: "--route-tail-skip"
+    tag: "tail_skip"
+  - id: "thinking_loop_guard"
+    when_override_truthy: ["thinking_loop_guard"]
+    tag: "thinking_loop_guard"
+  - id: "lossy_kv"
+    when_kv_in: ["int8", "fp8", "q4_0"]
+    tag: "kv_quant:{{kv.k}}"
+
+diagnostics:
+  help_args: ["serve", "--help"]
+  fallback_help_args: ["--help"]
+  timings_paths:
+    prefill_tps: ["timings.prompt_per_second", "timings.prefill_tps"]
+    decode_tps: ["timings.predicted_per_second", "timings.decode_tps"]
+    prompt_eval_ms: ["timings.prompt_ms", "timings.prompt_eval_ms"]

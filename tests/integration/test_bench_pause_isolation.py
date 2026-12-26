@@ -30,7 +30,7 @@ from chassis.core.recovery import RecoveryJournalManager
 from chassis.core.workspace import Workspace
 from chassis.db.engine import Database
 from chassis.db.repos.benchmark_repo import BenchmarkRepository
-from chassis.engines.llama_cpp import LlamaCppAdapter
+from chassis.engines.registry import build_registry
 from chassis.hardware.power import PowerApplyResult, validate_power_targets
 from chassis.hardware.probe import probe_hardware
 from chassis.library.artifacts import inspect_gguf_artifact
@@ -90,7 +90,9 @@ class _FakePowerController:
         *,
         current_limits_w: dict[str, int] | None = None,
         psu_cap_w: int | None = None,
+        record_recovery: bool = False,
     ) -> PowerApplyResult:
+        _ = (current_limits_w, record_recovery)
         self.validate_and_clamp(hw, {pci_bus_id: watts}, psu_cap_w=psu_cap_w)
         self.applied_history.append((pci_bus_id, watts))
         return PowerApplyResult(pci_bus_id=pci_bus_id, requested_w=watts, applied_w=watts)
@@ -197,7 +199,7 @@ async def test_pause_isolated_benchmark_checkpoint_resume_and_crash_replay(tmp_p
                 run_id=run_id,
                 slot=slot,
                 artifact=artifact,
-                adapter=LlamaCppAdapter(),
+                adapter=build_registry().get("llama.cpp:baseline"),
                 binary_path=fake_engine_bin,
                 hw=hw,
                 prefer_systemd=False,

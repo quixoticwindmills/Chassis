@@ -26,7 +26,7 @@ async def test_db_wal_migrations_and_repositories(tmp_path: Path) -> None:
     db_path = tmp_path / "data" / "db" / "chassis.sqlite"
     async with Database(db_path) as db:
         applied_first = await db.migrate()
-        assert applied_first == [1]
+        assert applied_first == [1, 2]
         assert await db.journal_mode() == "wal"
 
         # Idempotent second migration call
@@ -158,6 +158,7 @@ async def test_telemetry_1m_rollup_and_48h_pruning(tmp_path: Path) -> None:
 
         result = await repo.rollup_and_prune(now_ts=now_ts, retention_hours=48)
         assert result.rollup_buckets_written == 1
+        assert result.host_rollup_buckets_written == 1
         assert result.gpu_samples_pruned == 3
         assert result.host_samples_pruned == 3
 
@@ -171,9 +172,24 @@ async def test_telemetry_1m_rollup_and_48h_pruning(tmp_path: Path) -> None:
         assert rollups[0]["power_max_w"] == pytest.approx(280.0)
         assert rollups[0]["throttle_any"] == 1
 
+        host_rollups = await repo.query_host_rollups()
+        assert len(host_rollups) == 1
+        assert host_rollups[0]["bucket_ts"] == old_bucket
+        assert host_rollups[0]["ram_total_mib"] == 65536
+        assert host_rollups[0]["ram_used_avg_mib"] == 16000
+        assert host_rollups[0]["ram_used_max_mib"] == 16000
+        assert host_rollups[0]["ram_available_min_mib"] == 49000
+        assert host_rollups[0]["swap_used_max_mib"] == 0
+        assert host_rollups[0]["cpu_avg_pct"] == pytest.approx(15.0)
+        assert host_rollups[0]["cpu_max_pct"] == pytest.approx(15.0)
+
         remaining_gpu = await repo.recent_gpu_samples()
         assert len(remaining_gpu) == 1
         assert remaining_gpu[0]["ts"] == recent_ts
+
+        remaining_host = await repo.recent_host_samples()
+        assert len(remaining_host) == 1
+        assert remaining_host[0]["ts"] == recent_ts
 
 
 @pytest.mark.asyncio
@@ -233,3 +249,61 @@ async def test_telemetry_collector_and_vram_drift_alert(tmp_path: Path) -> None:
         # Uncalibrated slot should not raise false alerts
         slot.status = "uncalibrated"
         assert detect_vram_drift(slot, snap.gpus) == []
+
+
+@pytest.mark.asyncio
+async def test_telemetry_collector_slots_cache_and_invalidation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    ws = Workspace(tmp_path / "ws")
+    ws.ensure_layout()
+    store = ConfigStore(ws)
+    nvml = make_heterogeneous_dual_nvml()
+    nvml.gpus[0].vram_used_mib = 18000
+
+    slot = SlotConfig(
+        slot_id="cached-slot",
+        status="ready",
+        artifact_id="sha256:cache",
+        engine_component="llama.cpp:baseline",
+        placement=SlotPlacement(
+            gpus=[
+                SlotGpuBinding(
+                    pool="gpu0",
+                    pci_bus_id=nvml.gpus[0].pci_bus_id,
+                    gpu_uuid=nvml.gpus[0].uuid,
+                )
+            ],
+            observed_peak_mib={"gpu0": 20000},
+            calibrated_capacities_mib={"gpu0": 22400},
+        ),
+    )
+    store.save_slot(slot)
+
+    calls = 0
+    orig_list_slots = store.list_slots
+
+    def _counting_list_slots():
+        nonlocal calls
+        calls += 1
+        return orig_list_slots()
+
+    monkeypatch.setattr(store, "list_slots", _counting_list_slots)
+
+    async with Database(ws.db_path) as db:
+        await db.migrate()
+        collector = TelemetryCollector(
+            db,
+            SettingsConfig(vram_drift_threshold_pct=10.0),
+            nvml_backend=nvml,
+            config_store=store,
+            active_slot_ids_provider=lambda: {"cached-slot"},
+        )
+        await collector.sample_once(now_ts=1_700_000_200)
+        await collector.sample_once(now_ts=1_700_000_201)
+        assert calls == 1
+
+        collector.invalidate_slots_cache()
+        await collector.sample_once(now_ts=1_700_000_202)
+        collector.shutdown_nvml()
+        assert calls == 2
