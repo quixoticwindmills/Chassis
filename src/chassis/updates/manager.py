@@ -189,6 +189,36 @@ class UpdateManager:
         except Exception:
             return None, verdict
 
+    def list_staged_candidates(self) -> dict[str, list[dict[str, Any]]]:
+        """Scan `data/bin/pkg/*/*/.chassis-staged.json` for assessed candidate versions across restarts."""
+        staged_by_component: dict[str, list[dict[str, Any]]] = {}
+        pkg_root = self.workspace.bin_pkg_dir
+        if not pkg_root.is_dir():
+            return staged_by_component
+        for meta_path in sorted(pkg_root.glob("*/*/.chassis-staged.json")):
+            try:
+                raw = read_json(meta_path)
+            except Exception:
+                continue
+            if not isinstance(raw, dict):
+                continue
+            staged_info = raw.get("staged") if isinstance(raw.get("staged"), dict) else raw
+            comp = staged_info.get("component")
+            ver = staged_info.get("version")
+            if not isinstance(comp, str) or not isinstance(ver, str):
+                continue
+            staged_by_component.setdefault(comp, []).append(
+                {
+                    "component": comp,
+                    "version": ver,
+                    "verdict": raw.get("verdict"),
+                    "assessed_at": raw.get("assessed_at"),
+                    "sha256": staged_info.get("sha256"),
+                    "binary_path": staged_info.get("binary_path"),
+                }
+            )
+        return staged_by_component
+
     async def assess(
         self,
         *,
@@ -288,7 +318,7 @@ class UpdateManager:
                             JOIN benchmark_runs r ON r.run_id = t.run_id
                             WHERE r.slot_id = ?
                               AND t.engine_component = ?
-                              AND t.status = 'ok'
+                              AND t.status = 'passed'
                               AND t.client_decode_tps IS NOT NULL
                               AND t.client_decode_tps > 0
                             ORDER BY t.finished_at DESC, t.rowid DESC
@@ -312,6 +342,7 @@ class UpdateManager:
                     hw=hw,
                     recovery=self.recovery,
                     router_client=self.router_client,
+                    lease_manager=self.lease_manager,
                     baseline_decode_tps=eff_baseline_tps,
                     template_path=template_path,
                     lora_paths=lora_paths,

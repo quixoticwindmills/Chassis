@@ -215,9 +215,9 @@ async def test_pause_isolated_benchmark_checkpoint_resume_and_crash_replay(tmp_p
             assert after_trials[1]["sanity_passed"] == 1
             assert after_trials[1]["client_decode_tps"] > 0
 
-            # Power cap 250W was applied AND baseline 350W restored in `finally`!
+            # Power cap 250W was applied AND live pre-sweep baseline (300W) restored in `finally`!
             assert power_ctrl.applied_history[0] == (hw.gpus[0].pci_bus_id, 250)
-            assert power_ctrl.applied_history[-1] == (hw.gpus[0].pci_bus_id, 350)
+            assert power_ctrl.applied_history[-1] == (hw.gpus[0].pci_bus_id, 300)
             assert recovery.load().is_dirty() is False
 
             # Router was resumed cleanly so requests succeed again

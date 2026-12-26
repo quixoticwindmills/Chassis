@@ -558,6 +558,7 @@ class LeaseRecord(BaseModel):
     expires_at: str
     worker_port: int | None = None
     worker_pid: int | None = None
+    worker_start_time: float | None = None
     scoped_auth_active: bool = False
     power_profile: str | None = None
 

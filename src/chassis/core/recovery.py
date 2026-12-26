@@ -207,46 +207,44 @@ class RecoveryJournalManager:
             restored_power_keys: list[str] = []
 
             # 1. Clean orphaned leases
-            for lease_id, lease in list(journal.active_leases.items()):
-                try:
-                    if lease_cleaner is not None:
+            if lease_cleaner is not None:
+                for lease_id, lease in list(journal.active_leases.items()):
+                    try:
                         await lease_cleaner(lease)
-                    cleaned_lease_ids.append(lease_id)
-                    report.cleaned_leases.append(lease_id)
-                except Exception as exc:
-                    report.errors.append(f"lease:{lease_id}: {exc}")
+                        cleaned_lease_ids.append(lease_id)
+                        report.cleaned_leases.append(lease_id)
+                    except Exception as exc:
+                        report.errors.append(f"lease:{lease_id}: {exc}")
 
             # 2. Restore auth.yaml backup (or sentinel when no prior auth.yaml existed)
-            if journal.auth_yaml_backup_path is not None:
+            if journal.auth_yaml_backup_path is not None and auth_restorer is not None:
                 backup_path = Path(journal.auth_yaml_backup_path)
                 try:
-                    if auth_restorer is not None:
-                        await auth_restorer(backup_path)
+                    await auth_restorer(backup_path)
                     auth_succeeded = True
                     report.auth_restored = True
                 except Exception as exc:
                     report.errors.append(f"auth_restore: {exc}")
 
             # 3. Resume paused llama-swap slots
-            if journal.paused_slots:
+            if journal.paused_slots and router_resumer is not None:
                 slots_to_resume = list(journal.paused_slots)
                 try:
-                    if router_resumer is not None:
-                        await router_resumer(slots_to_resume)
+                    await router_resumer(slots_to_resume)
                     resumed_slot_set = set(slots_to_resume)
                     report.resumed_slots = slots_to_resume
                 except Exception as exc:
                     report.errors.append(f"router_resume: {exc}")
 
             # 4. Restore baseline GPU power limits
-            for pci_bus_id, watts in list(journal.baseline_power_limits_w.items()):
-                try:
-                    if power_restorer is not None:
+            if power_restorer is not None:
+                for pci_bus_id, watts in list(journal.baseline_power_limits_w.items()):
+                    try:
                         await power_restorer(pci_bus_id, watts)
-                    restored_power_keys.append(pci_bus_id)
-                    report.restored_power_limits[pci_bus_id] = watts
-                except Exception as exc:
-                    report.errors.append(f"power:{pci_bus_id}: {exc}")
+                        restored_power_keys.append(pci_bus_id)
+                        report.restored_power_limits[pci_bus_id] = watts
+                    except Exception as exc:
+                        report.errors.append(f"power:{pci_bus_id}: {exc}")
 
             with self._locked():
                 current = self._load_unlocked()

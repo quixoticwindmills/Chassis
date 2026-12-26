@@ -38,21 +38,30 @@ class SecretsStore:
 
     def __init__(self, workspace: Workspace) -> None:
         self.workspace = workspace
+        self._env_cache_key: tuple[int, int] | None = None
+        self._env_cache_val: dict[str, str] | None = None
 
     # ------------------------------------------------------------------
     # Control-plane secrets.env (HF_TOKEN, admin tokens, etc.)
     # ------------------------------------------------------------------
     def load_env(self) -> dict[str, str]:
         path = self.workspace.secrets_env
-        if not path.exists():
+        try:
+            st = path.stat()
+        except OSError:
+            self._env_cache_key = None
+            self._env_cache_val = None
             return {}
+        key = (st.st_mtime_ns, st.st_size)
+        if self._env_cache_key == key and self._env_cache_val is not None:
+            return dict(self._env_cache_val)
         result: dict[str, str] = {}
         for raw_line in path.read_text(encoding="utf-8").splitlines():
             line = raw_line.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
-            key, val = line.split("=", 1)
-            key = key.strip()
+            key_name, val = line.split("=", 1)
+            key_name = key_name.strip()
             val = val.strip()
             if len(val) >= 2 and val[0] == val[-1] and val[0] in {"'", '"'}:
                 quote = val[0]
@@ -69,7 +78,9 @@ class SecretsStore:
                             out_chars.append(val[i])
                             i += 1
                     val = "".join(out_chars)
-            result[key] = val
+            result[key_name] = val
+        self._env_cache_key = key
+        self._env_cache_val = dict(result)
         return result
 
     def save_env(self, values: dict[str, str]) -> Path:
@@ -82,6 +93,8 @@ class SecretsStore:
             lines.append(f'{key}="{val}"')
         content = "\n".join(lines) + "\n"
         atomic_write_text(self.workspace.secrets_env, content, mode=0o600)
+        self._env_cache_key = None
+        self._env_cache_val = None
         return self.workspace.secrets_env
 
     def get_secret(self, key: str) -> str | None:

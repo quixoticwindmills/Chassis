@@ -5,7 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from chassis.core.models import RolesConfig
-from chassis.daemon.security import require_scope_dep
+from chassis.daemon.security import require_scope, require_scope_dep
 
 router = APIRouter(prefix="/api/v1", tags=["roles"])
 
@@ -41,6 +41,24 @@ async def activate_mode(mode_id: str, request: Request) -> dict:
 
     prev_mode = roles.modes.get(roles.active_mode)
     new_mode = roles.modes[mode_id]
+
+    # Enforce power:write BEFORE mutating roles.yaml or GPU hardware if mode applies power limits
+    mode_power_profile = None
+    settings_for_power = None
+    if new_mode.power_profile:
+        settings_for_power = state.config_store.load_settings()
+        mode_power_profile = next(
+            (p for p in settings_for_power.power_profiles if p.id == new_mode.power_profile),
+            None,
+        )
+        if (
+            mode_power_profile is not None
+            and mode_power_profile.limits_w
+            and settings_for_power.power_enabled
+            and state.power_controller.enabled
+        ):
+            require_scope(request, "power:write")
+
     ttl_policy_changed = (
         bool(prev_mode.disable_ttl_eviction) if prev_mode else False
     ) != bool(new_mode.disable_ttl_eviction)
@@ -54,26 +72,24 @@ async def activate_mode(mode_id: str, request: Request) -> dict:
 
     # Apply Rig Mode's configured power profile (if any) without dirtying recovery_journal
     power_profile_applied: str | None = None
-    if new_mode.power_profile:
-        settings = state.config_store.load_settings()
-        prof = next(
-            (p for p in settings.power_profiles if p.id == new_mode.power_profile),
-            None,
-        )
-        if prof is not None:
-            if prof.limits_w and settings.power_enabled and state.power_controller.enabled:
-                try:
-                    await state.power_controller.apply_power_limits(
-                        state.hardware,
-                        prof.limits_w,
-                        psu_cap_w=settings.power_psu_cap_w,
-                        record_recovery=False,
-                    )
-                except Exception as exc:
-                    router_error = str(exc)
-            settings.active_power_profile = prof.id
-            state.config_store.save_settings(settings)
-            power_profile_applied = prof.id
+    if mode_power_profile is not None and settings_for_power is not None:
+        if (
+            mode_power_profile.limits_w
+            and settings_for_power.power_enabled
+            and state.power_controller.enabled
+        ):
+            try:
+                await state.power_controller.apply_power_limits(
+                    state.hardware,
+                    mode_power_profile.limits_w,
+                    psu_cap_w=settings_for_power.power_psu_cap_w,
+                    record_recovery=False,
+                )
+            except Exception as exc:
+                router_error = str(exc)
+        settings_for_power.active_power_profile = mode_power_profile.id
+        state.config_store.save_settings(settings_for_power)
+        power_profile_applied = mode_power_profile.id
 
     # When `disable_ttl_eviction` changes (e.g., entering/leaving Eval Mode), recompile llama-swap.yaml
     # so per-model `ttl: 0` takes effect; otherwise use zero-reload `PUT /api/profiles/active`.

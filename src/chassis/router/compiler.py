@@ -147,8 +147,19 @@ def _resolve_slot_capacities(
     *,
     fallback_estimates: dict[str, dict[str, int]] | None = None,
     warnings: list[str],
+    exclusive_gpu_pool: bool = False,
 ) -> dict[str, int]:
     """Return integer MiB capacity map for a slot, never emitting empty `{}`."""
+
+    def _apply_exclusive_gpu_lock(caps: dict[str, int]) -> dict[str, int]:
+        if not exclusive_gpu_pool:
+            return caps
+        locked = dict(caps)
+        for binding in slot.placement.gpus:
+            if binding.pool in pools and pools[binding.pool] > 0:
+                locked[binding.pool] = pools[binding.pool]
+        return locked
+
     if slot.status == "ready" and slot.placement.calibrated_capacities_mib:
         resolved: dict[str, int] = {}
         for pool_name, mib in slot.placement.calibrated_capacities_mib.items():
@@ -162,7 +173,7 @@ def _resolve_slot_capacities(
                 val = min(val, pools[pool_name])
             resolved[pool_name] = val
         if resolved:
-            return resolved
+            return _apply_exclusive_gpu_lock(resolved)
 
     # Uncalibrated or needs_recalibration: NEVER emit {}!
     # 1. Try conservative analytical estimate + margin clamped to pool ceiling
@@ -179,7 +190,7 @@ def _resolve_slot_capacities(
             warnings.append(
                 f"Slot {slot.slot_id!r} ({slot.status}) using conservative analytical fallback capacities."
             )
-            return clamped
+            return _apply_exclusive_gpu_lock(clamped)
 
     # 2. Exclusive safety lock: claim full target GPU pool ceiling(s)
     lock_caps: dict[str, int] = {}
@@ -290,6 +301,10 @@ def compile_llama_swap_config(
             "--chassis-home",
             str(workspace.root),
         ]
+        manifest = getattr(adapter, "manifest", None)
+        exclusive_gpu_pool = bool(
+            getattr(getattr(manifest, "serving", None), "exclusive_gpu_pool_default", False)
+        )
         model_entry: dict[str, Any] = {
             "cmd": _quote_cmd(cmd_parts, target_os=os_kind),
             "proxy": "http://127.0.0.1:${PORT}",
@@ -302,6 +317,7 @@ def compile_llama_swap_config(
                 pools,
                 fallback_estimates=fallback_estimates,
                 warnings=warnings,
+                exclusive_gpu_pool=exclusive_gpu_pool,
             ),
         }
         if slot.display_name:
@@ -339,7 +355,6 @@ def compile_llama_swap_config(
         loaded_lora_names = {lr.lora_id for lr in slot.runtime.loaded_loras}
 
         # For engines like vLLM that apply sampler defaults per-request rather than via CLI flags
-        manifest = getattr(adapter, "manifest", None)
         raw_sampler_non_null = {
             k: v for k, v in slot.sampler.model_dump(mode="json").items() if v is not None
         }
@@ -355,6 +370,7 @@ def compile_llama_swap_config(
             and bool(sampler_non_null)
         )
 
+        has_lora_model_override = False
         for va in slot.virtual_aliases:
             if va.strip_params:
                 warnings.append(
@@ -369,13 +385,16 @@ def compile_llama_swap_config(
                 if lora_routing_mode == "model_name":
                     if "lora_id" in params:
                         params["model"] = str(params.pop("lora_id"))
+                        has_lora_model_override = True
                     elif isinstance(params.get("lora"), list) and params["lora"]:
                         first = params["lora"][0]
                         if isinstance(first, dict) and first.get("id") in loaded_lora_by_id:
                             params.pop("lora")
                             params["model"] = loaded_lora_by_id[first["id"]]
+                            has_lora_model_override = True
                     elif isinstance(params.get("lora"), str) and params["lora"] in loaded_lora_names:
                         params["model"] = str(params.pop("lora"))
+                        has_lora_model_override = True
                 if inject_sampler_via_router:
                     params = {**sampler_non_null, **params}
                 set_params_by_id[va.alias_id] = params
@@ -385,8 +404,17 @@ def compile_llama_swap_config(
                 else:
                     plain_aliases.append(va.alias_id)
 
-        if inject_sampler_via_router:
-            set_params_by_id.setdefault(slot.slot_id, dict(sampler_non_null))
+        # For `model_name`-routed engines (e.g., vLLM `--served-model-name <slot_id>`):
+        # - When no LoRA VirtualAlias overrides `model`, emit `useModelName: <slot_id>` so RoleAliases
+        #   and VirtualAliases never send unknown model IDs to vLLM.
+        # - When a LoRA VirtualAlias DOES override `model`, omit top-level `useModelName` (which would
+        #   clobber per-alias `model: <lora_id>`) and ensure non-LoRA aliases route to `slot.slot_id`.
+        if lora_routing_mode == "model_name":
+            if not has_lora_model_override:
+                model_entry.setdefault("useModelName", slot.slot_id)
+            else:
+                for va_params in set_params_by_id.values():
+                    va_params.setdefault("model", slot.slot_id)
 
         if plain_aliases:
             model_entry["aliases"] = list(dict.fromkeys(plain_aliases))

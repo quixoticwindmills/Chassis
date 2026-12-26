@@ -418,7 +418,27 @@ def test_put_preservation_matrix_ui_normalization_and_adapter_formats(tmp_path: 
         assert "basalt" in adapters["strata:basalt-ampere"]["supported_formats"]
         assert "exl3" in adapters["exllamav3:tabbyapi"]["supported_formats"]
 
-        # 5. POST /api/v1/slots/{slot_id}/recalibrate queues a calibration run and clears drift_reasons
+        # 5. POST /api/v1/slots/{slot_id}/recalibrate rejects missing binary with 409 (no orphan run),
+        #    then queues a calibration run and clears drift_reasons once the engine binary is pinned.
+        recal_missing = client.post("/api/v1/slots/qwen3-va-test/recalibrate")
+        assert recal_missing.status_code == 409
+        assert client.get("/api/v1/benchmarks/runs").json() == []
+
+        stub_bin = ws.root / "data" / "bin" / "llama-server-stub"
+        stub_bin.parent.mkdir(parents=True, exist_ok=True)
+        stub_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        stub_bin.chmod(0o755)
+        from chassis.core.config_store import ConfigStore
+        from chassis.core.models import ComponentLock
+
+        cstore = ConfigStore(ws)
+        ulock = cstore.load_upstream_lock()
+        ulock.components["llama.cpp:baseline"] = ComponentLock(
+            active_version="local",
+            local_binary=str(stub_bin),
+        )
+        cstore.save_upstream_lock(ulock)
+
         recal = client.post("/api/v1/slots/qwen3-va-test/recalibrate")
         assert recal.status_code == 202
         recal_data = recal.json()

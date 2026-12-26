@@ -42,6 +42,8 @@ from chassis.db.engine import Database
 from chassis.db.repos.audit_repo import AuditRepository
 from chassis.db.repos.benchmark_repo import BenchmarkRepository
 from chassis.engines.base import EngineAdapter
+from chassis.engines.declarative import eval_native_template
+from chassis.hardware.nvml import NvmlSession
 from chassis.hardware.power import PowerController
 from chassis.hardware.probe import MIB, _safe_nvml_call
 from chassis.router.client import RouterClient
@@ -140,10 +142,12 @@ def _snapshot_gpu_metrics(
 ) -> dict[str, dict[str, Any]]:
     """Read live per-GPU VRAM (preferring worker PID tree), temp, power, and throttle mask from NVML."""
     result: dict[str, dict[str, Any]] = {}
-    if nvml is None:
+
+    def _fallback_zeros() -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
         for g in hw.gpus:
             if not target_uuids or g.gpu_uuid in target_uuids:
-                result[g.gpu_uuid] = {
+                out[g.gpu_uuid] = {
                     "gpu_uuid": g.gpu_uuid,
                     "pci_bus_id": g.pci_bus_id,
                     "gpu_name": g.name,
@@ -154,60 +158,59 @@ def _snapshot_gpu_metrics(
                     "power_limit_w": g.power_default_w,
                     "throttle_mask": 0,
                 }
-        return result
+        return out
 
-    initialized = False
     try:
-        nvml.nvmlInit()
-        initialized = True
-        temp_gpu = getattr(nvml, "NVML_TEMPERATURE_GPU", 0)
-        count = int(_safe_nvml_call(nvml.nvmlDeviceGetCount, default=0) or 0)
-        for idx in range(count):
-            h = nvml.nvmlDeviceGetHandleByIndex(idx)
-            raw_uuid = _safe_nvml_call(nvml.nvmlDeviceGetUUID, h, default=f"GPU-{idx}")
-            uuid_str = raw_uuid.decode() if isinstance(raw_uuid, bytes) else str(raw_uuid)
-            if target_uuids and uuid_str not in target_uuids:
-                continue
-            gpu_info = hw.gpu_by_uuid(uuid_str)
-            mem = _safe_nvml_call(nvml.nvmlDeviceGetMemoryInfo, h)
-            vram_used_mib = int(mem.used // MIB) if mem else 0
+        with NvmlSession(nvml) as active_nvml:
+            if active_nvml is None:
+                return _fallback_zeros()
+            temp_gpu = getattr(active_nvml, "NVML_TEMPERATURE_GPU", 0)
+            count = int(_safe_nvml_call(active_nvml.nvmlDeviceGetCount, default=0) or 0)
+            for idx in range(count):
+                h = active_nvml.nvmlDeviceGetHandleByIndex(idx)
+                raw_uuid = _safe_nvml_call(active_nvml.nvmlDeviceGetUUID, h, default=f"GPU-{idx}")
+                uuid_str = raw_uuid.decode() if isinstance(raw_uuid, bytes) else str(raw_uuid)
+                if target_uuids and uuid_str not in target_uuids:
+                    continue
+                gpu_info = hw.gpu_by_uuid(uuid_str)
+                mem = _safe_nvml_call(active_nvml.nvmlDeviceGetMemoryInfo, h)
+                vram_used_mib = int(mem.used // MIB) if mem else 0
 
-            # Prefer per-process VRAM for the ephemeral worker PID tree so desktop VRAM on display GPUs
-            # is not double-counted; fall back to device-level VRAM if the worker PID isn't reported.
-            if worker_pids and hasattr(nvml, "nvmlDeviceGetComputeRunningProcesses"):
-                procs = _safe_nvml_call(nvml.nvmlDeviceGetComputeRunningProcesses, h)
-                if procs:
-                    proc_bytes = 0
-                    matched = False
-                    for p in procs:
-                        p_pid = getattr(p, "pid", None)
-                        if p_pid is not None and int(p_pid) in worker_pids:
-                            used_mem = getattr(p, "usedGpuMemory", None)
-                            if isinstance(used_mem, int) and used_mem >= 0:
-                                proc_bytes += used_mem
-                                matched = True
-                    if matched:
-                        vram_used_mib = int(proc_bytes // MIB)
+                # Prefer per-process VRAM for the ephemeral worker PID tree so desktop VRAM on display GPUs
+                # is not double-counted; fall back to device-level VRAM if the worker PID isn't reported.
+                if worker_pids and hasattr(active_nvml, "nvmlDeviceGetComputeRunningProcesses"):
+                    procs = _safe_nvml_call(active_nvml.nvmlDeviceGetComputeRunningProcesses, h)
+                    if procs:
+                        proc_bytes = 0
+                        matched = False
+                        for p in procs:
+                            p_pid = getattr(p, "pid", None)
+                            if p_pid is not None and int(p_pid) in worker_pids:
+                                used_mem = getattr(p, "usedGpuMemory", None)
+                                if isinstance(used_mem, int) and used_mem >= 0:
+                                    proc_bytes += used_mem
+                                    matched = True
+                        if matched:
+                            vram_used_mib = int(proc_bytes // MIB)
 
-            temp_c = _safe_nvml_call(nvml.nvmlDeviceGetTemperature, h, temp_gpu)
-            pwr_mw = _safe_nvml_call(nvml.nvmlDeviceGetPowerUsage, h)
-            plim_mw = _safe_nvml_call(nvml.nvmlDeviceGetEnforcedPowerLimit, h)
-            throttle = _safe_nvml_call(nvml.nvmlDeviceGetCurrentClocksThrottleReasons, h, default=0)
-            result[uuid_str] = {
-                "gpu_uuid": uuid_str,
-                "pci_bus_id": gpu_info.pci_bus_id if gpu_info else f"0000:{idx:02x}:00.0",
-                "gpu_name": gpu_info.name if gpu_info else f"GPU {idx}",
-                "vram_total_mib": int(mem.total // MIB) if mem else (gpu_info.vram_total_mib if gpu_info else 0),
-                "vram_used_mib": vram_used_mib,
-                "temp_c": int(temp_c) if temp_c is not None else None,
-                "power_w": round(float(pwr_mw) / 1000.0, 2) if pwr_mw is not None else None,
-                "power_limit_w": round(float(plim_mw) / 1000.0, 2) if plim_mw is not None else None,
-                "throttle_mask": int(throttle or 0),
-            }
-    finally:
-        if initialized:
-            _safe_nvml_call(nvml.nvmlShutdown)
-    return result
+                temp_c = _safe_nvml_call(active_nvml.nvmlDeviceGetTemperature, h, temp_gpu)
+                pwr_mw = _safe_nvml_call(active_nvml.nvmlDeviceGetPowerUsage, h)
+                plim_mw = _safe_nvml_call(active_nvml.nvmlDeviceGetEnforcedPowerLimit, h)
+                throttle = _safe_nvml_call(active_nvml.nvmlDeviceGetCurrentClocksThrottleReasons, h, default=0)
+                result[uuid_str] = {
+                    "gpu_uuid": uuid_str,
+                    "pci_bus_id": gpu_info.pci_bus_id if gpu_info else f"0000:{idx:02x}:00.0",
+                    "gpu_name": gpu_info.name if gpu_info else f"GPU {idx}",
+                    "vram_total_mib": int(mem.total // MIB) if mem else (gpu_info.vram_total_mib if gpu_info else 0),
+                    "vram_used_mib": vram_used_mib,
+                    "temp_c": int(temp_c) if temp_c is not None else None,
+                    "power_w": round(float(pwr_mw) / 1000.0, 2) if pwr_mw is not None else None,
+                    "power_limit_w": round(float(plim_mw) / 1000.0, 2) if plim_mw is not None else None,
+                    "throttle_mask": int(throttle or 0),
+                }
+    except Exception:
+        return _fallback_zeros()
+    return result or _fallback_zeros()
 
 
 def _single_proc_anon_rss_bytes(proc: psutil.Process) -> int:
@@ -440,29 +443,41 @@ _KNOB_TIER_ORDER: dict[str, int] = {
 def _knob_value_to_flags(knob: Any, value: Any) -> dict[str, Any]:
     """Convert a single manifest TuningKnobSpec + value into a trial flags dict."""
     flags: dict[str, Any] = {}
+    applies_to = getattr(knob, "applies_to", None)
     override_key = getattr(knob, "override_key", None)
     env_key = getattr(knob, "env_key", None)
     flag_list = list(getattr(knob, "flag", None) or [])
     flag_true = list(getattr(knob, "flag_true", None) or [])
     flag_false = list(getattr(knob, "flag_false", None) or [])
+    shortcut_when_not = list(getattr(knob, "quality_shortcut_when_not", None) or [])
 
-    if override_key:
+    if applies_to == "runtime.kv_quant":
+        flags["kv_quant"] = str(value)
+    elif override_key:
         flags["overrides"] = {str(override_key): value}
     elif env_key:
         flags["env"] = {str(env_key): str(value)}
     elif value is True and flag_true:
-        flags["extra_args"] = [str(a) for a in flag_true]
+        flags["extra_args"] = [str(eval_native_template(str(a), {"value": value})) for a in flag_true]
     elif value is False and flag_false:
-        flags["extra_args"] = [str(a) for a in flag_false]
+        flags["extra_args"] = [str(eval_native_template(str(a), {"value": value})) for a in flag_false]
     elif flag_list:
         if isinstance(value, bool):
             if value:
-                flags["extra_args"] = [str(a) for a in flag_list]
+                flags["extra_args"] = [
+                    str(eval_native_template(str(a), {"value": value})) for a in flag_list
+                ]
         else:
-            args = [str(a) for a in flag_list]
-            if len(args) == 1:
+            has_placeholder = any("{{" in str(a) or "{%" in str(a) for a in flag_list)
+            args = [str(eval_native_template(str(a), {"value": value})) for a in flag_list]
+            if len(args) == 1 and not has_placeholder:
                 args.append(str(value))
             flags["extra_args"] = args
+
+    if shortcut_when_not and value not in shortcut_when_not:
+        knob_name = str(getattr(knob, "name", "knob"))
+        tag = f"kv_quant:{value}" if applies_to == "runtime.kv_quant" else f"{knob_name}:{value}"
+        flags["quality_shortcuts"] = [tag]
     return flags
 
 
@@ -477,9 +492,14 @@ def _merge_flag_dicts(base: dict[str, Any], delta: dict[str, Any]) -> dict[str, 
         else:
             merged[key] = val
     for key, val in delta.items():
-        if key in ("extra_args", "cli_args") and isinstance(val, list):
+        if key in ("extra_args", "cli_args", "quality_shortcuts") and isinstance(val, list):
             existing = list(merged.get(key) or [])
-            existing.extend(val)
+            if key == "quality_shortcuts":
+                for item in val:
+                    if item not in existing:
+                        existing.append(item)
+            else:
+                existing.extend(val)
             merged[key] = existing
         elif key in ("overrides", "engine_config_overrides", "env", "extra_env") and isinstance(val, dict):
             existing = dict(merged.get(key) or {})
@@ -490,34 +510,102 @@ def _merge_flag_dicts(base: dict[str, Any], delta: dict[str, Any]) -> dict[str, 
     return merged
 
 
+def _knob_value_allowed_for_hw(
+    knob: Any,
+    value: Any,
+    hw: HardwareProfile | None,
+    slot: SlotConfig | None,
+) -> bool:
+    min_sm_map = getattr(knob, "min_sm", None) or {}
+    req_sm = min_sm_map.get(str(value))
+    if req_sm is None or hw is None or not hw.gpus:
+        return True
+    target_uuids = {g.gpu_uuid for g in slot.placement.gpus} if slot and slot.placement.gpus else set()
+    target_gpus = [g for g in hw.gpus if not target_uuids or g.gpu_uuid in target_uuids]
+    if not target_gpus:
+        return True
+    return all((g.sm_major, g.sm_minor) >= tuple(req_sm) for g in target_gpus)
+
+
+def _expand_tuning_knob_kv_quants(
+    adapter: EngineAdapter | None,
+    profile_name: str,
+    *,
+    hw: HardwareProfile | None = None,
+    slot: SlotConfig | None = None,
+) -> list[KvQuant] | None:
+    """Return KV quant candidates from any eligible `applies_to: runtime.kv_quant` knob."""
+    manifest = getattr(adapter, "manifest", None) if adapter is not None else None
+    knobs = list(getattr(manifest, "tuning_knobs", None) or [])
+    if not knobs:
+        return None
+    max_tier = _KNOB_TIER_ORDER.get(profile_name.strip().lower(), 1)
+    for knob in knobs:
+        if getattr(knob, "applies_to", None) != "runtime.kv_quant":
+            continue
+        knob_tier = _KNOB_TIER_ORDER.get(str(getattr(knob, "tier", "reasonable")), 1)
+        if knob_tier > max_tier:
+            continue
+        raw_values = list(getattr(knob, "values", None) or [])
+        eligible = [v for v in raw_values if _knob_value_allowed_for_hw(knob, v, hw, slot)]
+        if eligible:
+            return [KvQuant(k=str(v), v=str(v)) for v in eligible]
+    return None
+
+
 def _expand_tuning_knob_variants(
     adapter: EngineAdapter | None,
     profile_name: str,
+    *,
+    hw: HardwareProfile | None = None,
+    slot: SlotConfig | None = None,
 ) -> list[dict[str, Any]]:
-    """Expand manifest.tuning_knobs into default + one-factor-at-a-time flag variants."""
+    """Expand manifest.tuning_knobs into default + one-factor-at-a-time flag variants (no duplicate flags)."""
     manifest = getattr(adapter, "manifest", None) if adapter is not None else None
     knobs = list(getattr(manifest, "tuning_knobs", None) or [])
     if not knobs:
         return [{}]
 
     max_tier = _KNOB_TIER_ORDER.get(profile_name.strip().lower(), 1)
-    default_flags: dict[str, Any] = {}
+    flag_knobs: list[Any] = []
+    default_assignments: dict[str, Any] = {}
     sweepable: list[tuple[Any, list[Any], Any]] = []
-    for knob in knobs:
-        default_val = getattr(knob, "default", None)
-        if default_val is not None:
-            default_flags = _merge_flag_dicts(default_flags, _knob_value_to_flags(knob, default_val))
-        knob_tier = _KNOB_TIER_ORDER.get(str(getattr(knob, "tier", "reasonable")), 1)
-        values = list(getattr(knob, "values", None) or [])
-        if knob_tier <= max_tier and len(values) > 1:
-            sweepable.append((knob, values, default_val))
 
-    variants: list[dict[str, Any]] = [default_flags]
+    for knob in knobs:
+        applies_to = getattr(knob, "applies_to", None)
+        if applies_to == "runtime.kv_quant":
+            continue
+        knob_tier = _KNOB_TIER_ORDER.get(str(getattr(knob, "tier", "reasonable")), 1)
+        raw_values = list(getattr(knob, "values", None) or [])
+        eligible_values = [v for v in raw_values if _knob_value_allowed_for_hw(knob, v, hw, slot)]
+
+        flag_knobs.append(knob)
+        default_val = getattr(knob, "default", None)
+        if default_val is not None and _knob_value_allowed_for_hw(knob, default_val, hw, slot):
+            default_assignments[knob.name] = default_val
+        if knob_tier <= max_tier and len(eligible_values) > 1:
+            sweepable.append((knob, eligible_values, default_val))
+
+    def _materialize(assignments: dict[str, Any]) -> dict[str, Any]:
+        combined: dict[str, Any] = {}
+        for knob in flag_knobs:
+            if knob.name in assignments:
+                combined = _merge_flag_dicts(combined, _knob_value_to_flags(knob, assignments[knob.name]))
+        return combined
+
+    variants: list[dict[str, Any]] = [_materialize(default_assignments)]
+    seen_keys: set[str] = {json.dumps(variants[0], sort_keys=True)}
     for knob, values, default_val in sweepable:
         for val in values:
             if val == default_val:
                 continue
-            variants.append(_merge_flag_dicts(default_flags, _knob_value_to_flags(knob, val)))
+            cand = dict(default_assignments)
+            cand[knob.name] = val
+            mat = _materialize(cand)
+            sig = json.dumps(mat, sort_keys=True)
+            if sig not in seen_keys:
+                seen_keys.add(sig)
+                variants.append(mat)
     return variants
 
 
@@ -576,12 +664,30 @@ class BenchmarkRunner:
         kv_quants: list[KvQuant] | None = None,
         power_limits_w: list[int] | None = None,
         adapter: EngineAdapter | None = None,
+        hw: HardwareProfile | None = None,
         speed_floor_tps: float | None = None,
+        expand_knobs: bool = True,
     ) -> str:
         """Freeze a benchmark sweep plan and create pending trial rows in SQLite for checkpoint/resume."""
         profile = load_bench_profile(profile_name, self.workspace)
         powers = power_limits_w if power_limits_w is not None else profile.power_limits_w
-        flag_variants = _expand_tuning_knob_variants(adapter, profile.name)
+        eff_hw = hw or self.config_store.load_hardware()
+        if expand_knobs:
+            flag_variants = _expand_tuning_knob_variants(
+                adapter, profile.name, hw=eff_hw, slot=slot
+            )
+            knob_kv_quants = _expand_tuning_knob_kv_quants(
+                adapter, profile.name, hw=eff_hw, slot=slot
+            )
+        else:
+            flag_variants, knob_kv_quants = [{}], None
+
+        eff_kv_quants = kv_quants
+        if eff_kv_quants is None:
+            if knob_kv_quants and profile.name.strip().lower() != "quick":
+                eff_kv_quants = knob_kv_quants
+            else:
+                eff_kv_quants = [slot.runtime.kv_quant]
 
         if mode == "probe":
             trial_specs: list[dict[str, Any]] = []
@@ -595,7 +701,7 @@ class BenchmarkRunner:
             trial_specs = plan_mode_a_trials(
                 locked_n_ctx=slot.runtime.n_ctx,
                 parallel=slot.runtime.parallel,
-                kv_quants=kv_quants or [slot.runtime.kv_quant],
+                kv_quants=eff_kv_quants,
                 fill_ratios=profile.fill_ratios,
                 flag_variants=flag_variants,
                 power_limits_w=powers,
@@ -706,11 +812,15 @@ class BenchmarkRunner:
                         with contextlib.suppress(Exception):
                             await self.router_client.pause_slot(slot.slot_id)
                             paused_target_slot = True
+                        with contextlib.suppress(Exception):
+                            await self.router_client.unload_slot(slot.slot_id)
                 elif pause_router and self.router_client is not None:
                     self.recovery.record_paused_slots(["*"])
                     with contextlib.suppress(Exception):
                         await self.router_client.pause_all()
                         paused_globally = True
+                    with contextlib.suppress(Exception):
+                        await self.router_client.unload_all()
 
                 if run.get("mode") == "probe":
                     target_uuids = {g.gpu_uuid for g in slot.placement.gpus}
@@ -904,6 +1014,9 @@ class BenchmarkRunner:
                             with contextlib.suppress(Exception):
                                 await asyncio.wait_for(worker_task, timeout=20.0)
 
+                    exclusive_gpu_pool = bool(
+                        getattr(getattr(getattr(adapter, "manifest", None), "serving", None), "exclusive_gpu_pool_default", False)
+                    )
                     probe_res = await run_max_context_probe(
                         slot=slot,
                         artifact=artifact,
@@ -911,6 +1024,7 @@ class BenchmarkRunner:
                         evaluator=_evaluate_probe_step,
                         config_store=self.config_store,
                         registry=self.registry,
+                        exclusive_gpu_pool=exclusive_gpu_pool,
                     )
                     summary = {
                         "mode": "probe",
@@ -962,13 +1076,24 @@ class BenchmarkRunner:
                         and self.power_controller is not None
                         and self.power_controller.enabled
                     ):
+                        live_snap = await asyncio.to_thread(
+                            _snapshot_gpu_metrics,
+                            self.nvml_backend,
+                            hw,
+                            target_uuids,
+                        )
                         for binding in slot.placement.gpus:
                             gpu_info = hw.gpu_by_uuid(binding.gpu_uuid)
-                            if gpu_info and gpu_info.pci_bus_id not in baseline_power_w and gpu_info.power_default_w:
-                                baseline_power_w[gpu_info.pci_bus_id] = int(gpu_info.power_default_w)
-                                self.recovery.record_power_baseline(
-                                    gpu_info.pci_bus_id, int(gpu_info.power_default_w)
+                            if gpu_info and gpu_info.pci_bus_id not in baseline_power_w:
+                                live_lim = (live_snap.get(binding.gpu_uuid) or {}).get("power_limit_w")
+                                base_w = (
+                                    int(round(float(live_lim)))
+                                    if live_lim is not None
+                                    else (int(gpu_info.power_default_w) if gpu_info.power_default_w else None)
                                 )
+                                if base_w is not None:
+                                    baseline_power_w[gpu_info.pci_bus_id] = base_w
+                                    self.recovery.record_power_baseline(gpu_info.pci_bus_id, base_w)
                             await self.power_controller.set_power_limit(
                                 hw, binding.pci_bus_id, int(power_cap_w), record_recovery=True
                             )
@@ -1301,11 +1426,15 @@ class BenchmarkRunner:
                         or slot.status in {"uncalibrated", "needs_recalibration"}
                     )
                 ):
+                    exclusive_gpu_pool = bool(
+                        getattr(getattr(getattr(adapter, "manifest", None), "serving", None), "exclusive_gpu_pool_default", False)
+                    )
                     calibrated_caps, _tight = write_calibrated_capacities_to_slot(
                         slot=slot,
                         observed_peak_mib=run_peak_by_pool,
                         hw=hw,
                         config_store=self.config_store,
+                        exclusive_gpu_pool=exclusive_gpu_pool,
                     )
                 summary = {
                     "completed_trials": completed_count,
@@ -1326,24 +1455,22 @@ class BenchmarkRunner:
                 await self.bench_repo.update_run_status(run_id, final_status, summary=summary)
                 return {"run_id": run_id, "status": final_status, **summary}
             finally:
-                # Always restore baseline GPU power limits
+                # Always restore baseline GPU power limits (scoped to PCI IDs this run mutated)
                 if baseline_power_w and self.power_controller is not None and self.power_controller.enabled:
                     for pci, watts in baseline_power_w.items():
                         with contextlib.suppress(Exception):
                             await self.power_controller.set_power_limit(hw, pci, watts)
-                    self.recovery.clear_power_baseline()
-                # Always release internal lease or resume paused router slots and clear journal
+                            self.recovery.clear_power_baseline(pci)
+                # Always release internal lease or resume paused router slots and clear journal (scoped)
                 if internal_lease_id is not None and self.lease_manager is not None:
                     with contextlib.suppress(Exception):
                         await self.lease_manager.release(internal_lease_id, reason="bench_complete")
                 if paused_target_slot and self.router_client is not None:
                     with contextlib.suppress(Exception):
                         await self.router_client.resume_slot(slot.slot_id)
-                if self.lease_manager is not None and pause_router and self.router_client is not None:
                     self.recovery.clear_paused_slots([slot.slot_id])
                 if paused_globally and self.router_client is not None:
                     with contextlib.suppress(Exception):
                         await self.router_client.resume_all()
-                if pause_router and self.lease_manager is None:
-                    self.recovery.clear_paused_slots()
+                    self.recovery.clear_paused_slots(["*"])
                 self._cancel_events.pop(run_id, None)

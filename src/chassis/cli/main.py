@@ -7,7 +7,8 @@ import json
 import sys
 from dataclasses import asdict
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
+from urllib.parse import quote as _url_quote
 
 if len(sys.argv) > 1 and sys.argv[1] in {"_worker", "_worker-stop", "_sandbox-init"}:
     import typer as _typer
@@ -50,6 +51,7 @@ from chassis.core.models import (
 from chassis.core.network import connect_host_for_bind, format_http_url
 from chassis.core.paths import safe_resolve_under, validate_safe_segment
 from chassis.core.recovery import RecoveryJournalManager
+from chassis.core.secrets import SecretsStore
 from chassis.core.workspace import Workspace, WorkspaceError
 from chassis.daemon.app import create_app
 from chassis.db.engine import Database
@@ -318,20 +320,78 @@ def role_list(
     typer.echo(json.dumps(roles.model_dump(mode="json"), indent=2))
 
 
+def _try_daemon_request(
+    ws: Workspace,
+    method: str,
+    path: str,
+    *,
+    json_body: dict[str, Any] | None = None,
+    timeout: float = 30.0,
+) -> tuple[bool, int, Any]:
+    """Proxy a mutating CLI command to a live local Chassis daemon when reachable.
+
+    Returns `(reached_daemon, status_code, parsed_payload)`. If no local Chassis daemon is
+    listening on the configured host/port, returns `(False, 0, None)` for offline fallback.
+    """
+    import httpx
+
+    settings = ConfigStore(ws).load_settings()
+    base = format_http_url(connect_host_for_bind(settings.daemon_host), settings.daemon_port)
+    headers: dict[str, str] = {}
+    admin_token = SecretsStore(ws).get_secret("CHASSIS_ADMIN_TOKEN")
+    if admin_token:
+        headers["Authorization"] = f"Bearer {admin_token}"
+
+    try:
+        with httpx.Client(trust_env=False) as client:
+            health = client.get(f"{base}/api/v1/health", headers=headers, timeout=0.75)
+            if health.status_code != 200:
+                return False, 0, None
+            health_data = health.json()
+            if not isinstance(health_data, dict) or "router_connected" not in health_data:
+                return False, 0, None
+            resp = client.request(
+                method,
+                f"{base}{path}",
+                headers=headers,
+                json=json_body,
+                timeout=timeout,
+            )
+            try:
+                payload = resp.json()
+            except Exception:
+                payload = {"detail": resp.text}
+            return True, resp.status_code, payload
+    except Exception:
+        return False, 0, None
+
+
 @role_app.command("mode")
 def role_mode(
     mode_id: Annotated[str, typer.Argument(help="Rig operating mode ID to activate")],
     chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
 ) -> None:
-    """Set the active Rig Operating Mode in config/roles.yaml."""
-    store = ConfigStore(Workspace(chassis_home))
+    """Activate a Rig Operating Mode (proxied via live daemon when running, offline fallback otherwise)."""
+    ws = Workspace(chassis_home)
+    reached, status_code, payload = _try_daemon_request(
+        ws, "POST", f"/api/v1/modes/{_url_quote(mode_id, safe='')}/activate"
+    )
+    if reached:
+        if 200 <= status_code < 300:
+            typer.echo(json.dumps(payload, indent=2))
+            return
+        detail = payload.get("detail", payload) if isinstance(payload, dict) else payload
+        typer.echo(f"Daemon rejected mode switch ({status_code}): {detail}", err=True)
+        raise typer.Exit(code=1)
+
+    store = ConfigStore(ws)
     roles = store.load_roles()
     if mode_id not in roles.modes:
         typer.echo(f"Mode {mode_id!r} not found in roles.yaml", err=True)
         raise typer.Exit(code=1)
     roles.active_mode = mode_id
     store.save_roles(roles)
-    typer.echo(f"Active mode set to {mode_id}")
+    typer.echo(f"Active mode set to {mode_id} (offline; daemon not running)")
 
 
 # ---------------------------------------------------------------------------
@@ -341,15 +401,53 @@ def role_mode(
 
 @bench_app.command("run")
 def bench_run(
-    slot_id: Annotated[str, typer.Argument(help="Slot ID to benchmark")],
+    slot_id_arg: Annotated[str | None, typer.Argument(help="Slot ID to benchmark")] = None,
+    slot_id_opt: Annotated[str | None, typer.Option("--slot", "-s", help="Slot ID to benchmark")] = None,
     mode: Annotated[str, typer.Option("--mode", help="target_ctx | speed_floor | probe")] = "target_ctx",
     profile: Annotated[str, typer.Option("--profile", help="quick | reasonable | exhaustive")] = "quick",
+    sweep: Annotated[
+        bool,
+        typer.Option("--sweep", help="Run a full target_ctx tuning sweep (alias for --mode target_ctx)"),
+    ] = False,
+    speed_floor_tps: Annotated[
+        float | None,
+        typer.Option("--speed-floor-tps", help="Minimum decode tok/s threshold for speed_floor mode"),
+    ] = None,
     chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
 ) -> None:
     """Run a pause-isolated benchmark sweep or context probe for a configured slot."""
     from chassis.bench.runner import BenchmarkRunner
+    from chassis.router.client import RouterClient
+
+    slot_id = slot_id_opt or slot_id_arg
+    if not slot_id:
+        typer.echo("Specify a slot ID positionally or via --slot <slot_id>", err=True)
+        raise typer.Exit(code=2)
+    eff_mode = "target_ctx" if sweep else mode
 
     ws = Workspace(chassis_home)
+    reached, status_code, payload = _try_daemon_request(
+        ws,
+        "POST",
+        "/api/v1/benchmarks/runs",
+        json_body={
+            "slot_id": slot_id,
+            "mode": eff_mode,
+            "profile_name": profile,
+            "speed_floor_tps": speed_floor_tps,
+        },
+        timeout=30.0,
+    )
+    if reached:
+        if 200 <= status_code < 300:
+            if isinstance(payload, dict):
+                payload = {**payload, "proxied_via_daemon": True}
+            typer.echo(json.dumps(payload, indent=2))
+            return
+        detail = payload.get("detail", payload) if isinstance(payload, dict) else payload
+        typer.echo(f"Daemon rejected benchmark run ({status_code}): {detail}", err=True)
+        raise typer.Exit(code=1)
+
     store = ConfigStore(ws)
     slot = store.load_slot(slot_id)
     if slot is None:
@@ -368,7 +466,8 @@ def bench_run(
     except Exception as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from exc
-    hw = store.load_hardware() or probe_hardware(store.load_settings())
+    settings = store.load_settings()
+    hw = store.load_hardware() or probe_hardware(settings)
     comp_lock = lock.components.get(slot.engine_component)
     engine_ver = comp_lock.active_version if comp_lock and comp_lock.active_version else "local"
 
@@ -384,6 +483,12 @@ def bench_run(
     if mmproj_path is not None and not artifact.mmproj_path:
         artifact = artifact.model_copy(update={"mmproj_path": str(mmproj_path)})
 
+    router_info = RouterLifecycleManager(ws, settings).status()
+    router_client: RouterClient | None = None
+    if router_info.running:
+        router_url = format_http_url(connect_host_for_bind(settings.router_host), settings.router_port)
+        router_client = RouterClient(router_url)
+
     async def _run() -> dict:
         async with Database(ws.db_path) as db:
             await db.migrate()
@@ -392,14 +497,18 @@ def bench_run(
                 db=db,
                 config_store=store,
                 recovery=RecoveryJournalManager(ws),
+                router_client=router_client,
+                registry=reg,
             )
             run_id = await runner.create_sweep_run(
                 slot=slot,
                 artifact=artifact,
                 engine_version=engine_ver,
-                mode=mode,
+                mode=eff_mode,
                 profile_name=profile,
                 adapter=adapter,
+                hw=hw,
+                speed_floor_tps=speed_floor_tps,
             )
             return await runner.execute_run(
                 run_id=run_id,
@@ -410,7 +519,7 @@ def bench_run(
                 hw=hw,
                 template_path=template_path,
                 lora_paths=lora_paths,
-                pause_router=False,
+                pause_router=router_client is not None,
             )
 
     typer.echo(json.dumps(asyncio.run(_run()), indent=2))
@@ -491,6 +600,29 @@ def update_assess(
 
     ws = Workspace(chassis_home)
     ws.ensure_layout()
+    reached, status_code, payload = _try_daemon_request(
+        ws,
+        "POST",
+        f"/api/v1/updates/{_url_quote(component, safe='')}/assess",
+        json_body={
+            "candidate_version": version,
+            "source": source,
+            "binary_relpath": binary_relpath,
+            "expected_sha256": expected_sha256,
+            "canary_slot_id": slot_id,
+        },
+        timeout=300.0,
+    )
+    if reached:
+        if 200 <= status_code < 300:
+            typer.echo(json.dumps(payload, indent=2))
+            if isinstance(payload, dict) and payload.get("verdict") == "fail":
+                raise typer.Exit(code=1)
+            return
+        detail = payload.get("detail", payload) if isinstance(payload, dict) else payload
+        typer.echo(f"Daemon assessment error ({status_code}): {detail}", err=True)
+        raise typer.Exit(code=1)
+
     store = ConfigStore(ws)
     hw = store.load_hardware() or probe_hardware(store.load_settings())
     reg = build_registry(ws)
@@ -538,6 +670,21 @@ def update_promote(
 ) -> None:
     """Atomically promote a staged version in upstream.lock.json (restarts llama-swap only if promoting llama-swap)."""
     ws = Workspace(chassis_home)
+    reached, status_code, payload = _try_daemon_request(
+        ws,
+        "POST",
+        f"/api/v1/updates/{_url_quote(component, safe='')}/promote",
+        json_body={"version": version},
+        timeout=60.0,
+    )
+    if reached:
+        if 200 <= status_code < 300:
+            typer.echo(json.dumps(payload, indent=2))
+            return
+        detail = payload.get("detail", payload) if isinstance(payload, dict) else payload
+        typer.echo(f"Daemon promote error ({status_code}): {detail}", err=True)
+        raise typer.Exit(code=1)
+
     store = ConfigStore(ws)
     hw = store.load_hardware() or probe_hardware(store.load_settings())
 
@@ -564,6 +711,20 @@ def update_rollback(
 ) -> None:
     """Atomically revert a component to its pinned previous_version."""
     ws = Workspace(chassis_home)
+    reached, status_code, payload = _try_daemon_request(
+        ws,
+        "POST",
+        f"/api/v1/updates/{_url_quote(component, safe='')}/rollback",
+        timeout=60.0,
+    )
+    if reached:
+        if 200 <= status_code < 300:
+            typer.echo(json.dumps(payload, indent=2))
+            return
+        detail = payload.get("detail", payload) if isinstance(payload, dict) else payload
+        typer.echo(f"Daemon rollback error ({status_code}): {detail}", err=True)
+        raise typer.Exit(code=1)
+
     store = ConfigStore(ws)
     hw = store.load_hardware() or probe_hardware(store.load_settings())
 

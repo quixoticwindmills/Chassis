@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import fnmatch
 import hashlib
-import importlib.util
 import os
 import re
 import time
@@ -294,9 +293,12 @@ def _normalize_sha256(digest: str | None) -> str | None:
 
 
 def _is_hf_xet_active() -> bool:
-    if os.environ.get("HF_HUB_DISABLE_XET", "").strip().lower() in {"1", "true", "yes"}:
-        return False
-    return importlib.util.find_spec("hf_xet") is not None
+    """Return whether Xet transport is active for downloads.
+
+    Chassis streams Hugging Face files via its custom resumable `httpx` Range downloader
+    through `EgressWatchdog` (not `hf_xet`), so this honestly reports `False`.
+    """
+    return False
 
 
 @dataclass

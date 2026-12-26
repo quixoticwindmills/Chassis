@@ -71,6 +71,7 @@ export function SlotInspector({
   const [saving, setSaving] = useState(false);
   const [sim, setSim] = useState<MemorySimulation | null>(null);
   const [compatMap, setCompatMap] = useState<Record<string, CompatibilityResult>>({});
+  const [compatibleLoras, setCompatibleLoras] = useState<LoraRecord[] | null>(null);
   const [stripParamsDraft, setStripParamsDraft] = useState<string>(
     slot?.runtime.strip_params.join(", ") ?? "",
   );
@@ -116,6 +117,26 @@ export function SlotInspector({
       cancelled = true;
     };
   }, [draft?.artifact_id, engines.length]);
+
+  // Fetch engine+artifact-filtered compatible LoRAs
+  useEffect(() => {
+    if (!draft?.artifact_id || !draft?.engine_component) {
+      setCompatibleLoras(null);
+      return;
+    }
+    let cancelled = false;
+    api
+      .getCompatibleLoras(draft.artifact_id, draft.engine_component)
+      .then((res) => {
+        if (!cancelled) setCompatibleLoras(res.loras ?? []);
+      })
+      .catch(() => {
+        if (!cancelled) setCompatibleLoras(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [draft?.artifact_id, draft?.engine_component, loras.length]);
 
   const gpus = hardware?.gpus ?? [];
   const poolVramMib =
@@ -769,30 +790,71 @@ export function SlotInspector({
                   )}
                 </div>
 
-                {loras.length > 0 && (
-                  <div className="space-y-1.5 pt-2 border-t ch-divider">
-                    <div className="text-[var(--ch-muted)]">Attached LoRAs</div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {loras.map((l) => {
-                        const attached = draft.runtime.loaded_loras.some(
-                          (x) => x.lora_id === l.lora_id,
-                        );
-                        return (
-                          <button
-                            key={l.lora_id}
-                            type="button"
-                            onClick={() => toggleLora(l.lora_id)}
-                            className={`px-2.5 py-1 rounded-lg font-mono ${
-                              attached ? "ch-btn-primary" : "ch-btn"
-                            }`}
-                          >
-                            {l.name}
-                          </button>
-                        );
-                      })}
+                {(loras.length > 0 || draft.runtime.loaded_loras.length > 0) && (() => {
+                  const loraCap = selectedEngine?.lora_capability ?? "unknown";
+                  const eligible = compatibleLoras !== null ? compatibleLoras : loras;
+                  const eligibleIds = new Set(eligible.map((l) => l.lora_id));
+                  const attachedIncompatible = draft.runtime.loaded_loras.filter(
+                    (x) => !eligibleIds.has(x.lora_id),
+                  );
+                  return (
+                    <div className="space-y-1.5 pt-2 border-t ch-divider">
+                      <div className="flex items-center justify-between gap-2 text-[var(--ch-muted)]">
+                        <span>Attached LoRAs</span>
+                        {loraCap === "none" ? (
+                          <span className="px-1.5 py-0.5 rounded ch-pill-warn text-[10px]">
+                            Engine does not support LoRA
+                          </span>
+                        ) : compatibleLoras !== null ? (
+                          <span className="text-[10px]">
+                            {eligible.length} of {loras.length} compatible
+                          </span>
+                        ) : null}
+                      </div>
+                      {eligible.length === 0 && attachedIncompatible.length === 0 ? (
+                        <div className="text-[11px] text-[var(--ch-muted)]">
+                          {loraCap === "none"
+                            ? `${draft.engine_component} does not support LoRA adapters.`
+                            : "No compatible LoRAs match this model architecture and engine."}
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap gap-1.5">
+                          {eligible.map((l) => {
+                            const attached = draft.runtime.loaded_loras.some(
+                              (x) => x.lora_id === l.lora_id,
+                            );
+                            return (
+                              <button
+                                key={l.lora_id}
+                                type="button"
+                                onClick={() => toggleLora(l.lora_id)}
+                                className={`px-2.5 py-1 rounded-lg font-mono ${
+                                  attached ? "ch-btn-primary" : "ch-btn"
+                                }`}
+                              >
+                                {l.name}
+                              </button>
+                            );
+                          })}
+                          {attachedIncompatible.map((x) => {
+                            const rec = loras.find((l) => l.lora_id === x.lora_id);
+                            return (
+                              <button
+                                key={x.lora_id}
+                                type="button"
+                                onClick={() => toggleLora(x.lora_id)}
+                                title="Incompatible with selected engine or model — click to detach"
+                                className="px-2.5 py-1 rounded-lg font-mono ch-pill-err"
+                              >
+                                {rec?.name ?? x.lora_id} (incompatible · detach)
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
-                  </div>
-                )}
+                  );
+                })()}
 
                 {role.api_exposed && (
                   <div className="pt-2 border-t ch-divider flex items-center justify-between gap-2">

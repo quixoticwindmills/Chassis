@@ -166,10 +166,16 @@ def test_vllm_baseline_launch_spec_and_router_lora_and_sampler_compilation(tmp_p
 
     # Router compilation rewrites model_name-routed LoRA alias + forwards vLLM sampler defaults
     compiled = compile_llama_swap_config(workspace=ws, hw=hw, slots=[slot], roles=RolesConfig(), registry=reg)
-    set_params = compiled.config["models"]["qwen3-vllm"]["filters"]["setParamsByID"]
+    filters = compiled.config["models"]["qwen3-vllm"]["filters"]
+    set_params = filters["setParamsByID"]
     assert set_params["qwen3-vllm:coding"]["model"] == "coding-lora"
     assert set_params["qwen3-vllm:coding"]["temperature"] == 0.6
-    assert set_params["qwen3-vllm"]["temperature"] == 0.6
+    assert filters["setParams"]["temperature"] == 0.6
+    assert "qwen3-vllm" not in set_params
+    # Exclusive GPU pool default claims full usable pool ceiling per bound GPU
+    caps = compiled.config["models"]["qwen3-vllm"]["capacities"]
+    assert caps["gpu0"] == hw.gpus[0].vram_usable_mib
+    assert caps["gpu1"] == hw.gpus[1].vram_usable_mib
 
 
 def test_engines_d_extends_cycle_detection_and_duplicate_id_guard(tmp_path: Path) -> None:

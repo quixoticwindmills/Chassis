@@ -20,6 +20,14 @@ from chassis.core.models import SettingsConfig, utc_now_iso
 from chassis.core.proc import capture_process_identity, is_pid_alive, read_process_cmdline
 from chassis.core.workspace import Workspace
 
+_ROUTER_LOG_MAX_BYTES = 25 * 1024 * 1024  # 25 MiB
+
+
+def _systemd_quote(value: str) -> str:
+    """Quote an argument for systemd ExecStart= lines."""
+    escaped = value.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
 
 @dataclass
 class RouterProcessInfo:
@@ -187,6 +195,7 @@ class RouterLifecycleManager:
         else:
             popen_kwargs["start_new_session"] = True
 
+        self._rotate_log_if_needed()
         with self.log_file.open("ab") as log_fh:
             popen_kwargs["stdout"] = log_fh
             popen_kwargs["stderr"] = log_fh
@@ -261,6 +270,15 @@ class RouterLifecycleManager:
         self.stop()
         return self.ensure_running(binary_path, config_path, listen_addr=listen_addr)
 
+    def _rotate_log_if_needed(self, max_bytes: int = _ROUTER_LOG_MAX_BYTES) -> None:
+        """Rotate llama-swap.log to llama-swap.log.1 before launch if it exceeds max_bytes."""
+        try:
+            if self.log_file.is_file() and self.log_file.stat().st_size > max_bytes:
+                backup = self.log_file.with_name(f"{self.log_file.name}.1")
+                os.replace(self.log_file, backup)
+        except OSError:
+            pass
+
     def render_systemd_user_unit(
         self,
         binary_path: Path,
@@ -269,6 +287,9 @@ class RouterLifecycleManager:
     ) -> str:
         """Render a decoupled Linux `systemd --user` service unit for llama-swap."""
         addr = listen_addr or self.default_listen_addr
+        bin_quoted = _systemd_quote(str(binary_path.resolve()))
+        cfg_quoted = _systemd_quote(str(self.workspace.llama_swap_yaml.resolve()))
+        addr_quoted = _systemd_quote(addr)
         return (
             "[Unit]\n"
             "Description=Chassis Inference Router (llama-swap)\n"
@@ -276,8 +297,8 @@ class RouterLifecycleManager:
             "[Service]\n"
             "Type=simple\n"
             "OOMPolicy=continue\n"
-            f"ExecStart={binary_path.resolve()} -config {self.workspace.llama_swap_yaml.resolve()} "
-            f"-listen {addr} -watch-config\n"
+            f"ExecStart={bin_quoted} -config {cfg_quoted} "
+            f"-listen {addr_quoted} -watch-config\n"
             "Restart=on-failure\n"
             "RestartSec=2\n\n"
             "[Install]\n"

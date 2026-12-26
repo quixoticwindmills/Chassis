@@ -8,7 +8,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from chassis.bench.estimator import estimate_memory_footprint
+from chassis.bench.estimator import compute_calibrated_capacity_mib, estimate_memory_footprint
 from chassis.core.config_store import ConfigStore
 from chassis.core.models import HardwareProfile, ModelArtifact, SlotConfig
 from chassis.core.workspace import Workspace
@@ -70,9 +70,9 @@ class RouterService:
         artifacts_by_id: dict[str, ModelArtifact],
     ) -> dict[str, dict[str, int]]:
         estimates: dict[str, dict[str, int]] = {}
-        uuid_vram = {g.gpu_uuid: g.vram_total_mib for g in hw.gpus}
-        pci_vram = {g.pci_bus_id: g.vram_total_mib for g in hw.gpus}
-        pool_vram = {f"gpu:{g.index}": g.vram_total_mib for g in hw.gpus}
+        uuid_vram = {g.gpu_uuid: g.vram_usable_mib for g in hw.gpus}
+        pci_vram = {g.pci_bus_id: g.vram_usable_mib for g in hw.gpus}
+        pool_vram = {g.pool: g.vram_usable_mib for g in hw.gpus}
         target_ram_mib = hw.host_memory.ram_usable_mib or hw.host_memory.ram_total_mib or 32768
 
         for slot in slots:
@@ -82,6 +82,13 @@ class RouterService:
             if art is None:
                 continue
             try:
+                exclusive_gpu_pool = False
+                try:
+                    manifest = self.registry.get_manifest(slot.engine_component)
+                    exclusive_gpu_pool = bool(manifest.serving.exclusive_gpu_pool_default)
+                except KeyError:
+                    pass
+
                 slot_vram = 0
                 for pg in slot.placement.gpus:
                     slot_vram += (
@@ -90,7 +97,7 @@ class RouterService:
                         or pool_vram.get(pg.pool, 0)
                     )
                 if slot.placement.gpus:
-                    target_vram_mib = slot_vram or sum(g.vram_total_mib for g in hw.gpus) or 24576
+                    target_vram_mib = slot_vram or sum(g.vram_usable_mib for g in hw.gpus) or 24576
                 else:
                     target_vram_mib = 0
 
@@ -117,11 +124,25 @@ class RouterService:
                 if slot.placement.gpus and est.estimated_vram_mib > 0:
                     per_gpu = max(1, int(est.estimated_vram_mib / len(slot.placement.gpus)))
                     for g in slot.placement.gpus:
-                        caps[g.pool] = per_gpu
+                        ceiling = pool_vram.get(g.pool) or uuid_vram.get(g.gpu_uuid) or per_gpu
+                        if exclusive_gpu_pool and ceiling > 0:
+                            caps[g.pool] = ceiling
+                        else:
+                            budget = compute_calibrated_capacity_mib(
+                                per_gpu,
+                                max(ceiling, 1),
+                                margin_pct=slot.placement.calibration_margin_pct,
+                            )
+                            caps[g.pool] = budget.calibrated_mib
                 if est.estimated_ram_mib > 0 and (
                     slot.placement.offload_strategy != "vram_only" or not slot.placement.gpus
                 ):
-                    caps["ram"] = max(1, int(est.estimated_ram_mib))
+                    ram_budget = compute_calibrated_capacity_mib(
+                        int(est.estimated_ram_mib),
+                        max(target_ram_mib, 1),
+                        margin_pct=slot.placement.calibration_margin_pct,
+                    )
+                    caps["ram"] = ram_budget.calibrated_mib
                 if caps:
                     estimates[slot.slot_id] = caps
             except Exception:

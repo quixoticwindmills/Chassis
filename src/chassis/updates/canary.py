@@ -89,6 +89,7 @@ async def run_engine_canary(
     hw: HardwareProfile,
     recovery: RecoveryJournalManager,
     router_client: RouterClient | None = None,
+    lease_manager: Any | None = None,
     baseline_decode_tps: float | None = None,
     template_path: Path | None = None,
     lora_paths: dict[int, Path] | None = None,
@@ -102,12 +103,33 @@ async def run_engine_canary(
     base_url = f"http://127.0.0.1:{port}"
     stop_event = asyncio.Event()
     paused_router = False
+    paused_target_slot = False
+    internal_lease_id: str | None = None
 
-    if router_client is not None:
+    if lease_manager is not None:
+        lease = await lease_manager.acquire(
+            mode="router_exclusive",
+            owner="chassis:update",
+            target_slot_id=slot.slot_id,
+            ttl_seconds=600,
+            restrict_router_auth=False,
+        )
+        if isinstance(lease, dict) and lease.get("lease_id"):
+            internal_lease_id = str(lease["lease_id"])
+        if router_client is not None:
+            recovery.record_paused_slots([slot.slot_id])
+            with contextlib.suppress(Exception):
+                await router_client.pause_slot(slot.slot_id)
+                paused_target_slot = True
+            with contextlib.suppress(Exception):
+                await router_client.unload_slot(slot.slot_id)
+    elif router_client is not None:
         recovery.record_paused_slots(["*"])
         with contextlib.suppress(Exception):
             await router_client.pause_all()
             paused_router = True
+        with contextlib.suppress(Exception):
+            await router_client.unload_all()
 
     if nvml_backend is None:
         spec = WorkerSpecFile(
@@ -286,11 +308,17 @@ async def run_engine_canary(
         stop_event.set()
         with contextlib.suppress(Exception):
             await asyncio.wait_for(worker_task, timeout=20.0)
+        if internal_lease_id is not None and lease_manager is not None:
+            with contextlib.suppress(Exception):
+                await lease_manager.release(internal_lease_id, reason="canary_complete")
+        if paused_target_slot and router_client is not None:
+            with contextlib.suppress(Exception):
+                await router_client.resume_slot(slot.slot_id)
+            recovery.clear_paused_slots([slot.slot_id])
         if paused_router and router_client is not None:
             with contextlib.suppress(Exception):
                 await router_client.resume_all()
-        if router_client is not None:
-            recovery.clear_paused_slots()
+            recovery.clear_paused_slots(["*"])
 
     all_passed = all(c.passed for c in checks)
     return CanaryReport(

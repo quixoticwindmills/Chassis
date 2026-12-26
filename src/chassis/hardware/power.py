@@ -32,8 +32,9 @@ class PowerApplyResult:
 
 
 def bundled_priv_helper_sha256() -> str | None:
-    """Compute SHA-256 of the repository's bundled `scripts/linux/chassis-priv-helper` if found."""
+    """Compute SHA-256 of the packaged or repository bundled `chassis-priv-helper` if found."""
     candidates = [
+        Path(__file__).resolve().parent / "scripts" / "chassis-priv-helper",
         Path(__file__).resolve().parents[3] / "scripts" / "linux" / "chassis-priv-helper",
     ]
     for candidate in candidates:

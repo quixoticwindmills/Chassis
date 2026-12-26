@@ -1,11 +1,13 @@
 import type {
   AuditEvent,
+  ChassisRecipe,
   ChatTemplateRecord,
   CompanionAsset,
   CompanionKind,
   CompatibilityResult,
   DiscoveredMediaFile,
   DownloadJob,
+  EngineInstallJob,
   EnginesListPayload,
   EngineSummary,
   HardwareProfile,
@@ -261,6 +263,15 @@ export const api = {
     const data = await req<LoraRecord[] | { loras: LoraRecord[] }>("/api/v1/loras");
     return Array.isArray(data) ? { loras: data } : data;
   },
+  getCompatibleLoras: async (
+    artifactId: string,
+    engineComponent: string,
+  ): Promise<{ loras: LoraRecord[] }> => {
+    const data = await req<LoraRecord[] | { loras: LoraRecord[] }>(
+      `/api/v1/loras?artifact_id=${encodeURIComponent(artifactId)}&engine_component=${encodeURIComponent(engineComponent)}`,
+    );
+    return Array.isArray(data) ? { loras: data } : data;
+  },
   importLora: (payload: { path: string; lora_id?: string; copy_into_workspace?: boolean }) =>
     req<LoraRecord>("/api/v1/loras", {
       method: "POST",
@@ -315,6 +326,13 @@ export const api = {
 
   getUpdates: () => req<UpdatesPayload>("/api/v1/updates"),
   listEngines: () => req<EnginesListPayload>("/api/v1/engines"),
+  installEngine: (engineId: string, existingBinary?: string | null) =>
+    req<EngineInstallJob>(`/api/v1/engines/${encodeURIComponent(engineId)}/install`, {
+      method: "POST",
+      body: JSON.stringify({ existing_binary: existingBinary || null }),
+    }),
+  getEngineJob: (jobId: string) =>
+    req<EngineInstallJob>(`/api/v1/engines/jobs/${encodeURIComponent(jobId)}`),
   listEngineJobs: async (): Promise<{
     jobs: {
       job_id?: string;
@@ -453,10 +471,25 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ content, format }),
     }),
-  startBenchmarkRun: (slot_id: string, profile_name = "quick", mode = "target_ctx") =>
+  buildRecipeFromRow: (row: MatrixRow) =>
+    req<ChassisRecipe>("/api/v1/matrix/recipe", {
+      method: "POST",
+      body: JSON.stringify(row),
+    }),
+  startBenchmarkRun: (
+    slot_id: string,
+    profile_name = "quick",
+    mode = "target_ctx",
+    speed_floor_tps?: number | null,
+  ) =>
     req<{ run_id: string; status: string }>("/api/v1/benchmarks/runs", {
       method: "POST",
-      body: JSON.stringify({ slot_id, profile_name, mode }),
+      body: JSON.stringify({
+        slot_id,
+        profile_name,
+        mode,
+        ...(speed_floor_tps != null ? { speed_floor_tps } : {}),
+      }),
     }),
   getBenchmarkRuns: (limit = 20) =>
     req<

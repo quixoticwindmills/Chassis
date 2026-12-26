@@ -106,6 +106,16 @@ async def recalibrate_slot(slot_id: str, request: Request) -> dict[str, Any]:
     if artifact is None:
         raise HTTPException(status_code=404, detail=f"Artifact {slot.artifact_id!r} not found")
 
+    lock = state.config_store.load_upstream_lock()
+    try:
+        state.workspace.resolve_component_binary(lock, slot.engine_component)
+        state.registry.get(slot.engine_component)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Engine binary for {slot.engine_component!r} is not installed or invalid: {exc}",
+        ) from exc
+
     slot.status = "uncalibrated"
     slot.drift_reasons = []
     state.config_store.save_slot(slot)
@@ -121,7 +131,7 @@ async def recalibrate_slot(slot_id: str, request: Request) -> dict[str, Any]:
         mode="probe",
         profile_name="quick",
         task_prefix="chassis-recal",
-        require_binary=False,
+        require_binary=True,
     )
 
     await state.audit_repo.record(

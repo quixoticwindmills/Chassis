@@ -49,6 +49,7 @@ async def list_updates(request: Request) -> dict[str, Any]:
     lock = state.config_store.load_upstream_lock()
     return {
         "upstream_lock": lock.model_dump(mode="json"),
+        "staged_candidates": state.update_manager.list_staged_candidates(),
         "router_meta": _repo_meta(state.registry.get_repo("llama-swap")),
         "adapters": [
             {

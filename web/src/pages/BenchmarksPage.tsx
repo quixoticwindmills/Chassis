@@ -10,7 +10,9 @@ import {
 import { Copy, Play, Upload, X } from "lucide-react";
 import { api } from "../api/client";
 import type {
+  ChassisRecipe,
   MatrixRow,
+  ModelArtifact,
   ModelFamily,
   SettingsConfig,
   SlotConfig,
@@ -29,6 +31,7 @@ interface BenchmarksPageProps {
   onFamilyFilterChange: (val: string) => void;
   onImportCommunityRows: (rows: MatrixRow[]) => void;
   onOpenFamily: (familyId: string) => void;
+  onApplyRecipeAsSlot: (recipe: ChassisRecipe, matchedArtifact: ModelArtifact, family?: ModelFamily) => Promise<void>;
   onRefreshAll: () => Promise<void>;
   onToast: (msg: string) => void;
 }
@@ -47,6 +50,7 @@ export function BenchmarksPage({
   onFamilyFilterChange,
   onImportCommunityRows,
   onOpenFamily,
+  onApplyRecipeAsSlot,
   onRefreshAll,
   onToast,
 }: BenchmarksPageProps) {
@@ -56,8 +60,11 @@ export function BenchmarksPage({
   const [search, setSearch] = useState<string>("");
   const [sorting, setSorting] = useState<SortingState>([{ id: "decode_tps", desc: true }]);
   const [detailRow, setDetailRow] = useState<MatrixRow | null>(null);
+  const [applyingRecipe, setApplyingRecipe] = useState(false);
   const [sweepModalOpen, setSweepModalOpen] = useState(false);
   const [sweepSlotId, setSweepSlotId] = useState<string>(slots[0]?.slot_id ?? "");
+  const [sweepMode, setSweepMode] = useState<"target_ctx" | "speed_floor" | "probe">("target_ctx");
+  const [sweepSpeedFloorTps, setSweepSpeedFloorTps] = useState<string>("25");
   const [sweepProfile, setSweepProfile] = useState<string>("quick");
   const [importModalOpen, setImportModalOpen] = useState(false);
   const [importText, setImportText] = useState("");
@@ -225,7 +232,16 @@ export function BenchmarksPage({
       return;
     }
     try {
-      const res = await api.startBenchmarkRun(target, sweepProfile);
+      const parsedFloor =
+        sweepMode === "speed_floor" && sweepSpeedFloorTps.trim()
+          ? Number(sweepSpeedFloorTps)
+          : null;
+      const res = await api.startBenchmarkRun(
+        target,
+        sweepProfile,
+        sweepMode,
+        parsedFloor != null && Number.isFinite(parsedFloor) && parsedFloor > 0 ? parsedFloor : null,
+      );
       setSweepModalOpen(false);
       setActiveRuns((prev) => [
         { run_id: res.run_id, status: res.status, profile_name: sweepProfile, slot_id: target },
@@ -233,7 +249,7 @@ export function BenchmarksPage({
       ]);
       setPollTrigger((n) => n + 1);
       await onRefreshAll();
-      onToast(`Queued ${sweepProfile} sweep (${res.run_id}) for ${target}`);
+      onToast(`Queued ${sweepProfile} ${sweepMode} run (${res.run_id}) for ${target}`);
     } catch (err) {
       onToast(`Sweep failed: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -703,39 +719,75 @@ export function BenchmarksPage({
                 Quality shortcuts: <code>{String(detailRow.quality_shortcuts || "none")}</code>
               </div>
             </div>
-            <div className="flex items-center justify-between pt-2 border-t ch-divider">
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t ch-divider">
               {(() => {
                 const fam = families.find(
                   (f) =>
                     f.name.toLowerCase() === String(detailRow.model ?? "").toLowerCase() ||
                     f.variants.some((v) => v.sha256 === detailRow.artifact_sha256),
                 );
-                return fam ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setDetailRow(null);
-                      onOpenFamily(fam.family_id);
-                    }}
-                    className="underline"
-                    style={{ color: "var(--ch-accent)" }}
-                  >
-                    Open Model Page →
-                  </button>
-                ) : (
-                  <span />
+                const matchedVariant =
+                  fam?.variants.find(
+                    (v) =>
+                      (detailRow.artifact_sha256 && v.sha256.startsWith(String(detailRow.artifact_sha256))) ||
+                      (detailRow.quant &&
+                        (v.quant ?? "").toLowerCase() === String(detailRow.quant).toLowerCase()),
+                  ) ?? fam?.variants[0];
+                return (
+                  <>
+                    {fam ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDetailRow(null);
+                          onOpenFamily(fam.family_id);
+                        }}
+                        className="underline"
+                        style={{ color: "var(--ch-accent)" }}
+                      >
+                        Open Model Page →
+                      </button>
+                    ) : (
+                      <span />
+                    )}
+                    <div className="flex items-center gap-2">
+                      {matchedVariant && (
+                        <button
+                          type="button"
+                          disabled={applyingRecipe}
+                          onClick={async () => {
+                            setApplyingRecipe(true);
+                            try {
+                              const recipe = await api.buildRecipeFromRow(detailRow);
+                              await onApplyRecipeAsSlot(recipe, matchedVariant, fam);
+                              setDetailRow(null);
+                            } catch (err) {
+                              onToast(
+                                `Apply recipe failed: ${err instanceof Error ? err.message : String(err)}`,
+                              );
+                            } finally {
+                              setApplyingRecipe(false);
+                            }
+                          }}
+                          className="px-3 py-1.5 rounded-lg ch-btn-primary font-medium"
+                        >
+                          {applyingRecipe ? "Applying..." : "Apply as Slot"}
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleCopyTsv();
+                          setDetailRow(null);
+                        }}
+                        className="px-3 py-1.5 rounded-lg ch-btn"
+                      >
+                        Copy TSV
+                      </button>
+                    </div>
+                  </>
                 );
               })()}
-              <button
-                type="button"
-                onClick={() => {
-                  handleCopyTsv();
-                  setDetailRow(null);
-                }}
-                className="px-3 py-1.5 rounded-lg ch-btn"
-              >
-                Copy TSV
-              </button>
             </div>
           </div>
         </div>
@@ -778,6 +830,33 @@ export function BenchmarksPage({
                 ))}
               </select>
             </label>
+            <label className="block space-y-1">
+              <span className="text-[var(--ch-muted)]">Mode</span>
+              <select
+                value={sweepMode}
+                onChange={(e) =>
+                  setSweepMode(e.target.value as "target_ctx" | "speed_floor" | "probe")
+                }
+                className="w-full px-2.5 py-1.5 rounded-lg ch-btn"
+              >
+                <option value="target_ctx">target_ctx (optimize speed at fixed context)</option>
+                <option value="speed_floor">speed_floor (max context above tok/s floor)</option>
+                <option value="probe">probe (binary-search max usable context &amp; calibrate)</option>
+              </select>
+            </label>
+            {sweepMode === "speed_floor" && (
+              <label className="block space-y-1">
+                <span className="text-[var(--ch-muted)]">Speed Floor (decode tok/s)</span>
+                <input
+                  type="number"
+                  min={1}
+                  step={1}
+                  value={sweepSpeedFloorTps}
+                  onChange={(e) => setSweepSpeedFloorTps(e.target.value)}
+                  className="w-full px-2.5 py-1.5 rounded-lg ch-btn font-mono"
+                />
+              </label>
+            )}
             <label className="block space-y-1">
               <span className="text-[var(--ch-muted)]">Profile</span>
               <select

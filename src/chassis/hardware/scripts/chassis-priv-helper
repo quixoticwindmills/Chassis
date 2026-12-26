@@ -1,0 +1,443 @@
+#!/usr/bin/python3 -I
+"""Root-owned, SHA-256-pinned clamped GPU power helper (`/usr/local/libexec/chassis-priv-helper`).
+
+Installed opt-in via sudoers rule allowing ONLY:
+    chassis-priv-helper set-power <0000:bb:dd.f> <watts>
+    chassis-priv-helper set-power --batch <0000:bb:dd.f>=<watts> [...]
+
+Strictly rejects arbitrary flags, non-PCI bus IDs, symlinks, non-root policy files,
+and wattage values outside NVML hardware bounds or combined PSU caps.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+_PCI_RE = re.compile(r"^(?:(?P<domain>[0-9a-f]{4,8}):)?(?P<bus>[0-9a-f]{2}:[0-9a-f]{2}\.[0-7])$")
+_WATTS_RE = re.compile(r"^\d{2,4}$")
+
+DEFAULT_POLICY_PATH = Path("/etc/chassis/power-policy.json")
+DEFAULT_LOCK_DIR = Path("/run/chassis")
+DEFAULT_LOCK_PATH = DEFAULT_LOCK_DIR / "priv-helper.lock"
+FALLBACK_LOCK_PATH = Path("/tmp/chassis-priv-helper.lock")
+NVIDIA_SMI_PATH = Path("/usr/bin/nvidia-smi")
+
+MIN_WATTS = 15
+MAX_WATTS = 1000
+
+
+def _check_root_owned_regular_file(
+    path: Path,
+    *,
+    allow_symlink: bool = False,
+    label: str = "File",
+) -> None:
+    """Verify `path` is root-owned and not group/world-writable."""
+    try:
+        lstat_res = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"Cannot stat {label} {path}: {exc}") from exc
+
+    if stat.S_ISLNK(lstat_res.st_mode):
+        if not allow_symlink:
+            raise ValueError(f"{label} {path} must not be a symlink")
+        try:
+            target_stat = os.stat(path)
+        except OSError as exc:
+            raise ValueError(f"Cannot stat target of {label} {path}: {exc}") from exc
+        if not stat.S_ISREG(target_stat.st_mode):
+            raise ValueError(f"{label} {path} target must be a regular file")
+        if target_stat.st_uid != 0:
+            raise ValueError(
+                f"{label} {path} target must be root-owned (uid 0, got {target_stat.st_uid})"
+            )
+        if (target_stat.st_mode & 0o022) != 0:
+            raise ValueError(f"{label} {path} target must not be group/world-writable")
+        return
+
+    if not stat.S_ISREG(lstat_res.st_mode):
+        raise ValueError(f"{label} {path} must be a regular file")
+    if lstat_res.st_uid != 0:
+        raise ValueError(f"{label} {path} must be root-owned (uid 0, got {lstat_res.st_uid})")
+    if (lstat_res.st_mode & 0o022) != 0:
+        raise ValueError(f"{label} {path} must not be group/world-writable")
+
+
+def _load_psu_cap_w(
+    policy_path: Path = DEFAULT_POLICY_PATH,
+    *,
+    check_ownership: bool = True,
+) -> int | None:
+    """Read optional root-owned combined-rig `psu_cap_w` policy if present."""
+    if policy_path.is_symlink():
+        raise ValueError(f"Power policy file {policy_path} must not be a symlink")
+    if not policy_path.exists():
+        return None
+    if check_ownership:
+        _check_root_owned_regular_file(policy_path, allow_symlink=False, label="Power policy file")
+    elif not policy_path.is_file():
+        raise ValueError(f"Power policy file {policy_path} must be a regular file")
+    try:
+        data = json.loads(policy_path.read_text(encoding="utf-8"))
+        val = data.get("psu_cap_w")
+        if val is not None:
+            cap = int(val)
+            return cap if cap > 0 else None
+    except Exception as exc:
+        raise ValueError(f"Invalid power policy file {policy_path}: {exc}") from exc
+    return None
+
+
+@contextlib.contextmanager
+def _acquire_lock(lock_path: Path | None = None) -> Iterator[None]:
+    """Acquire an exclusive flock around read-validate-apply to prevent TOCTOU races."""
+    if lock_path is not None:
+        candidates = [lock_path]
+    elif os.geteuid() == 0:
+        # When running as root, keep the lock inside a root-owned 0700 directory under /run
+        # so unprivileged local users cannot pre-create or DoS the lock file.
+        if not DEFAULT_LOCK_DIR.exists():
+            with contextlib.suppress(OSError):
+                DEFAULT_LOCK_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            dstat = os.lstat(DEFAULT_LOCK_DIR)
+            if not stat.S_ISDIR(dstat.st_mode) or dstat.st_uid != 0 or (dstat.st_mode & 0o077) != 0:
+                raise RuntimeError(
+                    f"Lock directory {DEFAULT_LOCK_DIR} must be a root-owned 0700 directory"
+                )
+        except OSError as exc:
+            raise RuntimeError(f"Cannot verify lock directory {DEFAULT_LOCK_DIR}: {exc}") from exc
+        candidates = [DEFAULT_LOCK_PATH]
+    else:
+        candidates = [FALLBACK_LOCK_PATH]
+
+    fd: int | None = None
+    last_exc: OSError | None = None
+    for cand in candidates:
+        try:
+            cand_fd = os.open(
+                str(cand),
+                os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+        except OSError as exc:
+            last_exc = exc
+            continue
+        fstat_res = os.fstat(cand_fd)
+        if not stat.S_ISREG(fstat_res.st_mode):
+            os.close(cand_fd)
+            last_exc = OSError(f"Lock path {cand} is not a regular file")
+            continue
+        if os.geteuid() == 0 and (fstat_res.st_uid != 0 or (fstat_res.st_mode & 0o022) != 0):
+            os.close(cand_fd)
+            last_exc = OSError(f"Lock path {cand} must be root-owned and not group/world-writable")
+            continue
+        fd = cand_fd
+        break
+
+    if fd is None:
+        raise RuntimeError(f"Failed to open lock file: {last_exc}")
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _norm_pci(raw: str | bytes) -> str:
+    """Validate and normalize a PCI bus ID to canonical lowercase 4-digit domain form."""
+    text = raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else str(raw)
+    text = text.strip().rstrip("\x00").lower()
+    match = _PCI_RE.match(text)
+    if not match:
+        raise ValueError(f"Invalid PCI Bus ID: {raw!r}")
+    domain = match.group("domain")
+    bus_dev_fn = match.group("bus")
+    if domain is None:
+        norm_domain = "0000"
+    elif len(domain) > 4:
+        domain_int = int(domain, 16)
+        norm_domain = f"{domain_int:04x}" if domain_int <= 0xFFFF else domain.lstrip("0") or "0000"
+    else:
+        norm_domain = domain
+    return f"{norm_domain}:{bus_dev_fn}"
+
+
+def _parse_watts(raw: str) -> int:
+    token = raw.strip()
+    if not _WATTS_RE.fullmatch(token):
+        raise ValueError(f"Invalid wattage integer: {raw!r}")
+    watts = int(token)
+    if watts < MIN_WATTS or watts > MAX_WATTS:
+        raise ValueError(f"Wattage {watts}W outside hard safety bounds [{MIN_WATTS}, {MAX_WATTS}]")
+    return watts
+
+
+def validate_batch_args(argv: list[str]) -> list[tuple[str, int]]:
+    """Validate either single-GPU or `--batch` multi-GPU CLI arguments.
+
+    Accepted forms:
+      - `set-power <0000:bb:dd.f> <watts>`
+      - `set-power --batch <0000:bb:dd.f>=<watts> [...]`
+      - `--batch <0000:bb:dd.f>=<watts> [...]`
+    """
+    usage = (
+        "Usage: chassis-priv-helper set-power <0000:bb:dd.f> <watts> "
+        "| set-power --batch <0000:bb:dd.f>=<watts> [...]"
+    )
+    if not argv:
+        raise ValueError(usage)
+
+    # Batch form: `set-power --batch ...` or `--batch ...`
+    batch_items: list[str] | None = None
+    if len(argv) >= 2 and argv[0] == "set-power" and argv[1] == "--batch":
+        batch_items = argv[2:]
+    elif argv[0] == "--batch":
+        batch_items = argv[1:]
+
+    if batch_items is not None:
+        if not batch_items:
+            raise ValueError(usage)
+        seen: set[str] = set()
+        parsed: list[tuple[str, int]] = []
+        for item in batch_items:
+            if "=" not in item:
+                raise ValueError(f"Invalid batch entry (expected <pci>=<watts>): {item!r}")
+            raw_pci, raw_w = item.split("=", 1)
+            pci_id = _norm_pci(raw_pci)
+            if pci_id in seen:
+                raise ValueError(f"Duplicate PCI Bus ID in batch: {pci_id}")
+            seen.add(pci_id)
+            watts = _parse_watts(raw_w)
+            parsed.append((pci_id, watts))
+        return parsed
+
+    # Single-GPU backward-compatible form
+    if len(argv) != 3 or argv[0] != "set-power":
+        raise ValueError(usage)
+    return [(_norm_pci(argv[1]), _parse_watts(argv[2]))]
+
+
+def validate_args(argv: list[str]) -> tuple[str, int]:
+    """Validate strictly `[set-power, <0000:bb:dd.f>, <watts>]`."""
+    items = validate_batch_args(argv)
+    if len(items) != 1:
+        raise ValueError("Usage: chassis-priv-helper set-power <0000:bb:dd.f> <watts>")
+    return items[0]
+
+
+def _query_all_gpu_limits_nvidia_smi(
+    nvidia_smi_path: Path,
+    subprocess_runner: Callable[..., subprocess.CompletedProcess[str]],
+) -> dict[str, int]:
+    proc = subprocess_runner(
+        [
+            str(nvidia_smi_path),
+            "--query-gpu=pci.bus_id,power.limit",
+            "--format=csv,noheader,nounits",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            proc.stderr.strip() or proc.stdout.strip() or "nvidia-smi --query-gpu failed"
+        )
+    limits: dict[str, int] = {}
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split(",", 1)]
+        if len(parts) != 2:
+            continue
+        raw_pci, raw_limit = parts
+        pci = _norm_pci(raw_pci)
+        try:
+            limits[pci] = round(float(raw_limit))
+        except ValueError as exc:
+            raise RuntimeError(
+                f"Invalid power.limit output from nvidia-smi for {pci}: {raw_limit!r}"
+            ) from exc
+    return limits
+
+
+def apply_power_limits_batch(
+    targets_w: dict[str, int],
+    *,
+    policy_path: Path = DEFAULT_POLICY_PATH,
+    lock_path: Path | None = None,
+    nvml_module: Any | None = None,
+    check_ownership: bool = True,
+    nvidia_smi_path: Path = NVIDIA_SMI_PATH,
+    subprocess_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> None:
+    """Atomically validate and apply one or more GPU power limits under lock and PSU cap."""
+    normalized: dict[str, int] = {}
+    for raw_pci, raw_w in targets_w.items():
+        pci = _norm_pci(raw_pci)
+        watts = int(raw_w)
+        if watts < MIN_WATTS or watts > MAX_WATTS:
+            raise ValueError(
+                f"Wattage {watts}W outside hard safety bounds [{MIN_WATTS}, {MAX_WATTS}]"
+            )
+        normalized[pci] = watts
+
+    if not normalized:
+        return
+
+    with _acquire_lock(lock_path):
+        psu_cap_w = _load_psu_cap_w(policy_path, check_ownership=check_ownership)
+
+        nvml = nvml_module
+        if nvml is None:
+            try:
+                import pynvml  # type: ignore[import-untyped]
+
+                nvml = pynvml
+            except ImportError:
+                nvml = None
+
+        if nvml is not None:
+            nvml.nvmlInit()
+            try:
+                handles: dict[str, Any] = {}
+                current_w: dict[str, int] = {}
+
+                # First validate every target against live NVML bounds
+                for pci_id, watts in normalized.items():
+                    handle = nvml.nvmlDeviceGetHandleByPciBusId(pci_id.encode("ascii"))
+                    min_mw, max_mw = nvml.nvmlDeviceGetPowerManagementLimitConstraints(handle)
+                    target_mw = watts * 1000
+                    if target_mw < min_mw or target_mw > max_mw:
+                        raise ValueError(
+                            f"Requested {watts}W for {pci_id} outside GPU hardware bounds "
+                            f"[{min_mw // 1000}W, {max_mw // 1000}W]"
+                        )
+                    handles[pci_id] = handle
+                    current_w[pci_id] = int(nvml.nvmlDeviceGetPowerManagementLimit(handle)) // 1000
+
+                # Validate combined aggregate PSU cap across all GPUs
+                if psu_cap_w is not None:
+                    count = int(nvml.nvmlDeviceGetCount())
+                    total_w = 0
+                    matched: set[str] = set()
+                    for idx in range(count):
+                        dev = nvml.nvmlDeviceGetHandleByIndex(idx)
+                        pci_info = nvml.nvmlDeviceGetPciInfo(dev)
+                        dev_pci = _norm_pci(getattr(pci_info, "busId", ""))
+                        if dev_pci in normalized:
+                            total_w += normalized[dev_pci]
+                            matched.add(dev_pci)
+                        else:
+                            cur_mw = int(nvml.nvmlDeviceGetPowerManagementLimit(dev))
+                            total_w += cur_mw // 1000
+                    for pci_id, watts in normalized.items():
+                        if pci_id not in matched:
+                            total_w += watts
+                    if total_w > psu_cap_w:
+                        raise ValueError(
+                            f"Combined GPU power limits ({total_w}W) exceed root PSU cap ({psu_cap_w}W)"
+                        )
+
+                # Apply lowerings before raises to avoid transient PSU overshoot
+                ordered = sorted(
+                    normalized.items(),
+                    key=lambda kv: 0 if kv[1] < current_w.get(kv[0], kv[1]) else 1,
+                )
+                for pci_id, watts in ordered:
+                    nvml.nvmlDeviceSetPowerManagementLimit(handles[pci_id], watts * 1000)
+                return
+            finally:
+                nvml.nvmlShutdown()
+
+        # Fallback to absolute /usr/bin/nvidia-smi if pynvml isn't installed
+        if not nvidia_smi_path.exists():
+            raise RuntimeError(f"nvidia-smi not found at {nvidia_smi_path}")
+        if check_ownership:
+            _check_root_owned_regular_file(
+                nvidia_smi_path, allow_symlink=True, label="nvidia-smi binary"
+            )
+
+        current_limits = _query_all_gpu_limits_nvidia_smi(nvidia_smi_path, subprocess_runner)
+        if psu_cap_w is not None:
+            total_w = 0
+            matched = set()
+            for dev_pci, cur_w in current_limits.items():
+                if dev_pci in normalized:
+                    total_w += normalized[dev_pci]
+                    matched.add(dev_pci)
+                else:
+                    total_w += cur_w
+            for pci_id, watts in normalized.items():
+                if pci_id not in matched:
+                    total_w += watts
+            if total_w > psu_cap_w:
+                raise ValueError(
+                    f"Combined GPU power limits ({total_w}W) exceed root PSU cap ({psu_cap_w}W)"
+                )
+
+        ordered = sorted(
+            normalized.items(),
+            key=lambda kv: 0 if kv[1] < current_limits.get(kv[0], kv[1]) else 1,
+        )
+        for pci_id, watts in ordered:
+            proc = subprocess_runner(
+                [str(nvidia_smi_path), "-i", pci_id, "-pl", str(watts)],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    proc.stderr.strip() or proc.stdout.strip() or "nvidia-smi -pl failed"
+                )
+
+
+def apply_power_limit(
+    pci_id: str,
+    watts: int,
+    *,
+    policy_path: Path = DEFAULT_POLICY_PATH,
+    nvml_module: Any | None = None,
+    check_ownership: bool = True,
+) -> None:
+    """Single-GPU wrapper around `apply_power_limits_batch`."""
+    apply_power_limits_batch(
+        {pci_id: watts},
+        policy_path=policy_path,
+        nvml_module=nvml_module,
+        check_ownership=check_ownership,
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    try:
+        items = validate_batch_args(args)
+        apply_power_limits_batch(dict(items))
+    except Exception as exc:
+        print(f"chassis-priv-helper error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -9,8 +9,10 @@ import platform as _platform
 import re
 import shutil
 import stat
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
@@ -222,6 +224,39 @@ async def _git_short_sha(git_bin: str, repo_dir: Path) -> str:
     out, _ = await proc.communicate()
     sha = out.decode("utf-8", errors="ignore").strip()
     return sanitize_pkg_segment(f"git-{sha}") if sha else "local"
+
+
+async def _probe_installed_pkg_version(
+    venv_python: Path,
+    packages: list[str],
+    *,
+    env: dict[str, str],
+) -> str:
+    """Resolve the installed version of the primary package in a uv venv, or UTC timestamp fallback."""
+    for spec in packages:
+        # Extract PEP 508 distribution name before extras/version specifiers (e.g. "vllm>=0.6" -> "vllm")
+        m = re.match(r"^\s*([A-Za-z0-9_.-]+)", spec)
+        if not m:
+            continue
+        dist_name = m.group(1)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                str(venv_python),
+                "-c",
+                "import importlib.metadata, sys; print(importlib.metadata.version(sys.argv[1]))",
+                dist_name,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+                env=env,
+            )
+            out, _ = await proc.communicate()
+            if proc.returncode == 0:
+                ver = out.decode("utf-8", errors="ignore").strip()
+                if ver:
+                    return sanitize_pkg_segment(f"v{ver}" if not ver.startswith("v") else ver)
+        except OSError:
+            continue
+    return sanitize_pkg_segment(datetime.now(UTC).strftime("v%Y%m%d-%H%M%S"))
 
 
 class EngineProvisioner:
@@ -537,7 +572,7 @@ class EngineProvisioner:
 
         comp_seg = sanitize_pkg_segment(component_id)
         env = _apply_proxy_env(self.workspace.uv_env(), self.proxy_url)
-        ver_seg = "v1"
+        ver_seg: str | None = None
         git_url = f"https://github.com/{manifest.provisioning.repo}.git" if manifest.provisioning.repo else None
 
         # If git_source_subdir is set (e.g. TabbyAPI), clone into a temp checkout to determine SHA,
@@ -571,59 +606,19 @@ class EngineProvisioner:
                 )
             ver_seg = await _git_short_sha(git_bin, cloned_tmp)
 
-        install_rel = f"data/venvs/{comp_seg}/{ver_seg}"
-        venv_dir = self.workspace.root / install_rel
-        if venv_dir.exists():
-            shutil.rmtree(venv_dir)
-        venv_dir.parent.mkdir(parents=True, exist_ok=True)
-
-        if on_stage:
-            on_stage(f"Creating confined uv venv for {component_id} ({ver_seg})...")
-        rc, _ = await _run_logged_cmd(
-            [uv_bin, "venv", "--python", strat.python_version, str(venv_dir)],
-            env=env,
-            on_log=on_log,
-        )
-        if rc != 0:
-            if cloned_tmp and cloned_tmp.exists():
-                shutil.rmtree(cloned_tmp, ignore_errors=True)
-            return ProvisionTaskResult(
-                task_id=f"build:{component_id}",
-                label=component_id,
-                status="failed",
-                detail=f"uv venv failed (exit {rc})",
-            )
-
+        venvs_base = self.workspace.root / "data" / "venvs" / comp_seg
+        venvs_base.mkdir(parents=True, exist_ok=True)
         binary_rel = "Scripts/python.exe" if os.name == "nt" else "bin/python"
-        venv_python = venv_dir / binary_rel
 
-        if cloned_tmp is not None and strat.git_source_subdir:
-            pinned_src = safe_resolve_under(venv_dir, strat.git_source_subdir, allow_self=False)
-            shutil.move(str(cloned_tmp), str(pinned_src))
-            if strat.requirements_file:
-                req_file = safe_resolve_under(pinned_src, strat.requirements_file, allow_self=False)
-                if req_file.is_file():
-                    if on_stage:
-                        on_stage(f"Installing requirements for {component_id}...")
-                    rc, _ = await _run_logged_cmd(
-                        [uv_bin, "pip", "install", "--python", str(venv_python), "-r", str(req_file)],
-                        cwd=pinned_src,
-                        env=env,
-                        on_log=on_log,
-                    )
-                    if rc != 0:
-                        return ProvisionTaskResult(
-                            task_id=f"build:{component_id}",
-                            label=component_id,
-                            status="failed",
-                            detail=f"uv pip install -r {strat.requirements_file} failed (exit {rc})",
-                        )
-
-        if strat.packages:
+        # Stage into an isolated sibling directory first so an existing active venv is never
+        # clobbered mid-install and PyPI-only engines (e.g. vLLM) retain rollback versions.
+        staging_dir = venvs_base / f".staging-{uuid.uuid4().hex[:8]}"
+        try:
             if on_stage:
-                on_stage(f"Installing Python packages for {component_id}...")
+                stage_label = ver_seg or "staging"
+                on_stage(f"Creating confined uv venv for {component_id} ({stage_label})...")
             rc, _ = await _run_logged_cmd(
-                [uv_bin, "pip", "install", "--python", str(venv_python), *strat.packages],
+                [uv_bin, "venv", "--python", strat.python_version, str(staging_dir)],
                 env=env,
                 on_log=on_log,
             )
@@ -632,8 +627,71 @@ class EngineProvisioner:
                     task_id=f"build:{component_id}",
                     label=component_id,
                     status="failed",
-                    detail=f"uv pip install failed (exit {rc})",
+                    detail=f"uv venv failed (exit {rc})",
                 )
+
+            staging_python = staging_dir / binary_rel
+
+            if cloned_tmp is not None and strat.git_source_subdir:
+                pinned_src = safe_resolve_under(staging_dir, strat.git_source_subdir, allow_self=False)
+                shutil.move(str(cloned_tmp), str(pinned_src))
+                cloned_tmp = None
+                if strat.requirements_file:
+                    req_file = safe_resolve_under(pinned_src, strat.requirements_file, allow_self=False)
+                    if req_file.is_file():
+                        if on_stage:
+                            on_stage(f"Installing requirements for {component_id}...")
+                        rc, _ = await _run_logged_cmd(
+                            [uv_bin, "pip", "install", "--python", str(staging_python), "-r", str(req_file)],
+                            cwd=pinned_src,
+                            env=env,
+                            on_log=on_log,
+                        )
+                        if rc != 0:
+                            return ProvisionTaskResult(
+                                task_id=f"build:{component_id}",
+                                label=component_id,
+                                status="failed",
+                                detail=f"uv pip install -r {strat.requirements_file} failed (exit {rc})",
+                            )
+
+            if strat.packages:
+                if on_stage:
+                    on_stage(f"Installing Python packages for {component_id}...")
+                rc, _ = await _run_logged_cmd(
+                    [uv_bin, "pip", "install", "--python", str(staging_python), *strat.packages],
+                    env=env,
+                    on_log=on_log,
+                )
+                if rc != 0:
+                    return ProvisionTaskResult(
+                        task_id=f"build:{component_id}",
+                        label=component_id,
+                        status="failed",
+                        detail=f"uv pip install failed (exit {rc})",
+                    )
+
+            if ver_seg is None:
+                ver_seg = await _probe_installed_pkg_version(staging_python, strat.packages, env=env)
+
+            # Avoid overwriting the currently active version in-place so rollback stays intact
+            existing_lock = self.config_store.load_upstream_lock().components.get(component_id)
+            if existing_lock and existing_lock.active_version == ver_seg and (venvs_base / ver_seg).exists():
+                suffix = datetime.now(UTC).strftime("%Y%m%d%H%M%S")
+                ver_seg = sanitize_pkg_segment(f"{ver_seg}-{suffix}")
+
+            install_rel = f"data/venvs/{comp_seg}/{ver_seg}"
+            venv_dir = self.workspace.root / install_rel
+            if venv_dir.exists():
+                shutil.rmtree(venv_dir)
+            shutil.move(str(staging_dir), str(venv_dir))
+        finally:
+            if cloned_tmp is not None and cloned_tmp.exists():
+                shutil.rmtree(cloned_tmp, ignore_errors=True)
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+
+        venv_python = venv_dir / binary_rel
 
         sha = sha256_file(venv_python.resolve()) if venv_python.exists() else ""
         self._register_versioned_component(
@@ -650,7 +708,7 @@ class EngineProvisioner:
             task_id=f"build:{component_id}",
             label=component_id,
             status="done",
-            detail=f"provisioned venv -> {venv_python}",
+            detail=f"provisioned venv ({ver_seg}) -> {venv_python}",
             binary_path=str(venv_python),
             version=ver_seg,
         )

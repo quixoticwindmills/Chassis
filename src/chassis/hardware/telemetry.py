@@ -67,7 +67,9 @@ def detect_vram_drift(
         live_vram_mib = sample.vram_used_mib
         if process_vram_by_uuid is not None and binding.gpu_uuid in process_vram_by_uuid:
             live_vram_mib = process_vram_by_uuid[binding.gpu_uuid]
-        elif active_slots_on_gpu is not None:
+        # Both device-level VRAM and aggregate per-GPU compute process VRAM reflect ALL active slots
+        # co-loaded on this GPU, so sum calibrated baselines across co-loaded slots to prevent false drift alerts.
+        if active_slots_on_gpu is not None:
             shared_total = 0
             shared_count = 0
             for other in active_slots_on_gpu:

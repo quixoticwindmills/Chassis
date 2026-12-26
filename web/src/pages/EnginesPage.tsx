@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   AlertTriangle,
   ChevronRight,
+  Download,
   ExternalLink,
   GitFork,
   RefreshCw,
@@ -12,10 +13,12 @@ import {
 } from "lucide-react";
 import { api } from "../api/client";
 import type {
+  EngineInstallJob,
   EngineSummary,
   MatrixRow,
   ModelFamily,
   SlotConfig,
+  StagedCandidate,
   UpdatesPayload,
 } from "../types/chassis";
 import {
@@ -101,6 +104,60 @@ export function EnginesPage({
     warnings: string[];
     errors: string[];
   } | null>(null);
+
+  const [installJobs, setInstallJobs] = useState<Record<string, EngineInstallJob>>({});
+  const [startingInstall, setStartingInstall] = useState<string | null>(null);
+
+  // Poll any active install jobs (queued/running) for live stage + log streaming
+  const activeJobIdsKey = Object.values(installJobs)
+    .filter((j) => j.status === "queued" || j.status === "running")
+    .map((j) => j.job_id)
+    .sort()
+    .join(",");
+
+  useEffect(() => {
+    if (!activeJobIdsKey) return;
+    let cancelled = false;
+    const ids = activeJobIdsKey.split(",").filter(Boolean);
+    const timer = window.setInterval(async () => {
+      let anyFinished = false;
+      for (const id of ids) {
+        try {
+          const updated = await api.getEngineJob(id);
+          if (cancelled) return;
+          setInstallJobs((prev) => ({ ...prev, [updated.engine_id]: updated }));
+          if (updated.status !== "queued" && updated.status !== "running") {
+            anyFinished = true;
+            onToast(
+              `${updated.engine_id} install ${updated.status}${updated.error ? `: ${updated.error}` : ""}`,
+            );
+          }
+        } catch {
+          // ignore transient poll errors
+        }
+      }
+      if (anyFinished && !cancelled) {
+        await onRefreshAll();
+      }
+    }, 1500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [activeJobIdsKey, onRefreshAll, onToast]);
+
+  const handleInstallEngine = async (engineId: string) => {
+    setStartingInstall(engineId);
+    try {
+      const job = await api.installEngine(engineId);
+      setInstallJobs((prev) => ({ ...prev, [engineId]: job }));
+      onToast(`Queued install for ${engineId} (${job.job_id})`);
+    } catch (err) {
+      onToast(`Install failed: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setStartingInstall(null);
+    }
+  };
 
   const lockComponents = updates?.upstream_lock.components ?? {};
   const routerLock = lockComponents["llama-swap"];
@@ -228,12 +285,19 @@ export function EnginesPage({
     }
   };
 
-  const getStagedCandidate = (component: string): string | null => {
+  const getStagedCandidate = (component: string): StagedCandidate | null => {
+    const stagedList = updates?.staged_candidates?.[component];
+    if (stagedList && stagedList.length > 0) {
+      const lock = lockComponents[component];
+      const fresh =
+        stagedList.find((c) => c.version !== lock?.active_version) ?? stagedList[0];
+      if (fresh) return fresh;
+    }
     const lock = lockComponents[component];
     if (!lock?.versions) return null;
     const versions = Object.keys(lock.versions);
     const other = versions.find((v) => v !== lock.active_version && v !== lock.previous_version);
-    return other ?? null;
+    return other ? { component, version: other } : null;
   };
 
   const renderForkModal = () =>
@@ -332,7 +396,13 @@ export function EnginesPage({
     const isRouter = selectedEngineId === "llama-swap";
     const eng = engineList.find((a) => a.id === selectedEngineId);
     const lock = lockComponents[selectedEngineId];
-    const stagedVer = getStagedCandidate(selectedEngineId);
+    const stagedCandidate = getStagedCandidate(selectedEngineId);
+    const stagedVer = stagedCandidate?.version ?? null;
+    const installJob = installJobs[selectedEngineId] ?? null;
+    const isInstalling =
+      startingInstall === selectedEngineId ||
+      installJob?.status === "queued" ||
+      installJob?.status === "running";
     const perf = !isRouter
       ? computeEngineRelativePerf(selectedEngineId, matrixRows, families)
       : null;
@@ -436,6 +506,19 @@ export function EnginesPage({
                 Fork
               </button>
             )}
+            <button
+              type="button"
+              disabled={isInstalling}
+              onClick={() => handleInstallEngine(selectedEngineId)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg ch-btn font-medium"
+            >
+              <Download className={`w-3.5 h-3.5 ${isInstalling ? "animate-bounce" : ""}`} />
+              {isInstalling
+                ? "Provisioning..."
+                : lock?.active_version || lock?.local_binary || eng?.installed
+                  ? "Reinstall / Provision"
+                  : "Install / Provision"}
+            </button>
             {!isRouter && (
               <button
                 type="button"
@@ -462,6 +545,40 @@ export function EnginesPage({
                 <li key={i}>{w}</li>
               ))}
             </ul>
+          </div>
+        )}
+
+        {/* Active or Recent Provisioning Job */}
+        {installJob && (
+          <div className="ch-card rounded-xl p-4 space-y-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-semibold">
+                <span>Provisioning Job</span>
+                <span className="font-mono text-[var(--ch-muted)]">{installJob.job_id}</span>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                    installJob.status === "done"
+                      ? "ch-pill-ok"
+                      : installJob.status === "failed"
+                        ? "ch-pill-err"
+                        : "ch-pill-warn"
+                  }`}
+                >
+                  {installJob.status}
+                </span>
+              </div>
+              {installJob.stage && (
+                <span className="text-[var(--ch-muted)] font-mono truncate max-w-md">
+                  {installJob.stage}
+                </span>
+              )}
+            </div>
+            {installJob.error && <div className="text-red-400 font-mono">{installJob.error}</div>}
+            {installJob.logs && installJob.logs.length > 0 && (
+              <pre className="p-2.5 rounded-lg ch-surface font-mono text-[11px] max-h-40 overflow-auto whitespace-pre-wrap">
+                {installJob.logs.slice(-25).join("\n")}
+              </pre>
+            )}
           </div>
         )}
 
@@ -580,6 +697,7 @@ export function EnginesPage({
                   className="px-2.5 py-1 rounded-lg ch-btn-primary font-medium"
                 >
                   Promote {stagedVer}
+                  {stagedCandidate?.verdict ? ` (${stagedCandidate.verdict})` : ""}
                 </button>
               )}
               {lock?.previous_version && (
@@ -900,7 +1018,8 @@ export function EnginesPage({
                           )}
                           {staged && (
                             <span className="px-2 py-0.5 rounded-full text-xs font-medium ch-pill-ok">
-                              Update: {staged}
+                              Staged: {staged.version}
+                              {staged.verdict ? ` · ${staged.verdict}` : ""}
                             </span>
                           )}
                         </div>

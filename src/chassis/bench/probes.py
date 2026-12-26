@@ -120,6 +120,7 @@ def write_calibrated_capacities_to_slot(
     observed_peak_mib: dict[str, int],
     hw: HardwareProfile,
     config_store: ConfigStore | None = None,
+    exclusive_gpu_pool: bool = False,
 ) -> tuple[dict[str, int], bool]:
     """Apply exact clamped capacity formula per pool and write back into `slot` + `slots.d/*.yaml`."""
     ceilings: dict[str, int] = {g.pool: g.vram_usable_mib for g in hw.gpus}
@@ -134,9 +135,14 @@ def write_calibrated_capacities_to_slot(
             pool_capacity_mib=ceiling,
             margin_pct=slot.placement.calibration_margin_pct,
         )
-        calibrated[pool] = budget.calibrated_mib
+        calibrated[pool] = ceiling if (exclusive_gpu_pool and pool != "ram" and ceiling > 0) else budget.calibrated_mib
         if budget.tight_headroom_warning:
             any_tight = True
+    if exclusive_gpu_pool:
+        for binding in slot.placement.gpus:
+            ceiling = ceilings.get(binding.pool)
+            if ceiling is not None and ceiling > 0:
+                calibrated[binding.pool] = ceiling
 
     slot.placement.observed_peak_mib = {k: int(v) for k, v in observed_peak_mib.items()}
     slot.placement.calibrated_capacities_mib = calibrated
@@ -159,6 +165,7 @@ async def run_max_context_probe(
     registry: EngineRegistry | None = None,
     kv_spill_tolerance_mib: int = 1024,
     decode_cliff_pct: float = 35.0,
+    exclusive_gpu_pool: bool = False,
 ) -> MaxContextProbeResult:
     """Analytically seeded Max-Context & Peak-Memory finder jumping straight to ~85% and refining in 2-3 steps."""
     pools = [g.pool for g in slot.placement.gpus]
@@ -281,6 +288,7 @@ async def run_max_context_probe(
             observed_peak_mib=observed_peak,
             hw=hw,
             config_store=config_store,
+            exclusive_gpu_pool=exclusive_gpu_pool,
         )
         if observed_peak
         else ({}, False)

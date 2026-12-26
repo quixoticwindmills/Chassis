@@ -15,6 +15,7 @@ import { RigPage } from "./pages/RigPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import type {
   AuditEvent,
+  ChassisRecipe,
   ChatTemplateRecord,
   CoreTab,
   EngineSummary,
@@ -363,6 +364,83 @@ export function App() {
     }
   };
 
+  const handleApplyRecipeAsSlot = async (
+    recipe: ChassisRecipe,
+    variant: ModelArtifact,
+    family?: ModelFamily,
+  ) => {
+    const gpu0 = hardware?.gpus[0];
+    const baseName = (family?.name ?? variant.name)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "");
+    const suffix = Math.random().toString(36).slice(2, 6);
+    const slotId = `${baseName || "model"}-recipe-${suffix}`;
+    const offloadRaw = recipe.offload_strategy;
+    const offload: SlotConfig["placement"]["offload_strategy"] =
+      offloadRaw === "moe_ram_offload" || offloadRaw === "tiered_ssd_offload"
+        ? offloadRaw
+        : "vram_only";
+    const newSlot: SlotConfig = {
+      schema_version: 1,
+      slot_id: slotId,
+      display_name: `${family?.name ?? variant.name} (${recipe.n_ctx >= 1024 ? `${Math.round(recipe.n_ctx / 1024)}K` : recipe.n_ctx} recipe)`,
+      enabled: true,
+      starred: false,
+      role_id: null,
+      reasoning_mode: "medium",
+      sampler: {
+        temperature: null,
+        top_p: null,
+        top_k: null,
+        min_p: null,
+        repeat_penalty: null,
+        presence_penalty: null,
+        frequency_penalty: null,
+        seed: null,
+      },
+      status: "uncalibrated",
+      artifact_id: variant.artifact_id,
+      engine_component: recipe.engine_component || "llama.cpp:baseline",
+      protocols: ["openai"],
+      sandbox_profile: settings.sandbox_default,
+      scheduling: { evict_cost: 50, ttl_seconds: 600, preload: false },
+      placement: {
+        gpus: gpu0
+          ? [{ pool: gpu0.pool, pci_bus_id: gpu0.pci_bus_id, gpu_uuid: gpu0.gpu_uuid }]
+          : [],
+        offload_strategy: offload,
+        calibration_margin_pct: 5,
+        observed_peak_mib: {},
+        calibrated_capacities_mib: {},
+      },
+      runtime: {
+        n_ctx: recipe.n_ctx || 8192,
+        parallel: recipe.parallel || 1,
+        kv_quant: {
+          k: recipe.kv_quant?.k || "q8_0",
+          v: recipe.kv_quant?.v || "q8_0",
+        },
+        chat_template_id: family?.default_template_id ?? null,
+        enable_vision: true,
+        mmproj_path: null,
+        quality_shortcuts: recipe.quality_shortcuts ?? [],
+        strip_params: [],
+        loaded_loras: [],
+        extra_args: recipe.extra_args ?? [],
+        engine_config_overrides: {},
+        extra_env: {},
+      },
+      drift_reasons: [],
+      tight_headroom_warning: false,
+    };
+    const created = await api.createSlot(newSlot);
+    setSlots((prev) => [...prev, created]);
+    setInspectorSlotId(created.slot_id);
+    setInspectorTab("modify");
+    showToast(`Applied benchmark recipe as slot ${created.slot_id}`);
+  };
+
   const handlePinToRole = async (roleId: string, slotId: string) => {
     const baseRoles: RolesConfig = roles ?? {
       schema_version: 1,
@@ -679,6 +757,7 @@ export function App() {
                 setSelectedVariantId(null);
                 setActiveTab("models");
               }}
+              onApplyRecipeAsSlot={handleApplyRecipeAsSlot}
               onRefreshAll={loadAll}
               onToast={showToast}
             />

@@ -460,10 +460,47 @@ export interface ComponentLock {
   versions?: Record<string, { asset: string; url: string; sha256: string }>;
 }
 
+export interface StagedCandidate {
+  component: string;
+  version: string;
+  verdict?: "pass" | "warn" | "fail" | string | null;
+  staged_at?: string | null;
+  binary_relpath?: string | null;
+  sha256?: string | null;
+}
+
+export interface EngineInstallJob {
+  job_id: string;
+  engine_id: string;
+  status: "queued" | "running" | "done" | "skipped" | "warn" | "failed" | string;
+  stage?: string | null;
+  logs?: string[];
+  result?: Record<string, unknown> | null;
+  error?: string | null;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface ChassisRecipe {
+  schema_version: number;
+  type: "chassis_recipe" | string;
+  engine_component: string;
+  engine_version?: string;
+  offload_strategy: "vram_only" | "moe_ram_offload" | "tiered_ssd_offload" | string;
+  n_ctx: number;
+  parallel: number;
+  kv_quant: { k: string; v: string };
+  quality_shortcuts: string[];
+  extra_args: string[];
+  reference_model?: string;
+  reference_quant?: string;
+}
+
 export interface UpdatesPayload {
   upstream_lock: {
     components: Record<string, ComponentLock>;
   };
+  staged_candidates?: Record<string, StagedCandidate[]>;
   router_meta?: { repo: string; github_url: string; releases_url: string };
   adapters: AdapterMeta[];
 }

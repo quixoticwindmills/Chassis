@@ -54,12 +54,28 @@ async def acquire_lease(body: CreateLeaseRequest, request: Request) -> dict[str,
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _enforce_lease_ownership(state: Any, lease_id: str, request: Request) -> None:
+    """Scoped plugin tokens may only mutate leases they own; local/admin callers may manage any."""
+    if request.scope.get("chassis_auth_scopes") is None:
+        return
+    lease_state = state.lease_manager.get_lease(lease_id)
+    if lease_state is None:
+        return
+    actor = str(request.scope.get("chassis_auth_actor", ""))
+    if lease_state.record.owner != actor:
+        raise HTTPException(
+            status_code=403,
+            detail=f"Plugin {actor!r} cannot modify lease {lease_id!r} owned by {lease_state.record.owner!r}",
+        )
+
+
 @router.post(
     "/{lease_id}/renew",
     dependencies=[Depends(require_scope_dep("leases:write"))],
 )
 async def renew_lease(lease_id: str, body: RenewLeaseRequest, request: Request) -> dict[str, Any]:
     state = request.app.state.chassis
+    _enforce_lease_ownership(state, lease_id, request)
     try:
         return await state.lease_manager.renew(lease_id, extend_seconds=body.extend_seconds)
     except KeyError as exc:
@@ -72,6 +88,7 @@ async def renew_lease(lease_id: str, body: RenewLeaseRequest, request: Request) 
 )
 async def release_lease(lease_id: str, request: Request) -> dict[str, Any]:
     state = request.app.state.chassis
+    _enforce_lease_ownership(state, lease_id, request)
     released = await state.lease_manager.release(lease_id)
     if not released:
         raise HTTPException(status_code=404, detail=f"Lease {lease_id!r} not found")

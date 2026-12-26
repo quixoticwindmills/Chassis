@@ -101,6 +101,8 @@ class ConfigStore:
     def __init__(self, workspace: Workspace) -> None:
         self.workspace = workspace
         self.corrupt_slots: dict[str, str] = {}
+        self._settings_cache_key: tuple[int, int] | None = None
+        self._settings_cache_val: SettingsConfig | None = None
 
     # Hardware profile
     def load_hardware(self) -> HardwareProfile | None:
@@ -115,12 +117,24 @@ class ConfigStore:
     # Settings
     def load_settings(self) -> SettingsConfig:
         path = self.workspace.settings_json
-        if not path.exists():
+        try:
+            st = path.stat()
+        except OSError:
+            self._settings_cache_key = None
+            self._settings_cache_val = None
             return SettingsConfig()
-        return SettingsConfig.model_validate(read_json(path))
+        key = (st.st_mtime_ns, st.st_size)
+        if self._settings_cache_key == key and self._settings_cache_val is not None:
+            return self._settings_cache_val.model_copy(deep=True)
+        parsed = SettingsConfig.model_validate(read_json(path))
+        self._settings_cache_key = key
+        self._settings_cache_val = parsed
+        return parsed.model_copy(deep=True)
 
     def save_settings(self, settings: SettingsConfig) -> None:
         atomic_write_json(self.workspace.settings_json, settings.model_dump(mode="json"))
+        self._settings_cache_key = None
+        self._settings_cache_val = None
 
     # Slots (config/slots.d/<slot_id>.yaml)
     def slot_path(self, slot_id: str) -> Path:

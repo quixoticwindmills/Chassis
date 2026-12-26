@@ -17,7 +17,14 @@ _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
 _LOOPBACK_CLIENT_IPS = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
 _MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 _PUBLIC_LAN_SPA_EXACT = frozenset(
-    {"/", "/index.html", "/favicon.ico", "/favicon.svg", "/manifest.webmanifest"}
+    {
+        "/",
+        "/index.html",
+        "/favicon.ico",
+        "/favicon.svg",
+        "/chassis-icon.svg",
+        "/manifest.webmanifest",
+    }
 )
 
 
@@ -243,9 +250,13 @@ class ControlPlaneSecurityMiddleware:
                 scope["chassis_auth_scopes"] = None
                 scope["state"]["chassis_auth_scopes"] = None
             elif self.plugin_token_lookup is not None and (
-                plugin_scopes := self.plugin_token_lookup(bearer_token)
+                plugin_match := self.plugin_token_lookup(bearer_token)
             ) is not None:
-                scope["chassis_auth_actor"] = "plugin"
+                if isinstance(plugin_match, tuple) and len(plugin_match) == 2:
+                    plugin_actor, plugin_scopes = plugin_match
+                else:
+                    plugin_actor, plugin_scopes = "plugin", plugin_match
+                scope["chassis_auth_actor"] = plugin_actor
                 scope["chassis_auth_scopes"] = plugin_scopes
                 scope["state"]["chassis_auth_scopes"] = plugin_scopes
             else:

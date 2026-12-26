@@ -16,12 +16,15 @@ import httpx
 
 from chassis.core.config_store import ConfigStore
 from chassis.core.models import HardwareProfile, LeaseRecord, SlotConfig, utc_now_iso
+from chassis.core.proc import capture_process_identity
 from chassis.core.recovery import AUTH_NOT_EXISTED_SENTINEL, RecoveryJournalManager
 from chassis.core.secrets import SecretsStore, generate_api_key, hash_api_key
 from chassis.core.workspace import Workspace
 from chassis.db.repos.audit_repo import AuditRepository
 from chassis.engines.registry import EngineRegistry
+from chassis.hardware.nvml import NvmlSession
 from chassis.hardware.power import PowerController
+from chassis.hardware.probe import _safe_nvml_call
 from chassis.library.artifacts import ArtifactRegistry
 from chassis.library.loras import LoraRegistry
 from chassis.library.templates import ChatTemplateRegistry
@@ -36,6 +39,40 @@ from chassis.worker.supervisor import (
 
 class LeaseConflictError(RuntimeError):
     """Raised when a requested lease overlaps GPU/RAM pools held by an active lease."""
+
+
+def _read_live_power_limit_w(nvml_backend: Any | None, gpu_uuid: str) -> int | None:
+    """Query live NVML enforced power limit in watts for `gpu_uuid`, returning None if unavailable."""
+    try:
+        with NvmlSession(nvml_backend) as nvml:
+            if nvml is None:
+                return None
+            handle = _safe_nvml_call(nvml.nvmlDeviceGetHandleByUUID, gpu_uuid)
+            if handle is None:
+                return None
+            plim_mw = _safe_nvml_call(nvml.nvmlDeviceGetEnforcedPowerLimit, handle)
+            if plim_mw is not None:
+                return int(round(float(plim_mw) / 1000.0))
+    except Exception:
+        return None
+    return None
+
+
+def _router_config_uses_auth_file(workspace: Workspace) -> bool:
+    """Return True if llama-swap.yaml currently configures `authFile` (or if llama-swap.yaml isn't written yet)."""
+    cfg_path = workspace.llama_swap_yaml
+    if not cfg_path.is_file():
+        return workspace.auth_yaml.exists()
+    try:
+        import yaml
+
+        data = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+        for rule in data.get("auth") or []:
+            if isinstance(rule, dict) and rule.get("use") == "authFile":
+                return True
+        return False
+    except Exception:
+        return workspace.auth_yaml.exists()
 
 
 @dataclass
@@ -192,7 +229,7 @@ class LeaseManager:
             )
 
             try:
-                # 1. Pause conflicting slots (journaled BEFORE mutating router; fail loudly on pause error)
+                # 1. Pause & unload conflicting slots (journaled BEFORE mutating router; fail loudly on pause error)
                 exclude = target_slot_id if mode == "router_exclusive" else None
                 to_pause = self._find_conflicting_slots(target_pools, exclude_slot_id=exclude)
                 if to_pause:
@@ -202,23 +239,45 @@ class LeaseManager:
                         await self.router_client.pause_slot(sid)
                         paused_ok.append(sid)
                         state.paused_slots = list(paused_ok)
+                        with contextlib.suppress(Exception):
+                            await self.router_client.unload_slot(sid)
 
-                # 2. Optional rig power cap lock (journaled)
+                # 2. Optional rig power cap lock (journaled with live pre-mutation baseline)
                 if power_limits_w and self.power_controller is not None and self.power_controller.enabled:
                     validated = self.power_controller.validate_and_clamp(hw, power_limits_w)
                     for pci, watts in validated.items():
                         gpu = hw.gpu_by_pci(pci)
-                        if gpu and gpu.power_default_w:
-                            state.power_baselines_w[pci] = int(gpu.power_default_w)
-                            self.recovery.record_power_baseline(pci, int(gpu.power_default_w))
+                        if gpu:
+                            live_w = await asyncio.to_thread(
+                                _read_live_power_limit_w, self.nvml_backend, gpu.gpu_uuid
+                            )
+                            base_w = (
+                                live_w
+                                if live_w is not None
+                                else (int(gpu.power_default_w) if gpu.power_default_w else None)
+                            )
+                            if base_w is not None:
+                                state.power_baselines_w[pci] = base_w
+                                self.recovery.record_power_baseline(pci, base_w)
                         await self.power_controller.set_power_limit(
                             hw, pci, watts, record_recovery=True
                         )
 
                 # 3. Mode-specific isolation setup
+                lease_warnings: list[str] = []
                 if mode == "router_exclusive":
                     state.endpoint_url = self.router_client.base_url
+                    if slot.scheduling.ttl_seconds > 0 and slot.scheduling.ttl_seconds < ttl_seconds:
+                        lease_warnings.append(
+                            f"Slot {target_slot_id!r} has ttl_seconds={slot.scheduling.ttl_seconds}s < lease ttl={ttl_seconds}s; "
+                            "activate Eval Mode (disable_ttl_eviction=true) to guarantee no idle eviction during long grading pauses."
+                        )
                     if restrict_router_auth:
+                        if self.workspace.llama_swap_yaml.is_file() and not _router_config_uses_auth_file(self.workspace):
+                            raise ValueError(
+                                "Cannot enable restrict_router_auth: llama-swap.yaml was not compiled with authFile. "
+                                "Configure config/auth.yaml and apply router config first."
+                            )
                         backup = self.secrets.backup_auth_yaml(f"auth.yaml.{lease_id}.bak")
                         if backup is not None:
                             self.recovery.record_auth_backup(backup, prior_existed=True)
@@ -237,7 +296,7 @@ class LeaseManager:
                         state.scoped_router_key = scoped_key
                         state.record.scoped_auth_active = True
 
-                    # Keepalive loop prevents idle TTL eviction during long eval grading pauses
+                    # Keepalive loop polls router liveness during the lease
                     async def _keepalive() -> None:
                         while True:
                             await asyncio.sleep(30.0)
@@ -274,6 +333,7 @@ class LeaseManager:
                     def _on_worker_started(h: Any) -> None:
                         pid_box.append(h.pid)
                         state.record.worker_pid = h.pid
+                        state.record.worker_start_time = capture_process_identity(h.pid).start_time
                         self.recovery.record_lease(state.record)
 
                     if self.nvml_backend is None:
@@ -296,6 +356,7 @@ class LeaseManager:
                                 if proc.pid:
                                     pid_box.append(proc.pid)
                                     state.record.worker_pid = proc.pid
+                                    state.record.worker_start_time = capture_process_identity(proc.pid).start_time
                                     self.recovery.record_lease(state.record)
                                 stop_wait = asyncio.create_task(stop_ev.wait())
                                 proc_wait = asyncio.create_task(proc.wait())
@@ -372,6 +433,7 @@ class LeaseManager:
                 "endpoint_url": state.endpoint_url,
                 "paused_slots": list(state.paused_slots),
                 "scoped_router_api_key": state.scoped_router_key,
+                "warnings": lease_warnings,
             }
 
     async def renew(self, lease_id: str, *, extend_seconds: int = 300) -> dict[str, Any]:

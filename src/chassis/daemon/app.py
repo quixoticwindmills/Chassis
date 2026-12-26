@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hmac
 import logging
 import os
@@ -23,6 +24,7 @@ from chassis.bench.runner import BenchmarkRunner
 from chassis.core.config_store import ConfigStore
 from chassis.core.models import HardwareProfile, LeaseRecord, SettingsConfig
 from chassis.core.network import format_http_url
+from chassis.core.proc import is_pid_alive, read_process_cmdline
 from chassis.core.recovery import (
     AUTH_NOT_EXISTED_SENTINEL,
     RecoveryJournalManager,
@@ -78,10 +80,24 @@ from chassis.updates.manager import UpdateManager
 logger = logging.getLogger(__name__)
 
 
-def _terminate_orphaned_pid(pid: int) -> bool:
-    """Terminate an orphaned ephemeral_worker PID recorded in recovery_journal.json."""
+def _terminate_orphaned_pid(
+    pid: int,
+    *,
+    expected_start_time: float | None = None,
+) -> bool:
+    """Terminate an orphaned ephemeral_worker PID recorded in recovery_journal.json after verifying identity."""
     if pid <= 0 or pid == os.getpid():
         return False
+    if not is_pid_alive(pid, expected_start_time=expected_start_time):
+        return False
+    cmdline = read_process_cmdline(pid)
+    if cmdline:
+        joined = " ".join(cmdline).lower()
+        # Only signal if cmdline looks like a chassis worker / python / engine process when start_time is absent
+        if expected_start_time is None and not any(
+            tok in joined for tok in ("_worker", "chassis", "llama", "basalt", "strata", "ninfer", "vllm", "tabby", "python")
+        ):
+            return False
     if os.name == "posix":
         # Verify process ownership on Linux before signalling to avoid cross-UID PID reuse hazards.
         proc_dir = Path(f"/proc/{pid}")
@@ -351,6 +367,10 @@ class DaemonState:
         )
 
     async def _on_router_event(self, event: RouterEvent) -> None:
+        # If boot recovery left paused slots dirty because llama-swap wasn't listening yet, replay now
+        if self.recovery.load().paused_slots and not self.lease_manager.list_leases():
+            with contextlib.suppress(Exception):
+                await self.recovery.replay(router_resumer=self._resume_journal_slots)
         await self.stream_hub.broadcast(
             {
                 "type": "router_event",
@@ -360,12 +380,24 @@ class DaemonState:
             }
         )
 
-    def lookup_plugin_token(self, presented_token: str) -> set[str] | None:
-        """Constant-time plugin Bearer token lookup via hmac.compare_digest."""
-        matched: set[str] | None = None
+    async def _resume_journal_slots(self, slots: list[str]) -> None:
+        if "*" in slots:
+            await self.router_client.resume_all()
+        else:
+            for slot_id in slots:
+                await self.router_client.resume_slot(slot_id)
+
+    def lookup_plugin_token(self, presented_token: str) -> tuple[str, set[str]] | set[str] | None:
+        """Constant-time plugin Bearer token lookup returning `(actor, scopes)` via hmac.compare_digest."""
+        token_to_id = {
+            loaded.token: loaded.manifest.id for loaded in self.plugin_manager.list_plugins()
+        }
+        matched: tuple[str, set[str]] | None = None
         for registered_token, scopes in list(self.plugin_tokens.items()):
             if hmac.compare_digest(presented_token, registered_token):
-                matched = scopes
+                pid = token_to_id.get(registered_token)
+                actor = f"plugin:{pid}" if pid else "plugin"
+                matched = (actor, scopes)
         return matched
 
     async def _on_router_idle(self) -> None:
@@ -417,18 +449,17 @@ class DaemonState:
         # 2. Ensure sibling llama-swap is up (if configured) before replaying paused-slot recovery
         if start_router_sse and settings.auto_start_router:
             try:
-                await asyncio.to_thread(self.router_service.ensure_running)
+                proc_info = await asyncio.to_thread(self.router_service.ensure_running)
+                if proc_info is not None and proc_info.running and self.recovery.load().paused_slots:
+                    # Wait briefly for newly started llama-swap to bind its HTTP socket before replaying
+                    for _ in range(30):
+                        if await self.router_client.health():
+                            break
+                        await asyncio.sleep(0.1)
             except Exception:
                 logger.warning("Auto-start of sibling llama-swap failed", exc_info=True)
 
         # 3. Replay recovery_journal.json idempotently BEFORE serving API traffic
-        async def _resume_slots(slots: list[str]) -> None:
-            if "*" in slots:
-                await self.router_client.resume_all()
-            else:
-                for slot_id in slots:
-                    await self.router_client.resume_slot(slot_id)
-
         async def _restore_auth(backup_path: Path) -> None:
             if str(backup_path) == AUTH_NOT_EXISTED_SENTINEL:
                 self.workspace.auth_yaml.unlink(missing_ok=True)
@@ -436,13 +467,19 @@ class DaemonState:
                 self.secrets.restore_auth_yaml(backup_path)
 
         async def _restore_power(pci_bus_id: str, watts: int) -> None:
-            if self.power_controller.enabled:
-                await self.power_controller.set_power_limit(self.hardware, pci_bus_id, watts)
+            if not self.power_controller.enabled:
+                raise RuntimeError(
+                    f"Power controller disabled; cannot restore baseline {watts}W on {pci_bus_id}"
+                )
+            await self.power_controller.set_power_limit(self.hardware, pci_bus_id, watts)
 
         async def _clean_orphaned_lease(lease: LeaseRecord) -> None:
             killed = False
             if lease.worker_pid:
-                killed = _terminate_orphaned_pid(lease.worker_pid)
+                killed = _terminate_orphaned_pid(
+                    lease.worker_pid,
+                    expected_start_time=lease.worker_start_time,
+                )
             await self.audit_repo.record(
                 category="lease",
                 actor="daemon",
@@ -453,7 +490,7 @@ class DaemonState:
 
         self.boot_recovery_report = await self.recovery.replay(
             power_restorer=_restore_power,
-            router_resumer=_resume_slots,
+            router_resumer=self._resume_journal_slots,
             auth_restorer=_restore_auth,
             lease_cleaner=_clean_orphaned_lease,
         )
