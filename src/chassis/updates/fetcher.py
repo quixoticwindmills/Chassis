@@ -128,6 +128,31 @@ async def fetch_github_release(
         resp.raise_for_status()
         data = resp.json()
 
+        raw_assets = [a for a in data.get("assets", []) if isinstance(a, dict)]
+        # ggml-org/llama.cpp v1.x stable releases publish a `nightly-tag.txt` pointer
+        # whose referenced tag holds the prebuilt CUDA/CPU binary archives.
+        if (
+            tag is None
+            and len(raw_assets) == 1
+            and str(raw_assets[0].get("name") or "").lower() == "nightly-tag.txt"
+            and raw_assets[0].get("browser_download_url")
+        ):
+            try:
+                ptr_resp = await client.get(str(raw_assets[0]["browser_download_url"]), follow_redirects=True)
+                ptr_resp.raise_for_status()
+                nightly_tag = ptr_resp.text.strip().splitlines()[0].strip()
+                if nightly_tag:
+                    n_resp = await client.get(
+                        f"{api_base_url.rstrip('/')}/repos/{resolved_repo}/releases/tags/{nightly_tag}"
+                    )
+                    if n_resp.status_code == 200:
+                        n_data = n_resp.json()
+                        n_assets = [a for a in n_data.get("assets", []) if isinstance(a, dict)]
+                        if n_assets:
+                            raw_assets = n_assets
+            except Exception:
+                pass
+
     return ReleaseInfo(
         component=component,
         repo=resolved_repo,
@@ -140,8 +165,7 @@ async def fetch_github_release(
                 "size": a.get("size"),
                 "digest": a.get("digest"),
             }
-            for a in data.get("assets", [])
-            if isinstance(a, dict)
+            for a in raw_assets
         ],
     )
 
@@ -214,9 +238,23 @@ async def stage_candidate_binary(
 
         binary_path = safe_resolve_under(install_dir, binary_relpath, allow_self=False)
         if not binary_path.is_file():
-            raise FileNotFoundError(
-                f"Expected binary {binary_relpath!r} not found after staging into {install_dir}"
-            )
+            # Archives like llama.cpp / llamAmpere often nest binaries under a top-level folder
+            # (e.g. `llama-b13735/llama-server` or `build/bin/llama-server`). Locate safely under install_dir.
+            target_name = Path(binary_relpath).name
+            found_nested: Path | None = None
+            for candidate in sorted(install_dir.rglob(target_name)):
+                if candidate.is_file():
+                    resolved_cand = safe_resolve_under(
+                        install_dir, candidate.relative_to(install_dir).as_posix(), allow_self=False
+                    )
+                    found_nested = resolved_cand
+                    break
+            if found_nested is None:
+                raise FileNotFoundError(
+                    f"Expected binary {binary_relpath!r} not found after staging into {install_dir}"
+                )
+            binary_path = found_nested
+            binary_relpath = found_nested.relative_to(install_dir.resolve()).as_posix()
         if os.name == "posix":
             binary_path.chmod(binary_path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 

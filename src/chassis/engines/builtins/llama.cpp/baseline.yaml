@@ -27,8 +27,20 @@ provisioning:
   strategies:
     - method: "github_release"
       asset_patterns:
-        linux-cuda: "*ubuntu*cuda*.tar.gz"
-        windows-cuda: "*win-cuda*.zip"
+        linux-cuda13-amd64: "llama-*-bin-ubuntu-cuda-13.*-x64.tar.gz"
+        linux-cuda13-arm64: "llama-*-bin-ubuntu-cuda-13.*-arm64.tar.gz"
+        linux-cuda12-amd64: "llama-*-bin-ubuntu-cuda-12.*-x64.tar.gz"
+        linux-cuda-amd64: "llama-*-bin-ubuntu-cuda-*-x64.tar.gz"
+        linux-cuda: "llama-*-bin-ubuntu-cuda-*-x64.tar.gz"
+        linux-amd64: "llama-*-bin-ubuntu-x64.tar.gz"
+        linux-arm64: "llama-*-bin-ubuntu-arm64.tar.gz"
+        windows-cuda13-amd64: "llama-*-bin-win-cuda-13.*-x64.zip"
+        windows-cuda13-arm64: "llama-*-bin-win-cuda-13.*-arm64.zip"
+        windows-cuda12-amd64: "llama-*-bin-win-cuda-12.*-x64.zip"
+        windows-cuda-amd64: "llama-*-bin-win-cuda-*-x64.zip"
+        windows-cuda: "llama-*-bin-win-cuda-*-x64.zip"
+        windows-amd64: "llama-*-bin-win-cpu-x64.zip"
+        windows-arm64: "llama-*-bin-win-cpu-arm64.zip"
     - method: "git_cmake"
       cmake_target: "llama-server"
       cmake_args: ["-DGGML_CUDA=ON", "-DLLAMA_BUILD_SERVER=ON"]
@@ -90,6 +102,8 @@ launch:
   override_map:
     n_cpu_moe: { flag: "--n-cpu-moe", type: "int", when: "offload == 'moe_ram_offload'" }
     override_tensor: { flag: "-ot", mode: "repeat", when: "offload == 'moe_ram_offload'" }
+    no_chat_input_special: { flag_true: ["--no-chat-input-special"], flag_false: ["--chat-input-special"] }
+    no_webui: { flag_true: ["--no-webui"], flag_false: ["--webui"] }
   p2p_disabled:
     env:
       NCCL_P2P_DISABLE: "1"

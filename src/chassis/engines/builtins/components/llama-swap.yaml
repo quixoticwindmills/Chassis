@@ -18,6 +18,7 @@ provisioning:
     - method: "github_release"
       asset_patterns:
         linux-amd64: "*linux*amd64*.tar.gz"
+        linux-arm64: "*linux*arm64*.tar.gz"
         windows-amd64: "*windows*amd64*.zip"
     - method: "git_go"
 

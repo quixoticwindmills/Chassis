@@ -99,7 +99,19 @@ def _platform_key_candidates(hw: HardwareProfile | None) -> list[str]:
     has_gpu = bool(hw and hw.gpus)
     keys: list[str] = []
     if has_gpu:
-        keys.append(f"{os_key}-cuda")
+        cuda_ver = str(getattr(hw, "cuda_version", "") or "").strip()
+        cuda_major = cuda_ver.split(".", 1)[0] if cuda_ver else ""
+        if cuda_major == "13":
+            keys.extend([
+                f"{os_key}-cuda13-{arch_key}",
+                f"{os_key}-cuda13",
+            ])
+        keys.extend([
+            f"{os_key}-cuda12-{arch_key}",
+            f"{os_key}-cuda12",
+            f"{os_key}-cuda-{arch_key}",
+            f"{os_key}-cuda",
+        ])
     keys.append(f"{os_key}-{arch_key}")
     keys.append(os_key)
     return keys
@@ -162,6 +174,7 @@ async def _resolve_release_asset_sha256(
             and (
                 a["name"].lower() == f"{asset_name.lower()}.sha256"
                 or a["name"].lower() in {"checksums.txt", "sha256sums", "sha256sums.txt"}
+                or a["name"].lower().endswith("checksums.txt")
                 or ("sha256" in a["name"].lower() and a["name"].lower().endswith((".txt", ".sha256")))
             )
         ),

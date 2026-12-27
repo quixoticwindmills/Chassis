@@ -5,7 +5,7 @@ tier: "specialized"
 default_on_match: true
 priority: 80
 display_name: "llamAmpere"
-description: "Ampere sm_86 tuned llama.cpp fork (SJ-KVaRN, DFlash-2/MTP, MoE cache-prior)"
+description: "Ampere sm_86 tuned llama.cpp fork (SJ-KVaRN, DFlash-2/MTP, tree speculation, Dynamic Tiered KV, MoE cache-prior)"
 
 hardware:
   allow_cpu_only: false
@@ -14,6 +14,12 @@ hardware:
 provisioning:
   repo: "JakeATX/llamAmpere"
   strategies:
+    - method: "github_release"
+      asset_patterns:
+        linux-cuda-amd64: "llamampere-*-linux-x86_64-cuda12-server.tar"
+        linux-cuda: "llamampere-*-linux-x86_64-cuda12-server.tar"
+        windows-cuda-amd64: "llamampere-*-windows-x86_64-cuda12-server.zip"
+        windows-cuda: "llamampere-*-windows-x86_64-cuda12-server.zip"
     - method: "git_cmake"
       cmake_target: "llama-server"
       cuda_arch_override: "86"
@@ -44,6 +50,14 @@ launch:
     moe_cache_prior_margin_tau: { flag: "--moe-cache-prior-margin-tau" }
     ink_kv44: { env_true: { LLAMA_INK_KV44: "1" }, env_false: { LLAMA_INK_KV44: "0" } }
     kq_mask_packed: { env_true: { LLAMA_KQ_MASK_PACKED: "1" } }
+    ple: { flag: "--ple" }
+    kv_tier: { flag: "--kv-tier" }
+    attn_sparse: { flag: "--attn-sparse" }
+    lsa_map: { flag: "--lsa-map" }
+    spec_tree: { flag_true: ["--spec-tree"] }
+    moe_cache: { flag: "--moe-cache" }
+    cpu_moe: { flag_true: ["--cpu-moe"] }
+    loop_effort_map: { flag: "--loop-effort-map" }
   p2p_disabled:
     args: ["--split-mode", "layer"]
     conflict_flags: ["--split-mode", "-sm"]

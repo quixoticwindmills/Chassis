@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "components": {
+    "llama-swap": {
+      "repo": "mostlygeek/llama-swap",
+      "last_verified_tag": "v286",
+      "verified_at": "2026-12-27",
+      "notes": "Verified v286 (authFile sha256 hashes, capacity pools, profiles, cmdStop wait, linux-amd64/arm64 + windows-amd64, checksums.txt)."
+    },
+    "llama.cpp:baseline": {
+      "repo": "ggml-org/llama.cpp",
+      "last_verified_tag": "v1.2.0",
+      "verified_at": "2026-12-27",
+      "notes": "Verified v1.2.0 (nightly-tag.txt pointer -> b13368+, llama-*-bin-* CUDA 13/12/CPU x64/arm64 patterns excluding cudart-*, --no-chat-input-special, --no-webui)."
+    },
+    "llama.cpp:llamAmpere": {
+      "repo": "JakeATX/llamAmpere",
+      "last_verified_tag": "v0.9.4",
+      "verified_at": "2026-12-27",
+      "notes": "Verified v0.9.4 (prebuilt CUDA 12 .tar/.zip + .sha256 sidecars, --ple, --kv-tier, --attn-sparse, --lsa-map, --spec-tree, --moe-cache, --cpu-moe, --loop-effort-map)."
+    }
+  }
+}
