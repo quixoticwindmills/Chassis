@@ -10,6 +10,11 @@ description: "Ampere sm_80/sm_86 Basalt fork with hybrid KV cache and opt-in NVF
 hardware:
   sm_in: ["8.0", "8.6"]
 
+runtime_prereqs:
+  cuda_min: "12.0"
+  required_libs: ["cublas_12"]
+  required_cpu_simd: ["avx2"]
+
 provisioning:
   repo: "dunkman/Basalt-Ampere"
   strategies:

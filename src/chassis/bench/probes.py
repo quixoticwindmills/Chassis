@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -44,6 +45,7 @@ class MaxContextProbeResult:
     calibrated_capacities_mib: dict[str, int]
     tight_headroom_warning: bool
     steps: list[ProbeStepMeasurement] = field(default_factory=list)
+    concurrency: int = 1
 
 
 @dataclass
@@ -166,8 +168,21 @@ async def run_max_context_probe(
     kv_spill_tolerance_mib: int = 1024,
     decode_cliff_pct: float = 35.0,
     exclusive_gpu_pool: bool = False,
+    dynamic_kv_allocation: bool | None = None,
+    concurrent_fill: Callable[[int], Awaitable[Any]] | None = None,
 ) -> MaxContextProbeResult:
     """Analytically seeded Max-Context & Peak-Memory finder jumping straight to ~85% and refining in 2-3 steps."""
+    if dynamic_kv_allocation is None:
+        try:
+            dynamic_kv_allocation = bool(registry.get_manifest(slot.engine_component).dynamic_kv_allocation) if registry else False
+        except Exception:
+            dynamic_kv_allocation = False
+    probe_concurrency = max(1, int(slot.runtime.parallel)) if dynamic_kv_allocation else 1
+    _orig_evaluator = evaluator
+    async def evaluator(n_ctx: int) -> ProbeStepMeasurement:  # type: ignore[no-redef]
+        if dynamic_kv_allocation and concurrent_fill is not None and probe_concurrency > 1:
+            await asyncio.gather(*(concurrent_fill(n_ctx) for _ in range(probe_concurrency)))
+        return await _orig_evaluator(n_ctx)
     pools = [g.pool for g in slot.placement.gpus]
     pool_ceilings = {g.pool: g.vram_usable_mib for g in hw.gpus if g.pool in pools}
     if pools:
@@ -302,6 +317,7 @@ async def run_max_context_probe(
         calibrated_capacities_mib=calibrated,
         tight_headroom_warning=tight_warn,
         steps=steps,
+        concurrency=probe_concurrency,
     )
 
 

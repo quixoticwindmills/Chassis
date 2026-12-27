@@ -371,3 +371,53 @@ async def test_basalt_ampere_predicate_and_strict_v010_schema(tmp_path: Path) ->
     assert "relaxed_drafting" in shortcuts
     assert "thinking_loop_guard" in shortcuts
     assert "quant:nvfp4" not in shortcuts
+
+
+def test_basalt_and_basalt_ampere_manifest_contract() -> None:
+    registry = build_registry()
+    basalt = registry.get_manifest("strata:basalt")
+    ampere = registry.get_manifest("strata:basalt-ampere")
+    assert basalt.hardware.sm_in == [(12, 0)]
+    assert basalt.runtime_prereqs.cuda_min == (13, 0)
+    assert "cublas_13" in basalt.runtime_prereqs.required_libs
+    assert basalt.memory.kv_default == "int8"
+    assert ampere.extends == "strata:basalt"
+    assert ampere.hardware.sm_in == [(8, 0), (8, 6)]
+    assert ampere.runtime_prereqs.cuda_min == (12, 0)
+    assert ampere.runtime_prereqs.required_libs == ["cublas_12"]
+    assert "cublas_13" not in ampere.runtime_prereqs.required_libs
+    assert ampere.launch.config_file is not None and ampere.launch.config_file.format == "json"
+    # extends inheritance: serving/launch/memory inherited from basalt
+    assert ampere.serving.protocols == basalt.serving.protocols
+    assert ampere.memory.kv_default == basalt.memory.kv_default
+    rule_ids = [r.id for r in basalt.quality_shortcut_rules]
+    assert "tail_skip" in rule_ids and "thinking_loop_guard" in rule_ids
+    assert "nvfp4_intrinsic" not in [r.id for r in ampere.quality_shortcut_rules]
+
+
+def test_dynamic_kv_allocation_manifests() -> None:
+    registry = build_registry()
+    assert registry.get_manifest("exllamav3:tabbyapi").dynamic_kv_allocation is True
+    assert registry.get_manifest("vllm:baseline").dynamic_kv_allocation is True
+    assert registry.get_manifest("llama.cpp:baseline").dynamic_kv_allocation is False
+    assert registry.get("exllamav3:tabbyapi").dynamic_kv_allocation is True
+    assert registry.get("vllm:baseline").dynamic_kv_allocation is True
+
+
+def test_all_builtin_manifests_validate_against_json_schema(tmp_path: Path) -> None:
+    import jsonschema
+
+    from chassis.engines.manifest import load_builtin_raw_manifests, resolve_engine_manifests
+
+    schema = json.loads(Path("docs/engine_manifest.schema.json").read_text(encoding="utf-8"))
+    _, builtin = load_builtin_raw_manifests()
+    assert builtin, "expected built-in manifests"
+    # Raw YAML (pre-extends) must validate: drop `extends` children are still valid
+    # EngineManifest instances (post-resolution) must validate strictly.
+    resolved, _ = resolve_engine_manifests(builtin, {})
+    for _mid, manifest in resolved.items():
+        jsonschema.validate(manifest.model_dump(mode="json"), schema)
+    # The exported schema file must match a fresh export.
+    from chassis.engines.manifest import export_engine_manifest_json_schema
+
+    assert schema == export_engine_manifest_json_schema()

@@ -25,27 +25,24 @@ class BenchmarkRepository:
         config: dict[str, Any],
         slot_id: str | None = None,
         status: str = "queued",
+        os_platform: str | None = None,
+        nvidia_driver_version: str | None = None,
+        cuda_version: str | None = None,
+        wddm_mode: int | None = None,
+        hardware_snapshot: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         now = utc_now_iso()
+        cur = await self.db.conn.execute("PRAGMA table_info(benchmark_runs)")
+        _cols = {r["name"] for r in await cur.fetchall()}
+        await cur.close()
+        _prov = ["os_platform", "nvidia_driver_version", "cuda_version", "wddm_mode", "hardware_snapshot_json"] if "os_platform" in _cols else []
+        _params: list[Any] = [run_id, now, now, status, mode, profile_name, slot_id, artifact_sha256, json.dumps(config), None]
+        if _prov:
+            _params += [os_platform, nvidia_driver_version, cuda_version, None if wddm_mode is None else int(wddm_mode), json.dumps(hardware_snapshot) if hardware_snapshot is not None else None]
         async with self.db.transaction() as conn:
             await conn.execute(
-                """
-                INSERT INTO benchmark_runs (
-                    run_id, created_at, updated_at, status, mode,
-                    profile_name, slot_id, artifact_sha256, config_json, summary_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
-                """,
-                (
-                    run_id,
-                    now,
-                    now,
-                    status,
-                    mode,
-                    profile_name,
-                    slot_id,
-                    artifact_sha256,
-                    json.dumps(config),
-                ),
+                f"INSERT INTO benchmark_runs (run_id, created_at, updated_at, status, mode, profile_name, slot_id, artifact_sha256, config_json, summary_json{''.join(', '+c for c in _prov)}) VALUES ({', '.join('?' * len(_params))})",
+                tuple(_params),
             )
         run = await self.get_run(run_id)
         assert run is not None
@@ -108,35 +105,24 @@ class BenchmarkRepository:
         power_cap_w: float | None = None,
         flags: dict[str, Any] | None = None,
         status: str = "pending",
+        power_caps: dict[str, Any] | None = None,
+        engine_variant: str | None = None,
+        load_mode: str | None = None,
+        speculative: dict[str, Any] | None = None,
+        template_sha256: str | None = None,
+        loras: list[Any] | None = None,
     ) -> None:
+        cur = await self.db.conn.execute("PRAGMA table_info(benchmark_trials)")
+        _cols = {r["name"] for r in await cur.fetchall()}
+        await cur.close()
+        _extra = ["power_caps_json", "engine_variant", "load_mode", "speculative_json", "template_sha256", "loras_json"] if "power_caps_json" in _cols else []
+        _params: list[Any] = [trial_id, run_id, int(seq), status, engine_component, engine_version, offload_strategy, json.dumps(quality_shortcuts), int(n_ctx), int(parallel), int(prompt_fill_tokens), kv_quant_k, kv_quant_v, int(concurrency), power_cap_w, json.dumps(flags or {})]
+        if _extra:
+            _params += [json.dumps(power_caps) if power_caps is not None else None, engine_variant, load_mode, json.dumps(speculative) if speculative is not None else None, template_sha256, json.dumps(loras) if loras is not None else None]
         async with self.db.transaction() as conn:
             await conn.execute(
-                """
-                INSERT INTO benchmark_trials (
-                    trial_id, run_id, seq, status, engine_component, engine_version,
-                    offload_strategy, quality_shortcuts_json, n_ctx, parallel,
-                    prompt_fill_tokens, kv_quant_k, kv_quant_v, concurrency,
-                    power_cap_w, flags_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    trial_id,
-                    run_id,
-                    int(seq),
-                    status,
-                    engine_component,
-                    engine_version,
-                    offload_strategy,
-                    json.dumps(quality_shortcuts),
-                    int(n_ctx),
-                    int(parallel),
-                    int(prompt_fill_tokens),
-                    kv_quant_k,
-                    kv_quant_v,
-                    int(concurrency),
-                    power_cap_w,
-                    json.dumps(flags or {}),
-                ),
+                f"INSERT INTO benchmark_trials (trial_id, run_id, seq, status, engine_component, engine_version, offload_strategy, quality_shortcuts_json, n_ctx, parallel, prompt_fill_tokens, kv_quant_k, kv_quant_v, concurrency, power_cap_w, flags_json{''.join(', '+c for c in _extra)}) VALUES ({', '.join('?' * len(_params))})",
+                tuple(_params),
             )
 
     async def update_trial(self, trial_id: str, **fields: Any) -> None:
@@ -159,6 +145,7 @@ class BenchmarkRepository:
             "error_reason",
             "started_at",
             "finished_at",
+            "power_caps_json", "engine_variant", "load_mode", "speculative_json", "template_sha256", "loras_json",
         }
         updates = {k: v for k, v in fields.items() if k in allowed}
         if not updates:

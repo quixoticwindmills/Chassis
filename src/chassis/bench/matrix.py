@@ -43,6 +43,17 @@ MATRIX_COLUMNS: tuple[str, ...] = (
     "Peak RAM (MiB)",
     "tok/s/W",
     "Sanity Pass",
+    "Power Caps (JSON)",
+    "Engine Variant",
+    "Load Mode",
+    "Speculative (JSON)",
+    "Template SHA256",
+    "LoRAs (JSON)",
+    "CUDA",
+    "WDDM Mode",
+    "OS Platform",
+    "Driver Version",
+    "Hardware Snapshot (JSON)",
 )
 
 # Regexes to scrub accidental local file paths, home dirs, IPv4 addresses, or tokens
@@ -74,7 +85,7 @@ def build_matrix_row(
     trial: dict[str, Any],
     gpu_metrics: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Map one benchmark trial + per-GPU metrics to the privacy-scrubbed 23-column Matrix schema."""
+    """Map one benchmark trial + per-GPU metrics to the privacy-scrubbed Matrix schema."""
     if gpu_metrics:
         gpu_names = " + ".join(scrub_text(m["gpu_name"]) for m in gpu_metrics)
         vram_gib = round(sum(int(m["vram_total_mib"]) for m in gpu_metrics) / 1024.0, 1)
@@ -147,6 +158,17 @@ def build_matrix_row(
         "Peak RAM (MiB)": trial.get("host_peak_rss_mib") or 0,
         "tok/s/W": trial.get("toks_per_watt") if trial.get("toks_per_watt") is not None else "",
         "Sanity Pass": sanity_str,
+        "Power Caps (JSON)": scrub_text(trial.get("power_caps_json") or ""),
+        "Engine Variant": scrub_text(trial.get("engine_variant") or ""),
+        "Load Mode": scrub_text(trial.get("load_mode") or ""),
+        "Speculative (JSON)": scrub_text(trial.get("speculative_json") or ""),
+        "Template SHA256": scrub_text(trial.get("template_sha256") or ""),
+        "LoRAs (JSON)": scrub_text(trial.get("loras_json") or ""),
+        "CUDA": scrub_text(trial.get("cuda_version") or ""),
+        "WDDM Mode": trial.get("wddm_mode") if trial.get("wddm_mode") is not None else "",
+        "OS Platform": scrub_text(trial.get("os_platform") or ""),
+        "Driver Version": scrub_text(trial.get("nvidia_driver_version") or ""),
+        "Hardware Snapshot (JSON)": scrub_text(trial.get("hardware_snapshot_json") or ""),
     }
 
 
@@ -160,7 +182,7 @@ async def query_local_matrix_rows(
     """Query completed local SQLite benchmark trials into privacy-scrubbed Matrix rows."""
     cur = await db.conn.execute(
         """
-        SELECT t.*, r.artifact_sha256, r.slot_id
+        SELECT t.*, r.artifact_sha256, r.slot_id, r.os_platform, r.nvidia_driver_version, r.cuda_version, r.wddm_mode, r.hardware_snapshot_json
         FROM benchmark_trials t
         JOIN benchmark_runs r ON t.run_id = r.run_id
         WHERE t.status = 'passed'

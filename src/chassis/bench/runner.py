@@ -639,6 +639,14 @@ class BenchmarkRunner:
         self._cancel_events: dict[str, asyncio.Event] = {}
         self._exclusive_lock = asyncio.Lock()
 
+    def _record_ephemeral(self, worker_id: str, port: int, gpu_uuids: list[str], *, pid: int = 0) -> None:
+        with contextlib.suppress(Exception):
+            self.recovery.record_ephemeral_worker(worker_id, pid=int(pid), port=int(port), gpu_uuids=list(gpu_uuids))
+
+    def _clear_ephemeral(self, worker_id: str) -> None:
+        with contextlib.suppress(Exception):
+            self.recovery.clear_ephemeral_worker(worker_id)
+
     def cancel_run(self, run_id: str) -> bool:
         ev = self._cancel_events.get(run_id)
         if ev is not None:
@@ -733,6 +741,11 @@ class BenchmarkRunner:
                 **({"speed_floor_tps": float(speed_floor_tps)} if speed_floor_tps is not None else {}),
             },
             status="queued",
+            os_platform=getattr(eff_hw, "os_name", None),
+            nvidia_driver_version=getattr(eff_hw, "driver_version", None),
+            cuda_version=getattr(eff_hw, "cuda_version", None),
+            wddm_mode=(1 if any(getattr(g, "driver_model", None) == "wddm" for g in getattr(eff_hw, "gpus", [])) else (0 if getattr(eff_hw, "gpus", None) else None)),
+            hardware_snapshot=eff_hw.model_dump(mode="json") if hasattr(eff_hw, "model_dump") else None,
         )
 
         for seq, (spec, conc) in enumerate(expanded_specs, start=1):
@@ -754,6 +767,12 @@ class BenchmarkRunner:
                 power_cap_w=spec.get("power_cap_w"),
                 flags=spec.get("flags", {}),
                 status="pending",
+                power_caps=spec.get("power_caps") or ({slot.placement.gpus[0].pci_bus_id: int(spec["power_cap_w"])} if spec.get("power_cap_w") and slot.placement.gpus else None),
+                engine_variant=getattr(getattr(adapter, "manifest", None), "variant", None) if adapter else None,
+                load_mode=spec.get("load_mode"),
+                speculative=spec.get("speculative"),
+                template_sha256=spec.get("template_sha256"),
+                loras=spec.get("loras"),
             )
         return run_id
 
@@ -856,9 +875,20 @@ class BenchmarkRunner:
                         worker_stop = asyncio.Event()
                         pid_box: list[int] = []
 
-                        def _capture_probe_pid(handle: Any, box: list[int] = pid_box) -> None:
-                            box.append(handle.pid)
+                        ephemeral_id = f"{run_id}-{trial_id}"
+                        gpu_uuids = [g.gpu_uuid for g in slot.placement.gpus]
 
+                        def _capture_probe_pid(
+                            handle: Any,
+                            box: list[int] = pid_box,
+                            wid: str = ephemeral_id,
+                            p: int = port,
+                            uuids: list[str] = gpu_uuids,
+                        ) -> None:
+                            box.append(handle.pid)
+                            self._record_ephemeral(wid, p, uuids, pid=handle.pid)
+
+                        self._record_ephemeral(ephemeral_id, port, gpu_uuids)
                         if self.nvml_backend is None:
                             probe_spec = WorkerSpecFile(
                                 slot=trial_slot,
@@ -874,6 +904,8 @@ class BenchmarkRunner:
                                 p: int = port,
                                 stop_ev: asyncio.Event = worker_stop,
                                 box: list[int] = pid_box,
+                                wid: str = ephemeral_id,
+                                uuids: list[str] = gpu_uuids,
                             ) -> None:
                                 async with spawn_ephemeral_worker(
                                     spec_obj,
@@ -882,6 +914,7 @@ class BenchmarkRunner:
                                 ) as proc:
                                     if proc.pid:
                                         box.append(proc.pid)
+                                        self._record_ephemeral(wid, p, uuids, pid=proc.pid)
                                     stop_wait = asyncio.create_task(stop_ev.wait())
                                     proc_wait = asyncio.create_task(proc.wait())
                                     try:
@@ -937,20 +970,45 @@ class BenchmarkRunner:
                             )
                             sampler.start()
                             request_model = adapter.upstream_model_name(trial_slot, artifact) or trial_slot.slot_id
-                            prompt_text, _ = make_cold_prompt(
-                                fill_tokens,
-                                seed=42 + step_seq,
-                                max_n_ctx=n_ctx,
-                                gen_tokens=min(gen_tokens, 64),
+                            probe_concurrency = (
+                                max(1, int(trial_slot.runtime.parallel))
+                                if bool(getattr(adapter, "dynamic_kv_allocation", False))
+                                else 1
                             )
-                            res = await measure_sse_completion(
-                                base_url=f"http://127.0.0.1:{port}",
-                                model=request_model,
-                                prompt=prompt_text,
-                                max_tokens=min(gen_tokens, 64),
-                                estimated_prompt_tokens=fill_tokens,
-                                adapter=adapter,
-                            )
+                            if probe_concurrency > 1:
+                                async def _one_probe_req(req_idx: int) -> Any:
+                                    p_text, _ = make_cold_prompt(
+                                        fill_tokens,
+                                        seed=42 + step_seq * 100 + req_idx,
+                                        max_n_ctx=n_ctx,
+                                        gen_tokens=min(gen_tokens, 64),
+                                    )
+                                    return await measure_sse_completion(
+                                        base_url=f"http://127.0.0.1:{port}",
+                                        model=request_model,
+                                        prompt=p_text,
+                                        max_tokens=min(gen_tokens, 64),
+                                        estimated_prompt_tokens=fill_tokens,
+                                        adapter=adapter,
+                                    )
+
+                                results = await asyncio.gather(*(_one_probe_req(i) for i in range(probe_concurrency)))
+                                res = results[0]
+                            else:
+                                prompt_text, _ = make_cold_prompt(
+                                    fill_tokens,
+                                    seed=42 + step_seq,
+                                    max_n_ctx=n_ctx,
+                                    gen_tokens=min(gen_tokens, 64),
+                                )
+                                res = await measure_sse_completion(
+                                    base_url=f"http://127.0.0.1:{port}",
+                                    model=request_model,
+                                    prompt=prompt_text,
+                                    max_tokens=min(gen_tokens, 64),
+                                    estimated_prompt_tokens=fill_tokens,
+                                    adapter=adapter,
+                                )
                             await sampler.sample_once()
                             await sampler.stop()
                             post_rss = max(startup_rss, sampler.peak_rss_mib)
@@ -1013,6 +1071,7 @@ class BenchmarkRunner:
                             worker_stop.set()
                             with contextlib.suppress(Exception):
                                 await asyncio.wait_for(worker_task, timeout=20.0)
+                            self._clear_ephemeral(f"{run_id}-{trial_id}")
 
                     exclusive_gpu_pool = bool(
                         getattr(getattr(getattr(adapter, "manifest", None), "serving", None), "exclusive_gpu_pool_default", False)
@@ -1025,6 +1084,7 @@ class BenchmarkRunner:
                         config_store=self.config_store,
                         registry=self.registry,
                         exclusive_gpu_pool=exclusive_gpu_pool,
+                        dynamic_kv_allocation=getattr(adapter, 'dynamic_kv_allocation', False),
                     )
                     summary = {
                         "mode": "probe",
@@ -1123,9 +1183,20 @@ class BenchmarkRunner:
                     worker_stop = asyncio.Event()
                     pid_box: list[int] = []
 
-                    def _capture_pid(handle: Any, box: list[int] = pid_box) -> None:
-                        box.append(handle.pid)
+                    ephemeral_id = f"{run_id}-{trial_id}"
+                    gpu_uuids = [g.gpu_uuid for g in slot.placement.gpus]
 
+                    def _capture_pid(
+                        handle: Any,
+                        box: list[int] = pid_box,
+                        wid: str = ephemeral_id,
+                        p: int = port,
+                        uuids: list[str] = gpu_uuids,
+                    ) -> None:
+                        box.append(handle.pid)
+                        self._record_ephemeral(wid, p, uuids, pid=handle.pid)
+
+                    self._record_ephemeral(ephemeral_id, port, gpu_uuids)
                     if self.nvml_backend is None:
                         trial_spec = WorkerSpecFile(
                             slot=trial_slot,
@@ -1141,6 +1212,8 @@ class BenchmarkRunner:
                             p: int = port,
                             stop_ev: asyncio.Event = worker_stop,
                             box: list[int] = pid_box,
+                            wid: str = ephemeral_id,
+                            uuids: list[str] = gpu_uuids,
                         ) -> None:
                             async with spawn_ephemeral_worker(
                                 spec_obj,
@@ -1149,6 +1222,7 @@ class BenchmarkRunner:
                             ) as proc:
                                 if proc.pid:
                                     box.append(proc.pid)
+                                    self._record_ephemeral(wid, p, uuids, pid=proc.pid)
                                 stop_wait = asyncio.create_task(stop_ev.wait())
                                 proc_wait = asyncio.create_task(proc.wait())
                                 try:
@@ -1415,6 +1489,7 @@ class BenchmarkRunner:
                         worker_stop.set()
                         with contextlib.suppress(Exception):
                             await asyncio.wait_for(worker_task, timeout=20.0)
+                        self._clear_ephemeral(f"{run_id}-{trial_id}")
 
                 final_status = "completed" if completed_count > 0 or failed_count == 0 else "failed"
                 calibrated_caps: dict[str, int] = {}

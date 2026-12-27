@@ -82,11 +82,15 @@ class RouterClient:
         *,
         api_key: str | None = None,
         api_key_provider: Callable[[], str | None] | None = None,
+        admin_token: str | None = None,
+        admin_token_provider: Callable[[], str | None] | None = None,
         timeout_s: float = 10.0,
     ) -> None:
         self.base_url = _normalize_router_base_url(base_url)
         self.api_key = api_key
         self.api_key_provider = api_key_provider
+        self.admin_token = admin_token
+        self.admin_token_provider = admin_token_provider
         self.timeout_s = timeout_s
         self.state = RouterLiveState()
         self._stop_event = asyncio.Event()
@@ -95,6 +99,12 @@ class RouterClient:
         self._on_idle: IdleCallback | None = None
 
     def _current_api_key(self) -> str | None:
+        if self.admin_token_provider is not None:
+            key = self.admin_token_provider()
+            if key:
+                return key
+        if self.admin_token:
+            return self.admin_token
         if self.api_key_provider is not None:
             key = self.api_key_provider()
             if key:

@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+import hmac as _hmac
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
 from chassis.core.models import (
@@ -154,6 +155,25 @@ class CompanionAttachRequest(BaseModel):
     hf_repo: str | None = None
     variant_ids: list[str] = []
     set_as_default_mmproj: bool = True
+
+
+class AuthSessionRequest(BaseModel):
+    token: str | None = None
+
+
+@router.post("/auth/session")
+async def create_auth_session(request: Request, body: AuthSessionRequest | None = None) -> JSONResponse:
+    state = request.app.state.chassis
+    expected = state.secrets.get_daemon_token()
+    candidate = (body.token if body else None) or ""
+    if not candidate:
+        auth = request.headers.get("authorization", "")
+        candidate = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+    if not expected or not _hmac.compare_digest(candidate, expected):
+        raise HTTPException(status_code=401, detail="Invalid CHASSIS_DAEMON_TOKEN")
+    resp = JSONResponse({"authenticated": True})
+    resp.set_cookie("chassis_session", expected, httponly=True, samesite="strict", path="/")
+    return resp
 
 
 @router.get("/settings", dependencies=[Depends(require_admin)])

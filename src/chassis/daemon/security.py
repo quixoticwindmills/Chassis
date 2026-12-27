@@ -243,6 +243,17 @@ class ControlPlaneSecurityMiddleware:
                     scope["chassis_ws_subprotocol"] = proto
                     break
 
+        path = str(scope.get("path", ""))
+        daemon_token = self.secrets_store.get_secret("CHASSIS_DAEMON_TOKEN")
+        cookie_token = ""
+        for part in _header_value(scope, b"cookie").split(";"):
+            if "=" in part and part.strip().startswith("chassis_session="):
+                cookie_token = part.strip().split("=", 1)[1].strip()
+                break
+        has_valid_session_cookie = bool(
+            daemon_token and cookie_token and hmac.compare_digest(cookie_token, daemon_token)
+        )
+
         if bearer_token is not None:
             admin_token = self.secrets_store.get_secret("CHASSIS_ADMIN_TOKEN")
             if admin_token and hmac.compare_digest(bearer_token, admin_token):
@@ -259,17 +270,29 @@ class ControlPlaneSecurityMiddleware:
                 scope["chassis_auth_actor"] = plugin_actor
                 scope["chassis_auth_scopes"] = plugin_scopes
                 scope["state"]["chassis_auth_scopes"] = plugin_scopes
+            elif (
+                daemon_token
+                and (settings.bind_mode != "localhost" or settings.require_local_auth)
+                and hmac.compare_digest(bearer_token, daemon_token)
+            ):
+                scope["chassis_auth_actor"] = "daemon_token"
+                scope["chassis_auth_scopes"] = None
+                scope["state"]["chassis_auth_scopes"] = None
             else:
                 await self._reject(scope, receive, send, 401, "Invalid Bearer token")
                 return
         elif not (is_loopback_peer and hostname in _LOCAL_HOSTS):
-            path = str(scope.get("path", ""))
             allow_public_spa = (
                 settings.lan_enabled
                 and not self._is_tailscale_host(hostname, settings)
                 and scope["type"] == "http"
                 and method in {"GET", "HEAD"}
                 and is_lan_spa_asset(path)
+            )
+            allow_session_exchange = (
+                scope["type"] == "http"
+                and method == "POST"
+                and path == "/api/v1/auth/session"
             )
             # Tailscale-User-Login is ONLY trusted when delivered from a local loopback Tailscale Serve proxy
             # matching the configured tailnet hostname!
@@ -279,6 +302,13 @@ class ControlPlaneSecurityMiddleware:
                 and is_loopback_peer
             ):
                 scope["chassis_auth_actor"] = f"tailscale:{ts_user}"
+            elif has_valid_session_cookie:
+                scope["chassis_auth_actor"] = "daemon_token"
+                scope["chassis_auth_scopes"] = None
+                scope["state"]["chassis_auth_scopes"] = None
+            elif allow_session_exchange:
+                # /api/v1/auth/session validates CHASSIS_DAEMON_TOKEN itself
+                scope["chassis_auth_actor"] = "session_exchange"
             elif allow_public_spa:
                 # Allow only strict static Web SPA bundle assets on allowed LAN hosts so the UI can prompt for Bearer auth
                 scope["chassis_auth_actor"] = "anonymous_spa"
@@ -286,6 +316,23 @@ class ControlPlaneSecurityMiddleware:
                 scope["state"]["chassis_auth_scopes"] = frozenset()
             else:
                 await self._reject(scope, receive, send, 401, "Authentication required for remote access")
+                return
+
+        # 4. Option B daemon auth
+        if (
+            method in _MUTATING_METHODS
+            and path.startswith("/api/v1/")
+            and path != "/api/v1/auth/session"
+            and (settings.bind_mode != "localhost" or settings.require_local_auth)
+        ):
+            actor = str(scope.get("chassis_auth_actor", ""))
+            ok = (
+                actor in {"admin_token", "daemon_token"}
+                or actor.startswith(("plugin", "tailscale:"))
+                or has_valid_session_cookie
+            )
+            if not ok:
+                await self._reject(scope, receive, send, 401, "CHASSIS_DAEMON_TOKEN required")
                 return
 
         await self.app(scope, receive, send)

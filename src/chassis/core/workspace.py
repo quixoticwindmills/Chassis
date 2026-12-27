@@ -152,6 +152,10 @@ class Workspace:
     def runtime_dir(self) -> Path:
         return self.data_dir / "r"
 
+    @property
+    def run_dir(self) -> Path:
+        return self.data_dir / "run"
+
     def all_directories(self) -> list[Path]:
         return [
             self.root,
@@ -174,6 +178,7 @@ class Workspace:
             self.prompt_cache_dir,
             self.logs_dir,
             self.runtime_dir,
+            self.run_dir,
         ]
 
     def ensure_layout(self) -> None:

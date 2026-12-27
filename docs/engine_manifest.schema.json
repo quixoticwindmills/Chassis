@@ -3,12 +3,17 @@
     "CompanionRuleSpec": {
       "additionalProperties": false,
       "properties": {
-        "formats": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Formats",
-          "type": "array"
+        "capability": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Capability"
         },
         "flag": {
           "anyOf": [
@@ -22,6 +27,13 @@
           "default": null,
           "title": "Flag"
         },
+        "formats": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Formats",
+          "type": "array"
+        },
         "when": {
           "anyOf": [
             {
@@ -33,18 +45,6 @@
           ],
           "default": null,
           "title": "When"
-        },
-        "capability": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Capability"
         }
       },
       "title": "CompanionRuleSpec",
@@ -87,11 +87,11 @@
     "DiagnosticsSpec": {
       "additionalProperties": false,
       "properties": {
-        "help_args": {
+        "doctor_commands": {
           "items": {
-            "type": "string"
+            "$ref": "#/$defs/DoctorCommandSpec"
           },
-          "title": "Help Args",
+          "title": "Doctor Commands",
           "type": "array"
         },
         "fallback_help_args": {
@@ -101,18 +101,18 @@
           "title": "Fallback Help Args",
           "type": "array"
         },
+        "help_args": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Help Args",
+          "type": "array"
+        },
         "required_help_flags": {
           "items": {
             "type": "string"
           },
           "title": "Required Help Flags",
-          "type": "array"
-        },
-        "doctor_commands": {
-          "items": {
-            "$ref": "#/$defs/DoctorCommandSpec"
-          },
-          "title": "Doctor Commands",
           "type": "array"
         },
         "timings_paths": {
@@ -132,16 +132,16 @@
     "DoctorCommandSpec": {
       "additionalProperties": false,
       "properties": {
-        "name": {
-          "title": "Name",
-          "type": "string"
-        },
         "args": {
           "items": {
             "type": "string"
           },
           "title": "Args",
           "type": "array"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
         },
         "timeout_s": {
           "default": 15,
@@ -167,18 +167,6 @@
           "title": "Args",
           "type": "array"
         },
-        "when": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "When"
-        },
         "flag": {
           "anyOf": [
             {
@@ -190,6 +178,18 @@
           ],
           "default": null,
           "title": "Flag"
+        },
+        "item": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Item"
         },
         "mode": {
           "anyOf": [
@@ -208,7 +208,7 @@
           "default": null,
           "title": "Mode"
         },
-        "item": {
+        "when": {
           "anyOf": [
             {
               "type": "string"
@@ -218,7 +218,7 @@
             }
           ],
           "default": null,
-          "title": "Item"
+          "title": "When"
         }
       },
       "title": "FlagMapRule",
@@ -227,12 +227,32 @@
     "FormatAcceptSpec": {
       "additionalProperties": false,
       "properties": {
+        "companions": {
+          "additionalProperties": {
+            "$ref": "#/$defs/CompanionRuleSpec"
+          },
+          "title": "Companions",
+          "type": "object"
+        },
+        "detect": {
+          "$ref": "#/$defs/FormatDetectSpec"
+        },
         "format": {
           "title": "Format",
           "type": "string"
         },
-        "detect": {
-          "$ref": "#/$defs/FormatDetectSpec"
+        "min_sm_by_quant": {
+          "additionalProperties": {
+            "examples": [
+              "8.6",
+              "12.0",
+              "13.0"
+            ],
+            "pattern": "^\\d+(\\.\\d+)?$",
+            "type": "string"
+          },
+          "title": "Min Sm By Quant",
+          "type": "object"
         },
         "quants_allow": {
           "anyOf": [
@@ -255,26 +275,6 @@
           },
           "title": "Quants Deny",
           "type": "array"
-        },
-        "min_sm_by_quant": {
-          "additionalProperties": {
-            "examples": [
-              "8.6",
-              "12.0",
-              "13.0"
-            ],
-            "pattern": "^\\d+(\\.\\d+)?$",
-            "type": "string"
-          },
-          "title": "Min Sm By Quant",
-          "type": "object"
-        },
-        "companions": {
-          "additionalProperties": {
-            "$ref": "#/$defs/CompanionRuleSpec"
-          },
-          "title": "Companions",
-          "type": "object"
         }
       },
       "required": [
@@ -286,18 +286,18 @@
     "FormatDetectSpec": {
       "additionalProperties": false,
       "properties": {
-        "extensions": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Extensions",
-          "type": "array"
-        },
         "dir_markers": {
           "items": {
             "type": "string"
           },
           "title": "Dir Markers",
+          "type": "array"
+        },
+        "extensions": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Extensions",
           "type": "array"
         }
       },
@@ -307,12 +307,10 @@
     "HardwarePredicate": {
       "additionalProperties": false,
       "properties": {
-        "os": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Os",
-          "type": "array"
+        "allow_cpu_only": {
+          "default": false,
+          "title": "Allow Cpu Only",
+          "type": "boolean"
         },
         "gpu_vendor": {
           "default": "nvidia",
@@ -323,28 +321,12 @@
           "title": "Gpu Vendor",
           "type": "string"
         },
-        "allow_cpu_only": {
-          "default": false,
-          "title": "Allow Cpu Only",
-          "type": "boolean"
-        },
-        "sm_min": {
-          "anyOf": [
-            {
-              "examples": [
-                "8.6",
-                "12.0",
-                "13.0"
-              ],
-              "pattern": "^\\d+(\\.\\d+)?$",
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Sm Min"
+        "os": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Os",
+          "type": "array"
         },
         "sm_in": {
           "anyOf": [
@@ -366,6 +348,24 @@
           ],
           "default": null,
           "title": "Sm In"
+        },
+        "sm_min": {
+          "anyOf": [
+            {
+              "examples": [
+                "8.6",
+                "12.0",
+                "13.0"
+              ],
+              "pattern": "^\\d+(\\.\\d+)?$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Sm Min"
         }
       },
       "title": "HardwarePredicate",
@@ -374,15 +374,23 @@
     "LaunchPipelineSpec": {
       "additionalProperties": false,
       "properties": {
-        "runtime": {
-          "default": "binary",
-          "enum": [
-            "binary",
-            "python_module",
-            "python_script"
+        "base_args": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Base Args",
+          "type": "array"
+        },
+        "config_file": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ConfigFileSpec"
+            },
+            {
+              "type": "null"
+            }
           ],
-          "title": "Runtime",
-          "type": "string"
+          "default": null
         },
         "entrypoint_module": {
           "anyOf": [
@@ -396,35 +404,12 @@
           "default": null,
           "title": "Entrypoint Module"
         },
-        "script_relpath": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Script Relpath"
-        },
-        "config_file": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ConfigFileSpec"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "base_args": {
-          "items": {
+        "env": {
+          "additionalProperties": {
             "type": "string"
           },
-          "title": "Base Args",
-          "type": "array"
+          "title": "Env",
+          "type": "object"
         },
         "flag_map": {
           "additionalProperties": {
@@ -443,24 +428,6 @@
           "title": "Flag Map",
           "type": "object"
         },
-        "sampler_flags": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "title": "Sampler Flags",
-          "type": "object"
-        },
-        "reasoning_map": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ReasoningMapSpec"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
         "override_map": {
           "additionalProperties": {
             "$ref": "#/$defs/OverrideRuleSpec"
@@ -470,23 +437,6 @@
         },
         "p2p_disabled": {
           "$ref": "#/$defs/P2PDisabledSpec"
-        },
-        "env": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "title": "Env",
-          "type": "object"
-        },
-        "sandbox": {
-          "$ref": "#/$defs/SandboxSpec"
-        },
-        "sandbox_env": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "title": "Sandbox Env",
-          "type": "object"
         },
         "python_hook": {
           "anyOf": [
@@ -499,6 +449,56 @@
           ],
           "default": null,
           "title": "Python Hook"
+        },
+        "reasoning_map": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ReasoningMapSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "runtime": {
+          "default": "binary",
+          "enum": [
+            "binary",
+            "python_module",
+            "python_script"
+          ],
+          "title": "Runtime",
+          "type": "string"
+        },
+        "sampler_flags": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Sampler Flags",
+          "type": "object"
+        },
+        "sandbox": {
+          "$ref": "#/$defs/SandboxSpec"
+        },
+        "sandbox_env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Sandbox Env",
+          "type": "object"
+        },
+        "script_relpath": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Script Relpath"
         }
       },
       "title": "LaunchPipelineSpec",
@@ -507,11 +507,6 @@
     "MemorySpec": {
       "additionalProperties": false,
       "properties": {
-        "kv_default": {
-          "default": "q8_0",
-          "title": "Kv Default",
-          "type": "string"
-        },
         "kv_aliases": {
           "additionalProperties": {
             "type": "string"
@@ -526,10 +521,10 @@
           "title": "Kv Bits Per Element",
           "type": "object"
         },
-        "supports_asymmetric_kv": {
-          "default": true,
-          "title": "Supports Asymmetric Kv",
-          "type": "boolean"
+        "kv_default": {
+          "default": "q8_0",
+          "title": "Kv Default",
+          "type": "string"
         },
         "offload_strategies": {
           "items": {
@@ -537,6 +532,11 @@
           },
           "title": "Offload Strategies",
           "type": "array"
+        },
+        "supports_asymmetric_kv": {
+          "default": true,
+          "title": "Supports Asymmetric Kv",
+          "type": "boolean"
         }
       },
       "title": "MemorySpec",
@@ -545,6 +545,51 @@
     "OverrideRuleSpec": {
       "additionalProperties": false,
       "properties": {
+        "auto_value": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Auto Value"
+        },
+        "auto_when_kv_prefix": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Auto When Kv Prefix"
+        },
+        "conflict_flags": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Conflict Flags",
+          "type": "array"
+        },
+        "env_false": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Env False",
+          "type": "object"
+        },
+        "env_true": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Env True",
+          "type": "object"
+        },
         "flag": {
           "anyOf": [
             {
@@ -556,6 +601,30 @@
           ],
           "default": null,
           "title": "Flag"
+        },
+        "flag_false": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Flag False",
+          "type": "array"
+        },
+        "flag_true": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Flag True",
+          "type": "array"
+        },
+        "mode": {
+          "default": "value",
+          "enum": [
+            "value",
+            "spread",
+            "repeat"
+          ],
+          "title": "Mode",
+          "type": "string"
         },
         "type": {
           "anyOf": [
@@ -575,16 +644,6 @@
           "default": null,
           "title": "Type"
         },
-        "mode": {
-          "default": "value",
-          "enum": [
-            "value",
-            "spread",
-            "repeat"
-          ],
-          "title": "Mode",
-          "type": "string"
-        },
         "when": {
           "anyOf": [
             {
@@ -596,65 +655,6 @@
           ],
           "default": null,
           "title": "When"
-        },
-        "conflict_flags": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Conflict Flags",
-          "type": "array"
-        },
-        "flag_true": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Flag True",
-          "type": "array"
-        },
-        "flag_false": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Flag False",
-          "type": "array"
-        },
-        "env_true": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "title": "Env True",
-          "type": "object"
-        },
-        "env_false": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "title": "Env False",
-          "type": "object"
-        },
-        "auto_when_kv_prefix": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Auto When Kv Prefix"
-        },
-        "auto_value": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Auto Value"
         }
       },
       "title": "OverrideRuleSpec",
@@ -663,13 +663,6 @@
     "P2PDisabledSpec": {
       "additionalProperties": false,
       "properties": {
-        "env": {
-          "additionalProperties": {
-            "type": "string"
-          },
-          "title": "Env",
-          "type": "object"
-        },
         "args": {
           "items": {
             "type": "string"
@@ -683,6 +676,13 @@
           },
           "title": "Conflict Flags",
           "type": "array"
+        },
+        "env": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Env",
+          "type": "object"
         }
       },
       "title": "P2PDisabledSpec",
@@ -691,18 +691,6 @@
     "ProvisioningSpec": {
       "additionalProperties": false,
       "properties": {
-        "repo": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Repo"
-        },
         "binary_names": {
           "items": {
             "type": "string"
@@ -716,6 +704,18 @@
           },
           "title": "Binary Relpath",
           "type": "object"
+        },
+        "repo": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Repo"
         },
         "strategies": {
           "items": {
@@ -731,23 +731,19 @@
     "ProvisioningStrategy": {
       "additionalProperties": false,
       "properties": {
-        "method": {
-          "enum": [
-            "github_release",
-            "git_cmake",
-            "git_auto_native",
-            "git_go",
-            "uv_venv"
-          ],
-          "title": "Method",
-          "type": "string"
-        },
         "asset_patterns": {
           "additionalProperties": {
             "type": "string"
           },
           "title": "Asset Patterns",
           "type": "object"
+        },
+        "cmake_args": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Cmake Args",
+          "type": "array"
         },
         "cmake_target": {
           "anyOf": [
@@ -761,13 +757,6 @@
           "default": null,
           "title": "Cmake Target"
         },
-        "cmake_args": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Cmake Args",
-          "type": "array"
-        },
         "cuda_arch_override": {
           "anyOf": [
             {
@@ -779,6 +768,60 @@
           ],
           "default": null,
           "title": "Cuda Arch Override"
+        },
+        "egress_hosts": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Egress Hosts",
+          "type": "array"
+        },
+        "git_source_subdir": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Git Source Subdir"
+        },
+        "method": {
+          "enum": [
+            "github_release",
+            "git_cmake",
+            "git_auto_native",
+            "git_go",
+            "uv_venv"
+          ],
+          "title": "Method",
+          "type": "string"
+        },
+        "packages": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Packages",
+          "type": "array"
+        },
+        "python_version": {
+          "default": "3.12",
+          "title": "Python Version",
+          "type": "string"
+        },
+        "requirements_file": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Requirements File"
         },
         "stage_dir": {
           "anyOf": [
@@ -803,49 +846,6 @@
           ],
           "default": null,
           "title": "Venv Name"
-        },
-        "python_version": {
-          "default": "3.12",
-          "title": "Python Version",
-          "type": "string"
-        },
-        "packages": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Packages",
-          "type": "array"
-        },
-        "git_source_subdir": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Git Source Subdir"
-        },
-        "requirements_file": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Requirements File"
-        },
-        "egress_hosts": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Egress Hosts",
-          "type": "array"
         }
       },
       "required": [
@@ -857,56 +857,14 @@
     "QualityShortcutRule": {
       "additionalProperties": false,
       "properties": {
-        "id": {
-          "title": "Id",
-          "type": "string"
-        },
-        "tag": {
-          "title": "Tag",
-          "type": "string"
-        },
         "always": {
           "default": false,
           "title": "Always",
           "type": "boolean"
         },
-        "when_kv_in": {
-          "items": {
-            "type": "string"
-          },
-          "title": "When Kv In",
-          "type": "array"
-        },
-        "when_override_gt_zero": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "When Override Gt Zero"
-        },
-        "when_override_truthy": {
-          "items": {
-            "type": "string"
-          },
-          "title": "When Override Truthy",
-          "type": "array"
-        },
-        "when_override_present": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "When Override Present"
+        "id": {
+          "title": "Id",
+          "type": "string"
         },
         "or_extra_arg": {
           "anyOf": [
@@ -931,6 +889,48 @@
           ],
           "default": null,
           "title": "Skip If Contains"
+        },
+        "tag": {
+          "title": "Tag",
+          "type": "string"
+        },
+        "when_kv_in": {
+          "items": {
+            "type": "string"
+          },
+          "title": "When Kv In",
+          "type": "array"
+        },
+        "when_override_gt_zero": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "When Override Gt Zero"
+        },
+        "when_override_present": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "When Override Present"
+        },
+        "when_override_truthy": {
+          "items": {
+            "type": "string"
+          },
+          "title": "When Override Truthy",
+          "type": "array"
         }
       },
       "required": [
@@ -943,11 +943,18 @@
     "ReasoningMapSpec": {
       "additionalProperties": false,
       "properties": {
-        "off": {
+        "conflict_flags": {
           "items": {
             "type": "string"
           },
-          "title": "Off",
+          "title": "Conflict Flags",
+          "type": "array"
+        },
+        "high": {
+          "items": {
+            "type": "string"
+          },
+          "title": "High",
           "type": "array"
         },
         "low": {
@@ -964,18 +971,11 @@
           "title": "Medium",
           "type": "array"
         },
-        "high": {
+        "off": {
           "items": {
             "type": "string"
           },
-          "title": "High",
-          "type": "array"
-        },
-        "conflict_flags": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Conflict Flags",
+          "title": "Off",
           "type": "array"
         }
       },
@@ -1003,18 +1003,18 @@
           "default": null,
           "title": "Cuda Min"
         },
-        "required_libs": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Required Libs",
-          "type": "array"
-        },
         "required_cpu_simd": {
           "items": {
             "type": "string"
           },
           "title": "Required Cpu Simd",
+          "type": "array"
+        },
+        "required_libs": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Required Libs",
           "type": "array"
         }
       },
@@ -1045,49 +1045,14 @@
     "ServingSpec": {
       "additionalProperties": false,
       "properties": {
-        "protocols": {
-          "items": {
-            "enum": [
-              "openai",
-              "anthropic"
-            ],
-            "type": "string"
-          },
-          "title": "Protocols",
-          "type": "array"
-        },
         "check_endpoint": {
           "default": "/health",
           "title": "Check Endpoint",
           "type": "string"
         },
-        "startup_timeout_s": {
-          "default": 30,
-          "maximum": 600,
-          "minimum": 5,
-          "title": "Startup Timeout S",
-          "type": "integer"
-        },
         "exclusive_gpu_pool_default": {
           "default": false,
           "title": "Exclusive Gpu Pool Default",
-          "type": "boolean"
-        },
-        "upstream_model_name": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Upstream Model Name"
-        },
-        "requires_integer_cuda_mask": {
-          "default": false,
-          "title": "Requires Integer Cuda Mask",
           "type": "boolean"
         },
         "lora_capability": {
@@ -1111,50 +1076,31 @@
           ],
           "title": "Lora Routing Mode",
           "type": "string"
-        }
-      },
-      "title": "ServingSpec",
-      "type": "object"
-    },
-    "TuningKnobSpec": {
-      "additionalProperties": false,
-      "properties": {
-        "name": {
-          "title": "Name",
-          "type": "string"
         },
-        "tier": {
-          "default": "reasonable",
-          "enum": [
-            "quick",
-            "reasonable",
-            "exhaustive"
-          ],
-          "title": "Tier",
-          "type": "string"
-        },
-        "flag": {
+        "protocols": {
           "items": {
+            "enum": [
+              "openai",
+              "anthropic"
+            ],
             "type": "string"
           },
-          "title": "Flag",
+          "title": "Protocols",
           "type": "array"
         },
-        "flag_true": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Flag True",
-          "type": "array"
+        "requires_integer_cuda_mask": {
+          "default": false,
+          "title": "Requires Integer Cuda Mask",
+          "type": "boolean"
         },
-        "flag_false": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Flag False",
-          "type": "array"
+        "startup_timeout_s": {
+          "default": 30,
+          "maximum": 600,
+          "minimum": 5,
+          "title": "Startup Timeout S",
+          "type": "integer"
         },
-        "override_key": {
+        "upstream_model_name": {
           "anyOf": [
             {
               "type": "string"
@@ -1164,7 +1110,30 @@
             }
           ],
           "default": null,
-          "title": "Override Key"
+          "title": "Upstream Model Name"
+        }
+      },
+      "title": "ServingSpec",
+      "type": "object"
+    },
+    "TuningKnobSpec": {
+      "additionalProperties": false,
+      "properties": {
+        "applies_to": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Applies To"
+        },
+        "default": {
+          "default": null,
+          "title": "Default"
         },
         "env_key": {
           "anyOf": [
@@ -1178,30 +1147,25 @@
           "default": null,
           "title": "Env Key"
         },
-        "applies_to": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Applies To"
-        },
-        "values": {
-          "items": {},
-          "title": "Values",
+        "flag": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Flag",
           "type": "array"
         },
-        "default": {
-          "default": null,
-          "title": "Default"
+        "flag_false": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Flag False",
+          "type": "array"
         },
-        "quality_shortcut_when_not": {
-          "items": {},
-          "title": "Quality Shortcut When Not",
+        "flag_true": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Flag True",
           "type": "array"
         },
         "min_sm": {
@@ -1216,6 +1180,42 @@
           },
           "title": "Min Sm",
           "type": "object"
+        },
+        "name": {
+          "title": "Name",
+          "type": "string"
+        },
+        "override_key": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Override Key"
+        },
+        "quality_shortcut_when_not": {
+          "items": {},
+          "title": "Quality Shortcut When Not",
+          "type": "array"
+        },
+        "tier": {
+          "default": "reasonable",
+          "enum": [
+            "quick",
+            "reasonable",
+            "exhaustive"
+          ],
+          "title": "Tier",
+          "type": "string"
+        },
+        "values": {
+          "items": {},
+          "title": "Values",
+          "type": "array"
         }
       },
       "required": [
@@ -1228,37 +1228,35 @@
   "additionalProperties": false,
   "description": "Complete declarative manifest for an inference engine or fork.",
   "properties": {
-    "schema_version": {
-      "default": 1,
-      "title": "Schema Version",
-      "type": "integer"
+    "accepts": {
+      "items": {
+        "$ref": "#/$defs/FormatAcceptSpec"
+      },
+      "title": "Accepts",
+      "type": "array"
     },
-    "id": {
-      "minLength": 1,
-      "title": "Id",
-      "type": "string"
-    },
-    "display_name": {
-      "default": "",
-      "title": "Display Name",
-      "type": "string"
+    "default_on_match": {
+      "default": false,
+      "title": "Default On Match",
+      "type": "boolean"
     },
     "description": {
       "default": "",
       "title": "Description",
       "type": "string"
     },
-    "hardware": {
-      "$ref": "#/$defs/HardwarePredicate"
-    },
-    "runtime_prereqs": {
-      "$ref": "#/$defs/RuntimePrereqs"
-    },
-    "provisioning": {
-      "$ref": "#/$defs/ProvisioningSpec"
-    },
     "diagnostics": {
       "$ref": "#/$defs/DiagnosticsSpec"
+    },
+    "display_name": {
+      "default": "",
+      "title": "Display Name",
+      "type": "string"
+    },
+    "dynamic_kv_allocation": {
+      "default": false,
+      "title": "Dynamic Kv Allocation",
+      "type": "boolean"
     },
     "extends": {
       "anyOf": [
@@ -1277,10 +1275,45 @@
       "title": "Family",
       "type": "string"
     },
-    "variant": {
-      "default": "",
-      "title": "Variant",
+    "hardware": {
+      "$ref": "#/$defs/HardwarePredicate"
+    },
+    "id": {
+      "minLength": 1,
+      "title": "Id",
       "type": "string"
+    },
+    "launch": {
+      "$ref": "#/$defs/LaunchPipelineSpec"
+    },
+    "memory": {
+      "$ref": "#/$defs/MemorySpec"
+    },
+    "priority": {
+      "default": 50,
+      "title": "Priority",
+      "type": "integer"
+    },
+    "provisioning": {
+      "$ref": "#/$defs/ProvisioningSpec"
+    },
+    "quality_shortcut_rules": {
+      "items": {
+        "$ref": "#/$defs/QualityShortcutRule"
+      },
+      "title": "Quality Shortcut Rules",
+      "type": "array"
+    },
+    "runtime_prereqs": {
+      "$ref": "#/$defs/RuntimePrereqs"
+    },
+    "schema_version": {
+      "default": 1,
+      "title": "Schema Version",
+      "type": "integer"
+    },
+    "serving": {
+      "$ref": "#/$defs/ServingSpec"
     },
     "tier": {
       "default": "specialized",
@@ -1292,45 +1325,17 @@
       "title": "Tier",
       "type": "string"
     },
-    "default_on_match": {
-      "default": false,
-      "title": "Default On Match",
-      "type": "boolean"
-    },
-    "priority": {
-      "default": 50,
-      "title": "Priority",
-      "type": "integer"
-    },
-    "accepts": {
-      "items": {
-        "$ref": "#/$defs/FormatAcceptSpec"
-      },
-      "title": "Accepts",
-      "type": "array"
-    },
-    "serving": {
-      "$ref": "#/$defs/ServingSpec"
-    },
-    "launch": {
-      "$ref": "#/$defs/LaunchPipelineSpec"
-    },
-    "memory": {
-      "$ref": "#/$defs/MemorySpec"
-    },
-    "quality_shortcut_rules": {
-      "items": {
-        "$ref": "#/$defs/QualityShortcutRule"
-      },
-      "title": "Quality Shortcut Rules",
-      "type": "array"
-    },
     "tuning_knobs": {
       "items": {
         "$ref": "#/$defs/TuningKnobSpec"
       },
       "title": "Tuning Knobs",
       "type": "array"
+    },
+    "variant": {
+      "default": "",
+      "title": "Variant",
+      "type": "string"
     }
   },
   "required": [

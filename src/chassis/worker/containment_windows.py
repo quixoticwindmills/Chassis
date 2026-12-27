@@ -33,10 +33,15 @@ THREAD_SUSPEND_RESUME = 0x0002
 _EVENT_SAFE_RE = re.compile(r"[^a-zA-Z0-9_.-]+")
 
 
-def stop_event_name(slot_id: str, port: int) -> str:
-    """Return the canonical Win32 named Event used by `chassis _worker-stop`."""
+def stop_event_name(slot_id: str, port: int, nonce: str | None = None) -> str:
+    """Return the canonical Win32 named Event; append `_8hex_nonce` when supplied."""
     safe_slot = _EVENT_SAFE_RE.sub("_", slot_id.strip()) or "slot"
-    return f"Local\\ChassisWorkerStop_{safe_slot}_{int(port)}"
+    base = f"Local\\ChassisWorkerStop_{safe_slot}_{int(port)}"
+    if nonce:
+        if not re.fullmatch(r"[0-9a-fA-F]{8}", nonce):
+            raise ValueError(f"nonce must be 8 hex chars, got {nonce!r}")
+        return f"{base}_{nonce.lower()}"
+    return base
 
 
 class _Win32Backend:
@@ -337,11 +342,12 @@ def spawn_windows_contained(
     port: int,
     cwd: str | Path | None = None,
     win32_backend: Any | None = None,
+    nonce: str | None = None,
 ) -> WindowsContainmentHandle:
     """Spawn `argv` inside a Windows Job Object paired with its named Win32 stop Event."""
     backend = win32_backend if win32_backend is not None else _Win32Backend()
     job_handle = backend.create_kill_on_close_job()
-    ev_name = stop_event_name(slot_id, port)
+    ev_name = stop_event_name(slot_id, port, nonce)
     event_handle = backend.create_event(ev_name)
     proc: subprocess.Popen[bytes] | None = None
     try:
@@ -397,10 +403,11 @@ def signal_windows_worker_stop(
     port: int,
     *,
     win32_backend: Any | None = None,
+    nonce: str | None = None,
 ) -> bool:
     """Signal the named Win32 Event (`Local\\ChassisWorkerStop_<slot>_<port>`) to stop a worker."""
     backend = win32_backend if win32_backend is not None else _Win32Backend()
-    ev_name = stop_event_name(slot_id, port)
+    ev_name = stop_event_name(slot_id, port, nonce)
     handle = backend.open_event(ev_name)
     try:
         backend.set_event(handle)

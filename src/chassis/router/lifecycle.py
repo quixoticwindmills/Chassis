@@ -8,9 +8,11 @@ from __future__ import annotations
 
 import contextlib
 import os
+import shutil
 import signal
 import subprocess
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -102,9 +104,29 @@ def _build_router_env() -> dict[str, str]:
 class RouterLifecycleManager:
     """Starts, attaches to, and explicitly restarts the decoupled sibling `llama-swap` process."""
 
-    def __init__(self, workspace: Workspace, settings: SettingsConfig | None = None) -> None:
+    def __init__(self, workspace: Workspace, settings: SettingsConfig | None = None, *, task_runner: Callable[[list[str]], Any] | None = None) -> None:
         self.workspace = workspace
         self.settings = settings or SettingsConfig()
+        self.task_runner = task_runner
+
+    def _run_task_cmd(self, argv: list[str]) -> Any:
+        return (self.task_runner or (lambda a: subprocess.run(a, capture_output=True, text=True, check=False)))(argv)
+
+    def try_windows_task(self, binary_path: Path, cfg_path: Path, addr: str) -> bool:
+        """Register/run per-user Task Scheduler task; False on any failure."""
+        try:
+            if shutil.which("schtasks") is None:
+                return False
+            tr = f'"{binary_path.resolve()}" -config "{cfg_path}" -listen "{addr}" -watch-config'
+            created = self._run_task_cmd(
+                ["schtasks", "/Create", "/TN", "ChassisLlamaSwap", "/TR", tr, "/SC", "ONLOGON", "/RL", "LIMITED", "/F"]
+            )
+            if getattr(created, "returncode", 1) != 0:
+                return False
+            ran = self._run_task_cmd(["schtasks", "/Run", "/TN", "ChassisLlamaSwap"])
+            return getattr(ran, "returncode", 1) == 0
+        except Exception:
+            return False
 
     @property
     def pid_file(self) -> Path:
@@ -130,6 +152,30 @@ class RouterLifecycleManager:
     def status(self) -> RouterProcessInfo:
         record = self._read_pid_record()
         if record is None:
+            return RouterProcessInfo(
+                running=False,
+                pid=None,
+                mode="stopped",
+                listen_addr=self.default_listen_addr,
+                config_path=str(self.workspace.llama_swap_yaml),
+            )
+        if record.get("mode") == "windows_task_scheduler":
+            running = False
+            if self.task_runner is not None or shutil.which("schtasks") is not None:
+                q = self._run_task_cmd(["schtasks", "/Query", "/TN", "ChassisLlamaSwap", "/FO", "LIST"])
+                if getattr(q, "returncode", 1) == 0:
+                    stdout = str(getattr(q, "stdout", "") or "")
+                    running = ("Running" in stdout) if ("Status:" in stdout) else True
+            if running:
+                return RouterProcessInfo(
+                    running=True,
+                    pid=None,
+                    mode="windows_task_scheduler",
+                    listen_addr=str(record.get("listen_addr", self.default_listen_addr)),
+                    config_path=str(record.get("config_path", self.workspace.llama_swap_yaml)),
+                    binary_path=record.get("binary_path"),
+                )
+            self.pid_file.unlink(missing_ok=True)
             return RouterProcessInfo(
                 running=False,
                 pid=None,
@@ -182,6 +228,10 @@ class RouterLifecycleManager:
             "-watch-config",
         ]
 
+        if os.name == "nt" and self.try_windows_task(binary_path, cfg_path, addr):
+            atomic_write_json(self.pid_file, {"pid": 0, "start_time": None, "mode": "windows_task_scheduler", "listen_addr": addr, "config_path": str(cfg_path), "binary_path": str(binary_path.resolve()), "started_at": utc_now_iso()})
+            return RouterProcessInfo(running=True, pid=None, mode="windows_task_scheduler", listen_addr=addr, config_path=str(cfg_path), binary_path=str(binary_path.resolve()))
+
         popen_kwargs: dict[str, Any] = {
             "env": _build_router_env(),
             "stdin": subprocess.DEVNULL,
@@ -226,6 +276,11 @@ class RouterLifecycleManager:
     def stop(self, *, grace_s: float = 30.0) -> bool:
         """Explicitly stop the sibling llama-swap service (grace_s exceeds unloadTimeout=25s)."""
         info = self.status()
+        if info.running and info.mode == "windows_task_scheduler":
+            with contextlib.suppress(Exception):
+                self._run_task_cmd(["schtasks", "/End", "/TN", "ChassisLlamaSwap"])
+            self.pid_file.unlink(missing_ok=True)
+            return True
         if not info.running or info.pid is None:
             self.pid_file.unlink(missing_ok=True)
             return False

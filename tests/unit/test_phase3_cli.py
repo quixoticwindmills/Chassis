@@ -1,0 +1,60 @@
+import json
+import subprocess
+from pathlib import Path
+
+from typer.testing import CliRunner
+
+from chassis.cli.main import app
+from chassis.core.workspace import Workspace
+from chassis.daemon.pidfile import read_pidfile, status_dict, write_pidfile
+
+runner = CliRunner()
+
+
+def test_init_workspace_only_idempotent(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    for _ in range(2):
+        res = runner.invoke(app, ["init", "--workspace-only", "--home", str(home), "--json"])
+        assert res.exit_code == 0, res.output
+        assert json.loads(res.output)["has_daemon_token"]
+    assert (home / "config" / "secrets.env").read_text().count("CHASSIS_ROUTER_ADMIN_TOKEN") == 1
+    assert (home / "config" / "auth.yaml").exists()
+
+
+def test_daemon_pidfile_and_status(tmp_path: Path) -> None:
+    proc = subprocess.Popen(["sleep", "30"])
+    try:
+        rec = write_pidfile(Workspace(tmp_path), pid=proc.pid, host="127.0.0.1", port=8420)
+        assert read_pidfile(Workspace(tmp_path)).pid == proc.pid
+        assert rec.process_start_time is not None
+        assert status_dict(Workspace(tmp_path))["running"] is True
+        res = runner.invoke(app, ["daemon", "stop", "--json", "--chassis-home", str(tmp_path)])
+        assert res.exit_code == 0 and json.loads(res.output)["stopped"]
+        assert proc.wait(timeout=5) == -15
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
+def test_slot_role_security_bench(tmp_path: Path) -> None:
+    runner.invoke(app, ["init", "--workspace-only", "--home", str(tmp_path), "--json"])
+    res = runner.invoke(app, ["slot", "create", "s1", "--artifact", "a1", "--json", "--chassis-home", str(tmp_path)])
+    assert res.exit_code == 0, res.output
+    assert (tmp_path / "config" / "slots.d" / "s1.yaml").exists()
+    res = runner.invoke(app, ["role", "set", "chatting", "s1", "--json", "--chassis-home", str(tmp_path)])
+    assert res.exit_code == 0 and json.loads(res.output)["target"] == "s1"
+    res = runner.invoke(app, ["security", "configure", "--sandbox", "on", "--bind", "localhost", "--json", "--chassis-home", str(tmp_path)])
+    assert res.exit_code == 0 and json.loads(res.output)["sandbox"] == "linux_bwrap_offline"
+    res = runner.invoke(app, ["bench", "quick", "--slot", "s1", "--calibrate", "--json", "--chassis-home", str(tmp_path)])
+    assert res.exit_code == 0 and json.loads(res.output)["calibrated"] is True
+
+
+def test_scripts_posix() -> None:
+    root = Path(__file__).parents[2]
+    for name in ("start.sh", "setup.sh"):
+        text = (root / name).read_text()
+        assert text.startswith("#!/bin/sh")
+        assert "pgrep" not in text
+        assert "mapfile" not in text
+    assert (root / "setup.ps1").exists() and (root / "start.ps1").exists()
+    assert "--chassis-home" in (root / "setup.sh").read_text()

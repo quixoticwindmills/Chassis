@@ -340,6 +340,7 @@ class EngineManifest(ComponentManifest):
     memory: MemorySpec = Field(default_factory=MemorySpec)
     quality_shortcut_rules: list[QualityShortcutRule] = Field(default_factory=list)
     tuning_knobs: list[TuningKnobSpec] = Field(default_factory=list)
+    dynamic_kv_allocation: bool = False
 
     @model_validator(mode="after")
     def _derive_family_and_variant(self) -> EngineManifest:

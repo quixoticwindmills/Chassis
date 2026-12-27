@@ -1,5 +1,6 @@
 schema_version: 1
 id: "exllamav3:tabbyapi"
+dynamic_kv_allocation: true
 tier: "specialized"
 default_on_match: false
 priority: 65

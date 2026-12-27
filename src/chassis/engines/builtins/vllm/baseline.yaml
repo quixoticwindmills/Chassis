@@ -1,5 +1,6 @@
 schema_version: 1
 id: "vllm:baseline"
+dynamic_kv_allocation: true
 tier: "core"
 default_on_match: true
 priority: 60

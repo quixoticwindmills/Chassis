@@ -15,6 +15,7 @@ Running local models at peak performance today requires juggling fragmented infe
 
 * **LLM-Centric Core:** Core engine adapters target local LLM inference. Non-LLM workloads (such as ComfyUI for image generation) are supported through the plugin system sharing the same GPU resource pools.
 * **No Built-In Abliteration Tooling:** Chassis includes no refusal-vector extraction, conversion, or polarity-probing utilities. Model alignment and uncensoring remain entirely with the underlying weights and native engine capabilities.
+* **Hop Semantics:** Unboxed serving is zero-hop; opt-in `bwrap --unshare-net` adds one local loopback↔UDS hop (host bridge ↔ in-sandbox `sandbox_init.py`), with no extra OS binary dependencies.
 * **Zero-Hop Inference Hot Path:** API clients communicate directly with the inference router (`llama-swap`), never proxying token streams through Chassis's FastAPI control plane.
 * **Fault-Isolated Control Plane:** `llama-swap` runs as a decoupled sibling service rather than a child of `chassis daemon`, ensuring daemon restarts or upgrades never interrupt active token streams or unload VRAM.
 * **Deterministic Power-User Transparency:** Every tuning sweep, probe, shortcut flag, and generated router config is human-readable, inspectable, and editable—never an opaque black box.

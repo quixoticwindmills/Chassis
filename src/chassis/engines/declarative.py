@@ -658,6 +658,10 @@ class DeclarativeEngineAdapter:
         return self.manifest.serving.requires_integer_cuda_mask
 
     @property
+    def dynamic_kv_allocation(self) -> bool:
+        return bool(getattr(self.manifest, 'dynamic_kv_allocation', False))
+
+    @property
     def check_endpoint(self) -> str:
         return self.manifest.serving.check_endpoint
 

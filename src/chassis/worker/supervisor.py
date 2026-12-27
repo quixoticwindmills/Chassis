@@ -33,7 +33,11 @@ from chassis.library.loras import LoraRegistry
 from chassis.library.templates import ChatTemplateRegistry
 from chassis.worker.containment_linux import LinuxContainmentHandle, spawn_linux_contained
 from chassis.worker.containment_windows import WindowsContainmentHandle, spawn_windows_contained
-from chassis.worker.nvml_barrier import NvmlBarrierResult, wait_for_nvml_vram_release
+from chassis.worker.nvml_barrier import (
+    NvmlBarrierResult,
+    snapshot_host_pids,
+    wait_for_nvml_vram_release,
+)
 from chassis.worker.sandbox_linux import TcpToUdsBridge, build_bwrap_argv
 
 INNER_SANDBOX_PORT = 18080
@@ -92,6 +96,7 @@ class WorkerSpecFile(BaseModel):
     template_path: str | None = None
     lora_paths: dict[int, str] = {}
     prefer_systemd: bool = True
+    nonce: str | None = None
 
 
 @dataclass
@@ -218,6 +223,8 @@ def build_worker_env(
     }
 
     if os.name == "posix":
+        if sandboxed:
+            env["CUDA_CACHE_PATH"] = "/tmp/cuda-cache"
         env["LANG"] = "C.UTF-8"
         env["LC_ALL"] = "C.UTF-8"
         env["HOME"] = "/tmp" if sandboxed else str((run_dir / "home") if run_dir else workspace.runtime_dir)
@@ -314,6 +321,7 @@ async def run_supervised_worker(
     win32_backend: Any | None = None,
     external_stop_event: asyncio.Event | None = None,
     on_started: Any | None = None,
+    nonce: str | None = None,
 ) -> WorkerRunResult:
     """Supervise an inference engine process with containment, optional bwrap bridge, and NVML barrier."""
     run_dir: Path | None = None
@@ -411,6 +419,7 @@ async def run_supervised_worker(
                 port=port,
                 cwd=launch_spec.working_dir,
                 win32_backend=win32_backend,
+                nonce=nonce,
             )
             containment_mode = handle.mode
             handle.start_stop_listener(
@@ -445,13 +454,25 @@ async def run_supervised_worker(
                 # Merge any still-alive descendants with last known PIDs before running NVML barrier
                 for pid in handle.snapshot_pids():
                     last_known_identities.setdefault(pid, capture_process_identity(pid))
-                snapshotted_pids = set(last_known_identities.keys())
+                snapshotted_pids = set(last_known_identities.keys()) | snapshot_host_pids(
+                    handle.pid,
+                    unit_name=getattr(handle, 'unit_name', None),
+                    cgroup_procs_path=handle.cgroup_procs_path
+                    if getattr(handle, 'mode', None) == 'systemd_user_scope'
+                    else None,
+                )
                 break
             if stop_requested.is_set():
                 # Snapshot all descendant host PIDs BEFORE issuing termination signals
                 for pid in handle.snapshot_pids():
                     last_known_identities.setdefault(pid, capture_process_identity(pid))
-                snapshotted_pids = set(last_known_identities.keys())
+                snapshotted_pids = set(last_known_identities.keys()) | snapshot_host_pids(
+                    handle.pid,
+                    unit_name=getattr(handle, 'unit_name', None),
+                    cgroup_procs_path=handle.cgroup_procs_path
+                    if getattr(handle, 'mode', None) == 'systemd_user_scope'
+                    else None,
+                )
                 if isinstance(handle, LinuxContainmentHandle):
                     await asyncio.to_thread(
                         handle.terminate_gracefully,
@@ -545,6 +566,7 @@ async def spawn_ephemeral_worker(
     port: int,
     chassis_home: Path | None = None,
     grace_s: float = 15.0,
+    nonce: str | None = None,
 ) -> AsyncIterator[asyncio.subprocess.Process]:
     """Spawn `chassis _worker --spec-file <tmp>` in a subprocess and tear it down cleanly."""
     fd, raw_spec_path = tempfile.mkstemp(prefix="chassis-worker-spec-", suffix=".json")
@@ -569,6 +591,8 @@ async def spawn_ephemeral_worker(
             cmd.extend(["--chassis-home", str(chassis_home)])
         if not spec.prefer_systemd:
             cmd.append("--no-systemd")
+        if nonce:
+            cmd.extend(["--nonce", nonce])
 
         proc = await asyncio.create_subprocess_exec(*cmd)
         yield proc
@@ -585,6 +609,8 @@ async def spawn_ephemeral_worker(
                     "--port",
                     str(int(port)),
                 ]
+                if nonce:
+                    stop_cmd.extend(["--nonce", nonce])
                 if chassis_home is not None:
                     stop_cmd.extend(["--chassis-home", str(chassis_home)])
                 with contextlib.suppress(Exception):
@@ -624,6 +650,7 @@ async def run_worker_from_cli(
     chassis_home: Path | None = None,
     spec_file: Path | None = None,
     prefer_systemd: bool = True,
+    nonce: str | None = None,
 ) -> int:
     """Entrypoint executed by `chassis _worker --slot <id> --port <port>`."""
     workspace = Workspace(chassis_home)
@@ -650,6 +677,7 @@ async def run_worker_from_cli(
             template_path=Path(spec.template_path) if spec.template_path else None,
             lora_paths={int(k): Path(v) for k, v in spec.lora_paths.items()},
             prefer_systemd=spec.prefer_systemd and prefer_systemd,
+            nonce=nonce or spec.nonce,
         )
         return result.exit_code
 
@@ -691,5 +719,6 @@ async def run_worker_from_cli(
         template_path=template_path,
         lora_paths=lora_paths,
         prefer_systemd=prefer_systemd,
+        nonce=nonce,
     )
     return result.exit_code

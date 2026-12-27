@@ -48,6 +48,7 @@ class EngineAdapter(Protocol):
     lora_capability: Literal["none", "per_request", "stateful_exclusive", "static_slot_only"]
     requires_integer_cuda_mask: bool  # False -> CUDA_VISIBLE_DEVICES=GPU-<uuid>
     check_endpoint: str  # e.g. "/health" or "/v1/models"
+    dynamic_kv_allocation: bool = False
 
     def matches_hardware(self, hw: HardwareProfile) -> bool: ...
 

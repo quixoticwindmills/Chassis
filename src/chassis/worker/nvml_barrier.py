@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import os
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -210,3 +211,35 @@ def wait_for_nvml_vram_release(
             nvml_available=True,
             error=str(exc),
         )
+
+
+def snapshot_host_pids(
+    root_pid: int,
+    *,
+    cgroup_procs_path: Path | None = None,
+    unit_name: str | None = None,
+    proc_root: Path = Path("/proc"),
+) -> set[int]:
+    """Snapshot host-namespace PIDs from a dedicated cgroup.procs (if proven) union /proc descendants.
+
+    Never reads a shared/parent cgroup: `cgroup.procs` is only consulted when
+    `cgroup_procs_path` is explicitly passed (and, if `unit_name` is also passed,
+    contains `unit_name`), or when `unit_name` is explicitly passed and the
+    PID's discovered cgroup path contains `unit_name`. With neither argument,
+    only the /proc descendant tree is used. Never returns sandbox-internal PIDs:
+    callers pass the host PID of the bwrap/systemd scope.
+    """
+    pids: set[int] = set()
+    effective: Path | None = None
+    if cgroup_procs_path is not None:
+        if unit_name is None or unit_name in str(cgroup_procs_path):
+            effective = cgroup_procs_path
+    elif unit_name is not None:
+        candidate = find_linux_cgroup_procs_path(root_pid)
+        if candidate is not None and unit_name in str(candidate):
+            effective = candidate
+    if effective is not None:
+        pids.update(read_cgroup_pids(effective))
+    pids.update(collect_linux_descendant_pids(root_pid, proc_root=proc_root))
+    pids.discard(os.getpid())
+    return pids

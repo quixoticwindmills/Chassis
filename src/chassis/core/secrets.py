@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import os
 import re
 import secrets as py_secrets
+import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +43,33 @@ class SecretsStore:
         self.workspace = workspace
         self._env_cache_key: tuple[int, int] | None = None
         self._env_cache_val: dict[str, str] | None = None
+
+    def apply_owner_only_acls(self) -> None:
+        for target in (self.workspace.secrets_env, self.workspace.auth_yaml, self.workspace.db_dir):
+            if target.exists():
+                apply_owner_only_acl(target)
+
+    def ensure_router_admin_token(self, plaintext: str | None = None) -> str:
+        existing = self.get_secret("CHASSIS_ROUTER_ADMIN_TOKEN")
+        if existing:
+            return existing
+        token = plaintext or f"chs_router_admin_{py_secrets.token_urlsafe(32)}"
+        self.set_secret("CHASSIS_ROUTER_ADMIN_TOKEN", token)
+        return token
+
+    def get_router_admin_token(self) -> str | None:
+        return self.get_secret("CHASSIS_ROUTER_ADMIN_TOKEN")
+
+    def ensure_daemon_token(self, plaintext: str | None = None) -> str:
+        existing = self.get_secret("CHASSIS_DAEMON_TOKEN")
+        if existing:
+            return existing
+        token = plaintext or f"chs_daemon_{py_secrets.token_urlsafe(32)}"
+        self.set_secret("CHASSIS_DAEMON_TOKEN", token)
+        return token
+
+    def get_daemon_token(self) -> str | None:
+        return self.get_secret("CHASSIS_DAEMON_TOKEN")
 
     # ------------------------------------------------------------------
     # Control-plane secrets.env (HF_TOKEN, admin tokens, etc.)
@@ -93,6 +123,7 @@ class SecretsStore:
             lines.append(f'{key}="{val}"')
         content = "\n".join(lines) + "\n"
         atomic_write_text(self.workspace.secrets_env, content, mode=0o600)
+        apply_owner_only_acl(self.workspace.secrets_env)
         self._env_cache_key = None
         self._env_cache_val = None
         return self.workspace.secrets_env
@@ -135,9 +166,13 @@ class SecretsStore:
         legacy = data.get("apiKeys", [])
         return [str(k) for k in legacy] if isinstance(legacy, list) else []
 
-    def write_auth_keys(self, hashed_keys: list[str]) -> Path:
-        """Write sha256-hashed keys to config/auth.yaml in llama-swap v285+ authFile format (chmod 0600)."""
+    def write_auth_keys(self, hashed_keys: list[str], *, include_admin: bool = True) -> Path:
+        """Write sha256-hashed keys to config/auth.yaml, ALWAYS retaining the admin token hash."""
         deduped = list(dict.fromkeys(hashed_keys))
+        if include_admin:
+            admin = self.get_secret("CHASSIS_ROUTER_ADMIN_TOKEN")
+            if admin and hash_api_key(admin) not in deduped:
+                deduped.append(hash_api_key(admin))
         for key in deduped:
             if not key.startswith("sha256:"):
                 raise ValueError("auth.yaml must only store 'sha256:' hashed keys")
@@ -164,7 +199,11 @@ class SecretsStore:
             ],
         }
         atomic_write_yaml(self.workspace.auth_yaml, payload, mode=0o600)
+        apply_owner_only_acl(self.workspace.auth_yaml)
         return self.workspace.auth_yaml
+
+    def write_auth_yaml(self, hashed_keys: list[str], **kwargs: Any) -> Path:
+        return self.write_auth_keys(hashed_keys, **kwargs)
 
     def add_router_api_key(self, plaintext_key: str | None = None) -> tuple[str, str]:
         """Generate (or hash provided) router API key and persist its sha256 hash.
@@ -195,6 +234,7 @@ class SecretsStore:
         dst = self.workspace.config_dir / backup_name
         content = src.read_text(encoding="utf-8")
         atomic_write_text(dst, content, mode=0o600)
+        apply_owner_only_acl(dst)
         return dst
 
     def restore_auth_yaml(self, backup_path: str | Path) -> bool:
@@ -204,5 +244,28 @@ class SecretsStore:
             return False
         content = bak.read_text(encoding="utf-8")
         atomic_write_text(self.workspace.auth_yaml, content, mode=0o600)
+        apply_owner_only_acl(self.workspace.auth_yaml)
         bak.unlink(missing_ok=True)
         return True
+
+
+def apply_owner_only_acl(
+    path: str | Path,
+    *,
+    os_name: str | None = None,
+    run: Callable[..., Any] = subprocess.run,
+    user: str | None = None,
+) -> Path:
+    """Apply owner-only ACL: chmod 0600/0700 on POSIX; owner-only NTFS DACL via icacls on Windows."""
+    target = Path(path)
+    name = os_name if os_name is not None else os.name
+    if name == "nt":
+        username = user or os.environ.get("USERNAME") or os.environ.get("USER") or "SYSTEM"
+        grant = "(OI)(CI)F" if target.is_dir() else "(R,W)"
+        run(
+            ["icacls", str(target), "/inheritance:r", "/grant:r", f"{username}:{grant}"],
+            check=True, capture_output=True,
+        )
+    else:
+        target.chmod(0o700 if target.is_dir() else 0o600)
+    return target

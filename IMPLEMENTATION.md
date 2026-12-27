@@ -4,6 +4,7 @@
 
 ```text
 chassis/
+├── setup.md                               # Canonical agent-driven setup playbook (Phases 0–7, atomic --json CLI)
 ├── pyproject.toml                         # Python 3.12+, uv/Hatchling, entrypoints, dev/test extras
 ├── docs/
 │   ├── SPEC.md                            # Canonical v1.0 specification
@@ -436,8 +437,10 @@ class EngineAdapter(Protocol):
     6. Opt-in Linux power helper installation guidance (zero-sudo telemetry by default).
     7. Networking & Security (`127.0.0.1` default, guided opt-in LAN + `auth.yaml`, private Tailscale Serve HTTPS `:443 → :8420`, `:8443 → :8080`).
     8. Optional 1–2 min `quick` smoke test with live terminal tok/s tachometer, sparkline, and thermal bar writing the first slot's calibrated capacity budget.
+* **Agent Playbook:** Root `setup.md` (adjacent to `CONCEPT.md` / `IMPLEMENTATION.md` / `setup.sh`) documents the same setup as atomic `--json` CLI phases 0–7 (`init --workspace-only`, `hardware probe --save`, `engine catalog --match-hardware` / `install` / `doctor`, `library roots add` / `scan` / `starters --fit` / `download`, `slot create` / `role set`, `security configure` / `power verify`, `bench quick --calibrate` / `router start` / `daemon start`), locked to the real CLI by `tests/integration/test_setup_md_flow.py`.
 * **Verification:**
   * `pytest tests/integration/test_wizard_headless.py` (Textual `Pilot` tests + `--non-interactive --config` E2E test + `--plain` non-TTY pipe test).
+  * `pytest tests/integration/test_setup_md_flow.py` (exact `setup.md` `--json` sequence end-to-end against `FakeNVML` + fake GGUF + fake `llama-swap`).
 
 ---
 
@@ -469,6 +472,7 @@ class EngineAdapter(Protocol):
 | **OS Isolation & Integration** | Linux (real `bwrap` + `systemd --user` + fallback) & Windows (real Win32 Job Objects + named Events) | `chassis _worker` / `_worker-stop` lifecycle, `bwrap --unshare-net` zero-egress & two-sided UDS SSE streaming, `EgressWatchdog` allow/block proxy, pause-isolated benchmarks, lease rollback, staged `llama-swap` canary |
 | **Web UI E2E (Playwright)** | Headless Chromium against live FastAPI + fake telemetry/router | SPA routing, PWA manifest, themes, `Ctrl/Cmd+K`, virtualized Matrix performance (10k rows), plugin iframe sandboxing |
 | **Hardware-in-the-Loop (`scripts/hil_gpu_smoke.py`)** | Real Linux + NVIDIA & Windows + NVIDIA rigs (1-GPU & multi-GPU) | Real `pynvml` telemetry, real NVML VRAM-release barrier under back-to-back model swaps, real WDDM spillover detection, `llama.cpp` + `Strata`/`Basalt`/`NInfer`/`ExLlamaV3` live `quick` benchmark + sanity gate |
+| **Phase 4 Gates** | CPU-only, `FakeNVML` + `FakeLlamaSwap` | Basalt/Basalt-Ampere + JSON Schema contract tests (`tests/contract/test_all_adapters.py`); migration `0003` + concurrency probing (`tests/unit/`); router admin token + ephemeral worker crash replay + Option B daemon auth + `bwrap` CUDA/host-PID barrier (`tests/integration/`); `tests/integration/test_setup_md_flow.py` executes the exact `setup.md` `--json` sequence and asserts every invoked command appears verbatim in `setup.md` |
 
 ### Security Verification Checklist (Gate Before v1.0 Tag)
 * [ ] Zero secrets from `config/secrets.env` or `config/auth.yaml` present in any `chassis _worker` child process environment (`/proc/<pid>/environ` check).

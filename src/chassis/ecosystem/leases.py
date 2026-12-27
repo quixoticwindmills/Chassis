@@ -154,6 +154,8 @@ class LeaseManager:
         self._lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
         self._reaper_task: asyncio.Task[None] | None = None
+        if getattr(router_client, "admin_token_provider", None) is None:
+            router_client.admin_token_provider = lambda: self.secrets.get_router_admin_token()
 
     def list_leases(self) -> list[dict[str, Any]]:
         return [
@@ -278,6 +280,11 @@ class LeaseManager:
                                 "Cannot enable restrict_router_auth: llama-swap.yaml was not compiled with authFile. "
                                 "Configure config/auth.yaml and apply router config first."
                             )
+                        # Ensure admin token is already in auth.yaml so the backup
+                        # (and its restore) retains it; RouterClient prefers it.
+                        self.secrets.ensure_router_admin_token()
+                        if self.workspace.auth_yaml.exists():
+                            self.secrets.write_auth_keys(self.secrets.load_auth_keys())
                         backup = self.secrets.backup_auth_yaml(f"auth.yaml.{lease_id}.bak")
                         if backup is not None:
                             self.recovery.record_auth_backup(backup, prior_existed=True)
@@ -288,7 +295,7 @@ class LeaseManager:
                             )
                         scoped_key = generate_api_key("chs_lease_")
                         keys_to_write = [hash_api_key(scoped_key)]
-                        # Preserve Chassis daemon's own router admin key so control-plane calls never self-lock
+                        self.secrets.ensure_router_admin_token()
                         daemon_router_key = self.secrets.get_secret("CHASSIS_ROUTER_API_KEY")
                         if daemon_router_key:
                             keys_to_write.append(hash_api_key(daemon_router_key))
@@ -327,6 +334,7 @@ class LeaseManager:
                     )
                     if mmproj_path is not None and not artifact.mmproj_path:
                         artifact = artifact.model_copy(update={"mmproj_path": str(mmproj_path)})
+                    self.recovery.record_ephemeral_worker(lease_id, pid=0, port=int(port), gpu_uuids=[g.gpu_uuid for g in hw.gpus])
                     stop_ev = asyncio.Event()
                     pid_box: list[int] = []
 
@@ -335,6 +343,7 @@ class LeaseManager:
                         state.record.worker_pid = h.pid
                         state.record.worker_start_time = capture_process_identity(h.pid).start_time
                         self.recovery.record_lease(state.record)
+                        self.recovery.record_ephemeral_worker(lease_id, pid=h.pid, port=int(port), gpu_uuids=[g.gpu_uuid for g in hw.gpus])
 
                     if self.nvml_backend is None:
                         # Production path: spawn isolated `chassis _worker --spec-file` subprocess
@@ -358,6 +367,12 @@ class LeaseManager:
                                     state.record.worker_pid = proc.pid
                                     state.record.worker_start_time = capture_process_identity(proc.pid).start_time
                                     self.recovery.record_lease(state.record)
+                                    self.recovery.record_ephemeral_worker(
+                                        lease_id,
+                                        pid=proc.pid,
+                                        port=int(port),
+                                        gpu_uuids=[g.gpu_uuid for g in hw.gpus],
+                                    )
                                 stop_wait = asyncio.create_task(stop_ev.wait())
                                 proc_wait = asyncio.create_task(proc.wait())
                                 try:
@@ -467,14 +482,10 @@ class LeaseManager:
             except Exception:
                 pass
 
-        if state.auth_backup_path is not None:
-            if self.secrets.restore_auth_yaml(state.auth_backup_path):
-                self.recovery.clear_auth_backup()
-        elif state.record.scoped_auth_active:
-            # If there was no prior auth.yaml before lease, remove the temporary restriction
-            self.workspace.auth_yaml.unlink(missing_ok=True)
-            self.recovery.clear_auth_backup()
-
+        # Resume paused slots BEFORE restoring auth.yaml: RouterClient prefers
+        # CHASSIS_ROUTER_ADMIN_TOKEN, which is only valid in the lease-restricted
+        # auth.yaml. Restoring first would make resume_slot() fail 401 and leave
+        # paused_slots dirty in the journal.
         if state.paused_slots:
             resumed_ok: list[str] = []
             for sid in state.paused_slots:
@@ -486,6 +497,14 @@ class LeaseManager:
             if resumed_ok:
                 self.recovery.clear_paused_slots(resumed_ok)
 
+        if state.auth_backup_path is not None:
+            if self.secrets.restore_auth_yaml(state.auth_backup_path):
+                self.recovery.clear_auth_backup()
+        elif state.record.scoped_auth_active:
+            # If there was no prior auth.yaml before lease, remove the temporary restriction
+            self.workspace.auth_yaml.unlink(missing_ok=True)
+            self.recovery.clear_auth_backup()
+
         if state.power_baselines_w and self.power_controller is not None and self.power_controller.enabled:
             for pci, watts in state.power_baselines_w.items():
                 try:
@@ -494,6 +513,8 @@ class LeaseManager:
                 except Exception:
                     pass
 
+        with contextlib.suppress(Exception):
+            self.recovery.clear_ephemeral_worker(state.record.lease_id)
         self.recovery.clear_lease(state.record.lease_id)
 
     async def release(self, lease_id: str, *, reason: str = "released") -> bool:

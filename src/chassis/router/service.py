@@ -53,6 +53,14 @@ class RouterService:
         self.extra_models_provider = extra_models_provider
         self.config_validator_override = config_validator_override
         self._lock = asyncio.Lock()
+        if getattr(router_client, "admin_token_provider", None) is None:
+            try:
+                from chassis.core.secrets import SecretsStore
+
+                _secrets = SecretsStore(workspace)
+                router_client.admin_token_provider = lambda: _secrets.get_router_admin_token()
+            except Exception:
+                pass
 
     def resolve_validator(self, override: ConfigValidator | None = None) -> ConfigValidator:
         if override is not None:

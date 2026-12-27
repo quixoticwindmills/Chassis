@@ -23,6 +23,7 @@ def register_worker_commands(app: typer.Typer) -> None:
         chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
         spec_file: Annotated[Path | None, typer.Option("--spec-file")] = None,
         no_systemd: Annotated[bool, typer.Option("--no-systemd")] = False,
+        nonce: Annotated[str | None, typer.Option("--nonce")] = None,
     ) -> None:
         """Supervise an inference engine worker process with isolation and NVML cleanup."""
         rc = asyncio.run(
@@ -32,6 +33,7 @@ def register_worker_commands(app: typer.Typer) -> None:
                 chassis_home=chassis_home,
                 spec_file=spec_file,
                 prefer_systemd=not no_systemd,
+                nonce=nonce,
             )
         )
         raise typer.Exit(code=rc)
@@ -41,11 +43,12 @@ def register_worker_commands(app: typer.Typer) -> None:
         slot: Annotated[str, typer.Option("--slot", help="Slot ID to signal")],
         port: Annotated[int, typer.Option("--port", help="Port of the running worker")],
         chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
+        nonce: Annotated[str | None, typer.Option("--nonce")] = None,
     ) -> None:
         """Signal a Windows worker's named Win32 stop Event cleanly (idempotent)."""
         _ = chassis_home
         try:
-            signal_windows_worker_stop(slot, port)
+            signal_windows_worker_stop(slot, port, nonce=nonce)
         except (OSError, FileNotFoundError):
             # Already-exited worker or missing stop event is a clean idempotent stop
             return

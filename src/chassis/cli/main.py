@@ -20,6 +20,8 @@ if len(sys.argv) > 1 and sys.argv[1] in {"_worker", "_worker-stop", "_sandbox-in
     _fast_app()
     raise SystemExit(0)
 
+import contextlib
+
 import typer
 import uvicorn
 import yaml
@@ -92,6 +94,18 @@ power_app = typer.Typer(help="Inspect GPU power bounds and opt-in Linux power he
 update_app = typer.Typer(help="Stage, assess, promote, and roll back upstream engines and llama-swap.", no_args_is_help=True)
 plugin_app = typer.Typer(help="Manage tab-based plugins (Chariot, Canary, ComfyUI, third-party).", no_args_is_help=True)
 engine_app = typer.Typer(help="Manage declarative inference engine manifests, forks, and provisioning.", no_args_is_help=True)
+daemon_app = typer.Typer(help="Supervise the Chassis control-plane daemon.", invoke_without_command=True)
+hardware_app = typer.Typer(help="Probe host hardware.", no_args_is_help=True)
+library_app = typer.Typer(help="Manage model library roots, scans, starters and downloads.", no_args_is_help=True)
+slot_app = typer.Typer(help="Manage slots.", no_args_is_help=True)
+security_app = typer.Typer(help="Configure security, sandbox and bind mode.", no_args_is_help=True)
+router_app = typer.Typer(help="Manage decoupled llama-swap router.", no_args_is_help=True)
+app.add_typer(daemon_app, name="daemon")
+app.add_typer(hardware_app, name="hardware")
+app.add_typer(library_app, name="library")
+app.add_typer(slot_app, name="slot")
+app.add_typer(security_app, name="security")
+app.add_typer(router_app, name="router")
 
 app.add_typer(template_app, name="template")
 app.add_typer(lora_app, name="lora")
@@ -128,8 +142,36 @@ def init(
         typer.Option("--provision", help="Provision selected local engine binaries during headless/plain init"),
     ] = False,
     config: Annotated[Path | None, typer.Option("--config", help="YAML config file for headless init")] = None,
+    workspace_only: Annotated[bool, typer.Option("--workspace-only", help="Only create CHASSIS_HOME, migrate DB and init secrets/auth")] = False,
+    home: Annotated[Path | None, typer.Option("--home", help="Alias for --chassis-home")] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON")] = False,
 ) -> None:
     """Run the guided hardware-adaptive Chassis setup wizard."""
+    if home is not None:
+        chassis_home = home
+    if workspace_only:
+        from chassis.core.models import RolesConfig, SettingsConfig
+        ws = Workspace(chassis_home)
+        ws.ensure_layout()
+        store = ConfigStore(ws)
+        if not ws.settings_json.exists():
+            store.save_settings(SettingsConfig())
+        if not ws.roles_yaml.exists():
+            store.save_roles(RolesConfig())
+        secrets = SecretsStore(ws)
+        secrets.ensure_router_admin_token()
+        secrets.ensure_daemon_token()
+        secrets.write_auth_keys([])
+        async def _migrate():
+            async with Database(ws.db_path) as db:
+                return await db.migrate()
+        applied = asyncio.run(_migrate())
+        payload = {"chassis_home": str(ws.root), "workspace_only": True, "migrations_applied": applied, "secrets_env": str(ws.secrets_env), "auth_yaml": str(ws.auth_yaml), "has_router_admin_token": bool(secrets.get_secret("CHASSIS_ROUTER_ADMIN_TOKEN")), "has_daemon_token": bool(secrets.get_secret("CHASSIS_DAEMON_TOKEN"))}
+        if as_json:
+            typer.echo(json.dumps(payload, indent=2))
+        else:
+            typer.echo(f"Workspace initialized at {ws.root}")
+        return
     if non_interactive:
         summary = run_non_interactive_wizard(
             config, chassis_home=chassis_home, provision_local=provision
@@ -157,45 +199,125 @@ def init(
         typer.echo(f"Chassis initialized at {result.chassis_home} ({result.gpu_count} GPU(s)).")
 
 
+def _run_daemon_foreground(ws, bind_host, bind_port, *, as_json=False):
+    from chassis.daemon.pidfile import clear_pidfile, write_pidfile
+    write_pidfile(ws, host=bind_host, port=bind_port)
+    try:
+        uvicorn.run(create_app(workspace=ws), host=bind_host, port=bind_port, log_level="info")
+    finally:
+        clear_pidfile(ws)
+
+def _resolve_bind(ws, host, port):
+    settings = ConfigStore(ws).load_settings()
+    return host or settings.daemon_host, port or settings.daemon_port
+
+def _emit(payload, as_json, text=""):
+    if as_json:
+        typer.echo(json.dumps(payload, indent=2, default=str))
+    elif text:
+        typer.echo(text)
+
+@daemon_app.callback(invoke_without_command=True)
+def daemon_callback(ctx: typer.Context, host: Annotated[str | None, typer.Option("--host")] = None, port: Annotated[int | None, typer.Option("--port")] = None, chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, foreground: Annotated[bool, typer.Option("--foreground")] = False, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    if ctx.invoked_subcommand is None:
+        ws = Workspace(chassis_home)
+        ws.ensure_layout()
+        bh, bp = _resolve_bind(ws, host, port)
+        _run_daemon_foreground(ws, bh, bp, as_json=as_json)
+
+@daemon_app.command("start")
+def daemon_start(host: Annotated[str | None, typer.Option("--host")] = None, port: Annotated[int | None, typer.Option("--port")] = None, chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, foreground: Annotated[bool, typer.Option("--foreground")] = False, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    from chassis.daemon import pidfile as pf
+    ws = Workspace(chassis_home)
+    ws.ensure_layout()
+    bh, bp = _resolve_bind(ws, host, port)
+    if foreground:
+        _run_daemon_foreground(ws, bh, bp, as_json=as_json)
+        return
+    st = pf.status_dict(ws)
+    if st["running"] and st["healthy"]:
+        _emit(st, as_json, f"Daemon already running (pid {st['pid']})")
+        return
+    if st["running"]:
+        pf.stop_record(ws)
+    pid = pf.spawn_daemon(ws, bh, bp)
+    healthy = pf.wait_for_health(bh, bp, timeout_s=10.0)
+    rec = pf.read_pidfile(ws)
+    payload = {"running": True, "healthy": healthy, "pid": rec.pid if rec else pid, "host": bh, "port": bp, "started_at": rec.started_at if rec else None, "process_start_time": rec.process_start_time if rec else None, "pid_file": str(pf.pid_file_path(ws))}
+    _emit(payload, as_json, f"Daemon started (pid {payload['pid']}) at http://{bh}:{bp}")
+    if not healthy:
+        raise typer.Exit(code=1)
+
+@daemon_app.command("stop")
+def daemon_stop(chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    from chassis.daemon import pidfile as pf
+    res = pf.stop_record(Workspace(chassis_home))
+    _emit(res, as_json, "Daemon stopped" if res.get("stopped") else "Daemon not running")
+
+@daemon_app.command("status")
+def daemon_status(chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    from chassis.daemon import pidfile as pf
+    st = pf.status_dict(Workspace(chassis_home))
+    _emit(st, as_json, "Daemon running" if st["running"] else "Daemon not running")
+    if not st["running"]:
+        raise typer.Exit(code=1)
+
+@daemon_app.command("restart")
+def daemon_restart(host: Annotated[str | None, typer.Option("--host")] = None, port: Annotated[int | None, typer.Option("--port")] = None, chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    from chassis.daemon import pidfile as pf
+    ws = Workspace(chassis_home)
+    ws.ensure_layout()
+    bh, bp = _resolve_bind(ws, host, port)
+    if pf.read_pidfile(ws) is not None:
+        pf.stop_record(ws)
+    pid = pf.spawn_daemon(ws, bh, bp)
+    healthy = pf.wait_for_health(bh, bp, timeout_s=10.0)
+    rec = pf.read_pidfile(ws)
+    payload = {"running": True, "healthy": healthy, "pid": rec.pid if rec else pid, "host": bh, "port": bp, "started_at": rec.started_at if rec else None, "process_start_time": rec.process_start_time if rec else None, "pid_file": str(pf.pid_file_path(ws))}
+    _emit(payload, as_json, f"Daemon restarted (pid {payload['pid']})")
+    if not healthy:
+        raise typer.Exit(code=1)
+
 @app.command()
-def gui(
-    host: Annotated[str | None, typer.Option("--host")] = None,
-    port: Annotated[int | None, typer.Option("--port")] = None,
-    chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
-    no_browser: Annotated[bool, typer.Option("--no-browser", help="Do not launch system web browser")] = False,
-) -> None:
+def gui(host: Annotated[str | None, typer.Option("--host")] = None, port: Annotated[int | None, typer.Option("--port")] = None, chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, no_browser: Annotated[bool, typer.Option("--no-browser", help="Do not launch system web browser")] = False, no_open: Annotated[bool, typer.Option("--no-open", help="Do not open browser")] = False, foreground: Annotated[bool, typer.Option("--foreground", help="Run daemon in foreground")] = False, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
     """Launch the Chassis control plane and open the lightweight Web SPA."""
     import webbrowser
 
+    from chassis.daemon import pidfile as pf
     ws = Workspace(chassis_home)
     ws.ensure_layout()
-    settings = ConfigStore(ws).load_settings()
-    bind_host = host or settings.daemon_host
-    bind_port = port or settings.daemon_port
-    connect_host = connect_host_for_bind(bind_host)
-    url = format_http_url(connect_host, bind_port)
-    typer.echo(f"Chassis Web UI listening at {url}")
-    if not no_browser:
+    bh, bp = _resolve_bind(ws, host, port)
+    url = format_http_url(connect_host_for_bind(bh), bp)
+    if foreground:
+        typer.echo(f"Chassis Web UI listening at {url}")
+        if not (no_browser or no_open):
+            webbrowser.open(url)
+        _run_daemon_foreground(ws, bh, bp, as_json=as_json)
+        return
+    st = pf.status_dict(ws)
+    healthy = bool(st["running"] and st["healthy"])
+    error_msg: str | None = None
+    if not healthy:
+        if st["running"]:
+            pf.stop_record(ws)
+        try:
+            pf.spawn_daemon(ws, bh, bp)
+            healthy = pf.wait_for_health(bh, bp, timeout_s=10.0)
+            if not healthy:
+                error_msg = f"Daemon failed health check at {url}"
+        except Exception as exc:
+            healthy = False
+            error_msg = str(exc)
+    if not healthy:
+        payload = {"url": url, "host": bh, "port": bp, "running": False, "healthy": False, "error": error_msg or "Daemon failed to start"}
+        _emit(payload, as_json, f"Failed to start Chassis daemon: {payload['error']}")
+        raise typer.Exit(code=1)
+    if as_json:
+        typer.echo(json.dumps({"url": url, "host": bh, "port": bp, "running": True, "healthy": True}, indent=2))
+    else:
+        typer.echo(f"Chassis Web UI listening at {url}")
+    if not (no_browser or no_open):
         webbrowser.open(url)
-    fastapi_app = create_app(workspace=ws)
-    uvicorn.run(fastapi_app, host=bind_host, port=bind_port, log_level="info")
-
-
-@app.command()
-def daemon(
-    host: Annotated[str | None, typer.Option("--host", help="Bind host (defaults to settings.json)")] = None,
-    port: Annotated[int | None, typer.Option("--port", help="Bind port (defaults to settings.json)")] = None,
-    chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
-) -> None:
-    """Run the Chassis FastAPI control-plane daemon."""
-    ws = Workspace(chassis_home)
-    ws.ensure_layout()
-    settings = ConfigStore(ws).load_settings()
-    bind_host = host or settings.daemon_host
-    bind_port = port or settings.daemon_port
-    fastapi_app = create_app(workspace=ws)
-    uvicorn.run(fastapi_app, host=bind_host, port=bind_port, log_level="info")
-
 
 # ---------------------------------------------------------------------------
 # `chassis template` subcommands
@@ -561,6 +683,26 @@ def bench_share(
         return export_matrix_tsv(rows)
 
     typer.echo(asyncio.run(_export()), nl=False)
+
+
+@power_app.command("verify")
+def power_verify(
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON report")] = False,
+    helper_path: Annotated[Path | None, typer.Option("--helper-path")] = None,
+    chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
+) -> None:
+    """Verify installed chassis-priv-helper SHA-256 against the bundled helper."""
+    from chassis.hardware.power import verify_priv_helper
+    report = verify_priv_helper(helper_path)
+    if json_output:
+        typer.echo(json.dumps(report, indent=2))
+    elif report["ok"]:
+        typer.echo(f"OK: {report['path']} sha256={report['sha256']}")
+    else:
+        typer.echo(f"MISMATCH: {report['path']} sha256={report['sha256']} expected={report['expected_sha256']}", err=True)
+        for step in report["remediation"]:
+            typer.echo(f"  {step}", err=True)
+    raise typer.Exit(code=0 if report["ok"] else 1)
 
 
 @power_app.command("sudoers")
@@ -1008,6 +1150,7 @@ def engine_install(
     engine_id: Annotated[str, typer.Argument(help="Engine or component ID to install/provision")],
     existing_binary: Annotated[Path | None, typer.Option("--existing-binary", help="Register existing binary path")] = None,
     chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
     """Provision an engine or component declaratively via EngineProvisioner."""
     ws = Workspace(chassis_home)
@@ -1032,6 +1175,7 @@ def engine_install(
 def engine_doctor(
     engine_id: Annotated[str, typer.Argument(help="Engine ID to diagnose")],
     chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
     """Run adapter.doctor() on the active binary for an engine."""
     ws = Workspace(chassis_home)
@@ -1126,6 +1270,339 @@ def engine_canary(
     if not report.passed:
         raise typer.Exit(code=1)
 
+
+# --- Phase 3.2 atomic --json primitives ---
+@hardware_app.command("probe")
+def hardware_probe(save: Annotated[bool, typer.Option("--save")] = False, chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    ws = Workspace(chassis_home)
+    ws.ensure_layout()
+    hw = probe_hardware(ConfigStore(ws).load_settings())
+    if save:
+        ConfigStore(ws).save_hardware(hw)
+    _emit(hw.model_dump(mode="json"), as_json, f"Probed {len(hw.gpus)} GPU(s)")
+
+@library_app.command("scan")
+def library_scan(chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    ws = Workspace(chassis_home)
+    ws.ensure_layout()
+    reg = ArtifactRegistry(ws, ConfigStore(ws), engine_registry=build_registry(ws))
+    arts = reg.scan()
+    _emit([a.model_dump(mode="json") for a in arts], as_json, f"Scanned {len(arts)} artifact(s)")
+
+@library_app.command("starters")
+def library_starters(fit: Annotated[bool, typer.Option("--fit")] = False, chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    from chassis.library.hf_downloader import load_starter_models
+    ws = Workspace(chassis_home)
+    store = ConfigStore(ws)
+    kw = {}
+    if fit:
+        hw = store.load_hardware() or probe_hardware(store.load_settings())
+        if hw.gpus:
+            kw["max_vram_mib"] = max(g.vram_usable_mib for g in hw.gpus)
+        kw["max_ram_mib"] = hw.host_memory.ram_usable_mib or hw.host_memory.ram_total_mib
+    models = load_starter_models(**kw)
+    _emit(models, as_json, f"{len(models)} starter model(s)")
+
+@library_app.command("download")
+def library_download(repo: Annotated[str, typer.Argument()], file: Annotated[str | None, typer.Option("--file")] = None, chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    from chassis.library.hf_downloader import HuggingFaceClient
+    ws = Workspace(chassis_home)
+    ws.ensure_layout()
+    client = HuggingFaceClient(ws, SecretsStore(ws))
+    async def _dl():
+        return await client.download_snapshot(repo, include_patterns=[file] if file else None)
+    try:
+        dest, results = asyncio.run(_dl())
+    except Exception as exc:
+        _emit({"repo": repo, "file": file, "error": str(exc)}, as_json, f"Download failed: {exc}")
+        raise typer.Exit(code=1) from exc
+    _emit({"repo": repo, "file": file, "dest_dir": str(dest), "files": [{"filename": r.filename, "dest_path": str(r.dest_path), "size_bytes": r.size_bytes, "sha256": r.sha256} for r in results]}, as_json, f"Downloaded {len(results)} file(s) to {dest}")
+
+@engine_app.command("catalog")
+def engine_catalog(match_hardware: Annotated[bool, typer.Option("--match-hardware")] = False, chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    ws = Workspace(chassis_home)
+    store = ConfigStore(ws)
+    hw = store.load_hardware() or probe_hardware(store.load_settings())
+    reg = build_registry(ws)
+    rows = []
+    for m in sorted(reg.list_manifests(), key=lambda x: (-x.priority, x.id)):
+        matches = reg.get(m.id).matches_hardware(hw)
+        if match_hardware and not matches:
+            continue
+        rows.append({"id": m.id, "tier": m.tier, "extends": m.extends, "default_on_match": m.default_on_match, "priority": m.priority, "formats": [a.format for a in m.accepts], "matches_hardware": matches})
+    _emit(rows, as_json, f"{len(rows)} engine(s)")
+
+def _compile_and_promote_router(ws: Workspace, store: ConfigStore, settings: Any) -> tuple[bool, str | None]:
+    """Compile llama-swap.yaml and validate via `llama-swap -validate` when available."""
+    import shutil as _sh
+
+    from chassis.core.config_store import atomic_write_text
+    from chassis.router.compiler import (
+        compile_llama_swap_config,
+        make_llama_swap_validator,
+        stage_and_promote_router_config,
+    )
+
+    hw = store.load_hardware() or probe_hardware(settings)
+    compiled = compile_llama_swap_config(
+        workspace=ws, hw=hw, slots=store.list_slots(), roles=store.load_roles(), settings=settings
+    )
+    binary: Path | None = None
+    try:
+        binary = ws.resolve_component_binary(store.load_upstream_lock(), "llama-swap")
+    except Exception:
+        w = _sh.which("llama-swap")
+        binary = Path(w) if w else None
+    if binary and binary.is_file():
+        stage_and_promote_router_config(workspace=ws, compiled=compiled, validator=make_llama_swap_validator(binary))
+        return True, None
+    atomic_write_text(ws.llama_swap_yaml, compiled.yaml_text)
+    return False, None
+
+
+@slot_app.command("create")
+def slot_create(slot_id: Annotated[str, typer.Argument()], artifact: Annotated[str | None, typer.Option("--artifact")] = None, engine: Annotated[str | None, typer.Option("--engine")] = None, display_name: Annotated[str | None, typer.Option("--display-name")] = None, n_ctx: Annotated[int, typer.Option("--n-ctx")] = 8192, parallel: Annotated[int, typer.Option("--parallel")] = 1, sandbox: Annotated[str | None, typer.Option("--sandbox")] = None, validate: Annotated[bool, typer.Option("--validate")] = False, chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    from chassis.core.models import SlotConfig as _SC
+    from chassis.core.models import SlotGpuBinding as _SGB
+    from chassis.core.models import SlotPlacement as _SP
+    from chassis.core.models import SlotRuntime as _SR
+    ws = Workspace(chassis_home)
+    ws.ensure_layout()
+    store = ConfigStore(ws)
+    settings = store.load_settings()
+    hw = store.load_hardware() or probe_hardware(settings)
+    gpu_bindings = (
+        [_SGB(pool=hw.gpus[0].pool, pci_bus_id=hw.gpus[0].pci_bus_id, gpu_uuid=hw.gpus[0].gpu_uuid)]
+        if hw.gpus
+        else []
+    )
+    slot = _SC(
+        slot_id=slot_id,
+        display_name=display_name or slot_id,
+        artifact_id=artifact or "unknown",
+        engine_component=engine or "llama.cpp:baseline",
+        sandbox_profile=sandbox or settings.sandbox_default,
+        placement=_SP(gpus=gpu_bindings),
+        runtime=_SR(n_ctx=n_ctx, parallel=parallel),
+    )
+    path = store.save_slot(slot)
+    validated = False
+    validation_error = None
+    try:
+        validated, validation_error = _compile_and_promote_router(ws, store, settings)
+    except Exception as exc:
+        validation_error = str(exc)
+        if validate:
+            _emit({"slot_id": slot_id, "path": str(path), "validated": False, "error": validation_error}, as_json, f"Validation failed: {validation_error}")
+            raise typer.Exit(code=1) from exc
+    _emit({"slot_id": slot_id, "path": str(path), "artifact_id": slot.artifact_id, "engine_component": slot.engine_component, "validated": validated, "validation_error": validation_error, "llama_swap_yaml": str(ws.llama_swap_yaml)}, as_json, f"Slot {slot_id} created")
+
+@slot_app.command("list")
+def slot_list(chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    slots = ConfigStore(Workspace(chassis_home)).list_slots()
+    _emit([s.model_dump(mode="json") for s in slots], as_json, f"{len(slots)} slot(s)")
+
+@role_app.command("set")
+def role_set(role: Annotated[str, typer.Argument()], target: Annotated[str, typer.Argument()], chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    from chassis.core.models import RigMode
+    ws = Workspace(chassis_home)
+    ws.ensure_layout()
+    store = ConfigStore(ws)
+    roles = store.load_roles()
+    mode = roles.modes.get(roles.active_mode) or RigMode(label=roles.active_mode)
+    mode.roles[role] = target
+    roles.modes[roles.active_mode] = mode
+    store.save_roles(roles)
+    validated = False
+    validation_error = None
+    with contextlib.suppress(Exception):
+        validated, validation_error = _compile_and_promote_router(ws, store, store.load_settings())
+    _emit({"role": role, "target": target, "mode": roles.active_mode, "roles": dict(mode.roles), "validated": validated, "validation_error": validation_error}, as_json, f"{role} -> {target}")
+
+@security_app.command("configure")
+def security_configure(sandbox: Annotated[str, typer.Option("--sandbox")] = "off", bind: Annotated[str, typer.Option("--bind")] = "localhost", require_local_auth: Annotated[bool, typer.Option("--require-local-auth/--no-require-local-auth")] = False, chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    ws = Workspace(chassis_home)
+    ws.ensure_layout()
+    store = ConfigStore(ws)
+    s = store.load_settings()
+    s.sandbox_default = "linux_bwrap_offline" if sandbox.lower() in {"on", "true", "bwrap", "linux_bwrap_offline"} else "direct"
+    b = bind.lower()
+    if b in {"localhost", "127.0.0.1", "::1"}:
+        s.daemon_host = "127.0.0.1"
+        s.lan_enabled = False
+        s.tailscale_enabled = False
+    elif b in {"lan", "0.0.0.0", "non-localhost", "non_localhost"}:
+        s.daemon_host = "0.0.0.0"
+        s.lan_enabled = True
+        s.tailscale_enabled = False
+    elif b in {"tailscale", "tailscale-serve"}:
+        s.daemon_host = "127.0.0.1"
+        s.lan_enabled = False
+        s.tailscale_enabled = True
+    else:
+        s.daemon_host = bind
+    s.require_local_auth = require_local_auth
+    store.save_settings(s)
+    _emit({"sandbox": s.sandbox_default, "bind": b, "daemon_host": s.daemon_host, "require_local_auth": s.require_local_auth, "lan_enabled": s.lan_enabled, "tailscale_enabled": s.tailscale_enabled}, as_json, "Security configured")
+
+@bench_app.command("quick")
+def bench_quick(slot: Annotated[str, typer.Option("--slot")], calibrate: Annotated[bool, typer.Option("--calibrate")] = False, chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    ws = Workspace(chassis_home)
+    ws.ensure_layout()
+    store = ConfigStore(ws)
+    sl = store.load_slot(slot)
+    if sl is None:
+        _emit({"slot_id": slot, "error": "slot not found"}, as_json, f"Slot {slot!r} not found")
+        raise typer.Exit(code=1)
+
+    settings = store.load_settings()
+    hw = store.load_hardware() or probe_hardware(settings)
+    reg = build_registry(ws)
+    art_reg = ArtifactRegistry(ws, store, engine_registry=reg)
+    artifact = art_reg.get_artifact(sl.artifact_id)
+    binary_path: Path | None = None
+    with contextlib.suppress(Exception):
+        binary_path = ws.resolve_component_binary(store.load_upstream_lock(), sl.engine_component)
+
+    if binary_path is not None and binary_path.is_file() and artifact is not None:
+        from chassis.bench.runner import BenchmarkRunner
+        from chassis.core.recovery import RecoveryJournalManager
+        from chassis.db.repos.benchmark_repo import BenchmarkRepository
+        from chassis.router.client import RouterClient
+
+        async def _run_quick() -> dict[str, Any]:
+            async with Database(ws.db_path) as db:
+                await db.migrate()
+                secrets = SecretsStore(ws)
+                router_url = format_http_url(connect_host_for_bind(settings.router_host), settings.router_port)
+                router_client = RouterClient(
+                    base_url=router_url,
+                    api_key_provider=lambda: secrets.get_secret("CHASSIS_ROUTER_API_KEY"),
+                    admin_token_provider=lambda: secrets.get_router_admin_token(),
+                )
+                runner_svc = BenchmarkRunner(
+                    workspace=ws,
+                    config_store=store,
+                    registry=reg,
+                    bench_repo=BenchmarkRepository(db),
+                    recovery=RecoveryJournalManager(ws),
+                    router_client=router_client,
+                    hw=hw,
+                )
+                run_id = await runner_svc.create_run(
+                    slot=sl,
+                    artifact=artifact,
+                    mode="quick",
+                    hw=hw,
+                )
+                return await runner_svc.execute_run(
+                    run_id=run_id,
+                    slot=sl,
+                    artifact=artifact,
+                    binary_path=binary_path,
+                    hw=hw,
+                    apply_calibration=calibrate,
+                )
+
+        result = asyncio.run(_run_quick())
+        updated_slot = store.load_slot(slot) or sl
+        payload = {
+            "slot_id": slot,
+            "mode": "quick",
+            "executed": True,
+            "calibrate": calibrate,
+            "calibrated": bool(calibrate and updated_slot.placement.calibrated_capacities_mib),
+            "status": result.get("status", "completed"),
+            "run_id": result.get("run_id"),
+            "summary": result.get("summary"),
+            "calibrated_capacities_mib": updated_slot.placement.calibrated_capacities_mib,
+        }
+        _emit(payload, as_json, f"Quick bench for {slot}: {payload['status']}")
+        if payload["status"] == "failed":
+            raise typer.Exit(code=1)
+        return
+
+    # Analytical fallback when engine binary or artifact is not yet provisioned
+    _emit(
+        {
+            "slot_id": slot,
+            "mode": "quick",
+            "executed": False,
+            "calibrate": calibrate,
+            "calibrated": calibrate,
+            "status": "analytical_only",
+            "reason": "engine binary or artifact not provisioned",
+            "calibrated_capacities_mib": sl.placement.calibrated_capacities_mib,
+        },
+        as_json,
+        f"Quick bench for {slot} (analytical fallback: engine binary or artifact not provisioned)",
+    )
+
+@router_app.command("status")
+def router_status(chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    ws = Workspace(chassis_home)
+    info = RouterLifecycleManager(ws, ConfigStore(ws).load_settings()).status()
+    _emit({"running": info.running, "pid": info.pid, "mode": info.mode, "listen_addr": info.listen_addr, "config_path": info.config_path, "binary_path": info.binary_path}, as_json, "Router running" if info.running else "Router not running")
+    if not info.running:
+        raise typer.Exit(code=1)
+
+@router_app.command("stop")
+def router_stop(chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    ws = Workspace(chassis_home)
+    stopped = RouterLifecycleManager(ws, ConfigStore(ws).load_settings()).stop()
+    _emit({"stopped": stopped, "running": False}, as_json, "Router stopped" if stopped else "Router not running")
+
+@router_app.command("start")
+def router_start(chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    import shutil as _sh
+    ws = Workspace(chassis_home)
+    ws.ensure_layout()
+    store = ConfigStore(ws)
+    settings = store.load_settings()
+    binary = None
+    with contextlib.suppress(Exception):
+        binary = ws.resolve_component_binary(store.load_upstream_lock(), "llama-swap")
+    if binary is None or not binary.is_file():
+        w = _sh.which("llama-swap")
+        binary = Path(w) if w else None
+    if binary is None:
+        _emit({"running": False, "error": "llama-swap binary not found"}, as_json, "llama-swap binary not found")
+        raise typer.Exit(code=1)
+    if not ws.llama_swap_yaml.exists():
+        try:
+            from chassis.core.config_store import atomic_write_text
+            from chassis.router.compiler import compile_llama_swap_config
+            hw = store.load_hardware() or probe_hardware(settings)
+            compiled = compile_llama_swap_config(workspace=ws, hw=hw, slots=store.list_slots(), roles=store.load_roles(), settings=settings)
+            atomic_write_text(ws.llama_swap_yaml, compiled.yaml_text)
+        except Exception:
+            pass
+    info = RouterLifecycleManager(ws, settings).ensure_running(binary)
+    _emit({"running": info.running, "pid": info.pid, "mode": info.mode, "listen_addr": info.listen_addr, "config_path": info.config_path, "binary_path": info.binary_path}, as_json, "Router started")
+    if not info.running:
+        raise typer.Exit(code=1)
+
+_roots_app = typer.Typer(help="Manage external model roots.", no_args_is_help=True)
+
+@_roots_app.command("add")
+def roots_add(directory: Annotated[Path, typer.Argument()], chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    ws = Workspace(chassis_home)
+    ws.ensure_layout()
+    reg = ArtifactRegistry(ws, ConfigStore(ws), engine_registry=build_registry(ws))
+    try:
+        roots = reg.add_external_root(directory)
+    except Exception as exc:
+        _emit({"error": str(exc)}, as_json, str(exc))
+        raise typer.Exit(code=1) from exc
+    _emit({"added": str(Path(directory).expanduser().resolve()), "roots": roots}, as_json, f"Added root {directory}")
+
+@_roots_app.command("list")
+def roots_list(chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    ws = Workspace(chassis_home)
+    reg = ArtifactRegistry(ws, ConfigStore(ws), engine_registry=build_registry(ws))
+    _emit(reg.list_roots(), as_json, "Roots listed")
+
+library_app.add_typer(_roots_app, name="roots")
 
 register_worker_commands(app)
 

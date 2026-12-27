@@ -511,6 +511,12 @@ class SettingsConfig(BaseModel):
     pending_downloads: list[PendingDownload] = Field(default_factory=list)
     vram_drift_threshold_pct: float = Field(default=10.0, gt=0.0)
     allow_engine_python_hooks: bool = False
+    require_local_auth: bool = False
+
+    @property
+    def bind_mode(self) -> str:
+        """'localhost' when daemon binds loopback, else 'non-localhost'."""
+        return "localhost" if self.daemon_host.strip().lower() in {"127.0.0.1", "localhost", "::1", "[::1]"} else "non-localhost"
 
 
 # ---------------------------------------------------------------------------
@@ -563,6 +569,18 @@ class LeaseRecord(BaseModel):
     power_profile: str | None = None
 
 
+class EphemeralWorkerRecord(BaseModel):
+    worker_id: str
+    pid: int = 0
+    pgid: int | None = None
+    systemd_scope: str | None = None
+    win_job_name: str | None = None
+    stop_event_name: str | None = None
+    port: int = 0
+    gpu_uuids: list[str] = Field(default_factory=list)
+    started_at: str = Field(default_factory=utc_now_iso)
+
+
 class RecoveryJournal(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
@@ -572,6 +590,7 @@ class RecoveryJournal(BaseModel):
     paused_slots: list[str] = Field(default_factory=list)
     auth_yaml_backup_path: str | None = None
     active_leases: dict[str, LeaseRecord] = Field(default_factory=dict)
+    ephemeral_workers: dict[str, EphemeralWorkerRecord] = Field(default_factory=dict)
 
     @field_validator("baseline_power_limits_w", mode="before")
     @classmethod
@@ -586,4 +605,5 @@ class RecoveryJournal(BaseModel):
             or self.paused_slots
             or self.auth_yaml_backup_path
             or self.active_leases
+            or self.ephemeral_workers
         )

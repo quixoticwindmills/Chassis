@@ -7,6 +7,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -250,6 +251,7 @@ def compile_llama_swap_config(
     chassis_executable: str | None = None,
     target_os: str | None = None,
     auth_enabled: bool | None = None,
+    worker_nonces: dict[str, str] | None = None,
 ) -> CompiledRouterConfig:
     """Compile Chassis slots, VirtualAliases, and RoleAlias modes into llama-swap YAML."""
     effective_settings = settings or SettingsConfig()
@@ -291,6 +293,7 @@ def compile_llama_swap_config(
     for slot, adapter in compilable_slots:
         adapter_timeout = int(getattr(adapter, "startup_timeout_s", 120) or 120)
         max_startup_timeout_s = max(max_startup_timeout_s, adapter_timeout)
+        worker_nonce = (worker_nonces or {}).get(slot.slot_id) or uuid.uuid4().hex[:8]
         cmd_parts = [
             *cmd_prefix,
             "_worker",
@@ -301,6 +304,8 @@ def compile_llama_swap_config(
             "--chassis-home",
             str(workspace.root),
         ]
+        if os_kind == "nt":
+            cmd_parts.extend(["--nonce", worker_nonce])
         manifest = getattr(adapter, "manifest", None)
         exclusive_gpu_pool = bool(
             getattr(getattr(manifest, "serving", None), "exclusive_gpu_pool_default", False)
@@ -333,6 +338,8 @@ def compile_llama_swap_config(
                 "${PORT}",
                 "--chassis-home",
                 str(workspace.root),
+                "--nonce",
+                worker_nonce,
             ]
             model_entry["cmdStop"] = _quote_cmd(stop_parts, target_os=os_kind)
 

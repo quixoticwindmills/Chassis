@@ -9,9 +9,11 @@ import threading
 from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
 from chassis.core.config_store import atomic_write_json, read_json
 from chassis.core.models import (
+    EphemeralWorkerRecord,
     LeaseRecord,
     RecoveryJournal,
     normalize_pci_bus_id,
@@ -28,6 +30,7 @@ PowerRestorer = Callable[[str, int], Awaitable[None]]
 RouterResumer = Callable[[list[str]], Awaitable[None]]
 AuthRestorer = Callable[[Path], Awaitable[None]]
 LeaseCleaner = Callable[[LeaseRecord], Awaitable[None]]
+EphemeralWorkerCleaner = Callable[[EphemeralWorkerRecord], Awaitable[None]]
 
 AUTH_NOT_EXISTED_SENTINEL = "__NO_PRIOR_AUTH_YAML__"
 
@@ -39,6 +42,7 @@ class RecoveryReport:
     resumed_slots: list[str] = field(default_factory=list)
     auth_restored: bool = False
     cleaned_leases: list[str] = field(default_factory=list)
+    reaped_workers: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
 
 
@@ -182,6 +186,32 @@ class RecoveryJournalManager:
             self._save_unlocked(journal)
             return journal
 
+    def record_ephemeral_worker(self, record: EphemeralWorkerRecord | str, **kwargs: Any) -> RecoveryJournal:
+        rec = record if isinstance(record, EphemeralWorkerRecord) else EphemeralWorkerRecord(worker_id=str(record), **kwargs)
+        with self._locked():
+            journal = self._load_unlocked()
+            journal.ephemeral_workers[rec.worker_id] = rec
+            self._save_unlocked(journal)
+            return journal
+
+    def clear_ephemeral_worker(self, worker_id: str) -> RecoveryJournal:
+        with self._locked():
+            journal = self._load_unlocked()
+            journal.ephemeral_workers.pop(worker_id, None)
+            self._save_unlocked(journal)
+            return journal
+
+    async def _default_ephemeral_cleaner(self, rec: EphemeralWorkerRecord) -> None:
+        if rec.pid and rec.pid != os.getpid():
+            if os.name == "posix":
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.kill(rec.pid, 15)
+            else:
+                with contextlib.suppress(Exception):
+                    import psutil
+
+                    psutil.Process(rec.pid).terminate()
+
     async def replay(
         self,
         *,
@@ -189,6 +219,7 @@ class RecoveryJournalManager:
         router_resumer: RouterResumer | None = None,
         auth_restorer: AuthRestorer | None = None,
         lease_cleaner: LeaseCleaner | None = None,
+        ephemeral_worker_cleaner: EphemeralWorkerCleaner | None = None,
     ) -> RecoveryReport:
         """Idempotently replay all dirty journal entries on daemon startup.
 
@@ -202,11 +233,44 @@ class RecoveryJournalManager:
                 return report
 
             cleaned_lease_ids: list[str] = []
+            reaped_worker_ids: list[str] = []
             auth_succeeded = False
             resumed_slot_set: set[str] | None = None
             restored_power_keys: list[str] = []
-
-            # 1. Clean orphaned leases
+            if journal.ephemeral_workers:
+                cleaner = ephemeral_worker_cleaner or self._default_ephemeral_cleaner
+                for wid, rec in list(journal.ephemeral_workers.items()):
+                    try:
+                        await cleaner(rec)
+                        reaped_worker_ids.append(wid)
+                        report.reaped_workers.append(wid)
+                    except Exception as exc:
+                        report.errors.append(f"ephemeral_worker:{wid}: {exc}")
+            if power_restorer is not None:
+                for pci_bus_id, watts in list(journal.baseline_power_limits_w.items()):
+                    try:
+                        await power_restorer(pci_bus_id, watts)
+                        restored_power_keys.append(pci_bus_id)
+                        report.restored_power_limits[pci_bus_id] = watts
+                    except Exception as exc:
+                        report.errors.append(f"power:{pci_bus_id}: {exc}")
+            # Resume paused slots BEFORE restoring auth.yaml: resumer callers
+            # (e.g. RouterClient) may authenticate with CHASSIS_ROUTER_ADMIN_TOKEN,
+            # which is only valid in the lease-restricted auth.yaml.
+            if journal.paused_slots and router_resumer is not None:
+                try:
+                    await router_resumer(list(journal.paused_slots))
+                    resumed_slot_set = set(journal.paused_slots)
+                    report.resumed_slots = list(journal.paused_slots)
+                except Exception as exc:
+                    report.errors.append(f"router_resume: {exc}")
+            if journal.auth_yaml_backup_path is not None and auth_restorer is not None:
+                try:
+                    await auth_restorer(Path(journal.auth_yaml_backup_path))
+                    auth_succeeded = True
+                    report.auth_restored = True
+                except Exception as exc:
+                    report.errors.append(f"auth_restore: {exc}")
             if lease_cleaner is not None:
                 for lease_id, lease in list(journal.active_leases.items()):
                     try:
@@ -216,38 +280,10 @@ class RecoveryJournalManager:
                     except Exception as exc:
                         report.errors.append(f"lease:{lease_id}: {exc}")
 
-            # 2. Restore auth.yaml backup (or sentinel when no prior auth.yaml existed)
-            if journal.auth_yaml_backup_path is not None and auth_restorer is not None:
-                backup_path = Path(journal.auth_yaml_backup_path)
-                try:
-                    await auth_restorer(backup_path)
-                    auth_succeeded = True
-                    report.auth_restored = True
-                except Exception as exc:
-                    report.errors.append(f"auth_restore: {exc}")
-
-            # 3. Resume paused llama-swap slots
-            if journal.paused_slots and router_resumer is not None:
-                slots_to_resume = list(journal.paused_slots)
-                try:
-                    await router_resumer(slots_to_resume)
-                    resumed_slot_set = set(slots_to_resume)
-                    report.resumed_slots = slots_to_resume
-                except Exception as exc:
-                    report.errors.append(f"router_resume: {exc}")
-
-            # 4. Restore baseline GPU power limits
-            if power_restorer is not None:
-                for pci_bus_id, watts in list(journal.baseline_power_limits_w.items()):
-                    try:
-                        await power_restorer(pci_bus_id, watts)
-                        restored_power_keys.append(pci_bus_id)
-                        report.restored_power_limits[pci_bus_id] = watts
-                    except Exception as exc:
-                        report.errors.append(f"power:{pci_bus_id}: {exc}")
-
             with self._locked():
                 current = self._load_unlocked()
+                for wid in reaped_worker_ids:
+                    current.ephemeral_workers.pop(wid, None)
                 for lease_id in cleaned_lease_ids:
                     current.active_leases.pop(lease_id, None)
                 if auth_succeeded:

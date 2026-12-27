@@ -26,7 +26,7 @@ async def test_db_wal_migrations_and_repositories(tmp_path: Path) -> None:
     db_path = tmp_path / "data" / "db" / "chassis.sqlite"
     async with Database(db_path) as db:
         applied_first = await db.migrate()
-        assert applied_first == [1, 2]
+        assert applied_first == [1, 2, 3]
         assert await db.journal_mode() == "wal"
 
         # Idempotent second migration call

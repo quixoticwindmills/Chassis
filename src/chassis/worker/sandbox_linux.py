@@ -174,6 +174,7 @@ def build_bwrap_argv(
     shm_size_bytes: int | None = None,
     tmpfs_size_bytes: int = DEFAULT_TMPFS_SIZE_BYTES,
     startup_timeout_s: float = 30.0,
+    cuda_cache_path: str = "/tmp/cuda-cache",
 ) -> list[str]:
     """Construct the `bwrap --unshare-net` argv wrapping `sandbox_init.py` and the engine."""
     bwrap_bin = shutil.which("bwrap")
@@ -209,10 +210,14 @@ def build_bwrap_argv(
             args.extend(["--ro-bind", etc_path, etc_path])
 
     args.extend(["--dev", "/dev", "--proc", "/proc"])
+    if Path("/sys/bus/pci").exists():
+        args.extend(["--ro-bind", "/sys/bus/pci", "/sys/bus/pci"])
     if tmpfs_size_bytes > 0:
         args.extend(["--size", str(int(tmpfs_size_bytes)), "--tmpfs", "/tmp"])
     else:
         args.extend(["--tmpfs", "/tmp"])
+    # Must come AFTER `--tmpfs /tmp`, otherwise /tmp shadows the cuda-cache tmpfs.
+    args.extend(["--tmpfs", cuda_cache_path, "--setenv", "CUDA_CACHE_PATH", cuda_cache_path])
     if shm_size_bytes is not None and shm_size_bytes > 0:
         args.extend(["--size", str(int(shm_size_bytes)), "--tmpfs", "/dev/shm"])
     else:

@@ -22,7 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from chassis import __version__
 from chassis.bench.runner import BenchmarkRunner
 from chassis.core.config_store import ConfigStore
-from chassis.core.models import HardwareProfile, LeaseRecord, SettingsConfig
+from chassis.core.models import EphemeralWorkerRecord, HardwareProfile, LeaseRecord, SettingsConfig
 from chassis.core.network import format_http_url
 from chassis.core.proc import is_pid_alive, read_process_cmdline
 from chassis.core.recovery import (
@@ -60,6 +60,7 @@ from chassis.hardware.power import (
     NoopPowerController,
     PowerController,
     bundled_priv_helper_sha256,
+    resolve_default_helper_path,
 )
 from chassis.hardware.probe import probe_hardware
 from chassis.hardware.telemetry import TelemetryCollector, TelemetrySnapshot
@@ -165,6 +166,8 @@ class DaemonState:
         self.workspace = workspace
         self.config_store = ConfigStore(workspace)
         self.secrets = SecretsStore(workspace)
+        self.secrets.ensure_router_admin_token()
+        self.secrets.ensure_daemon_token()
         self.recovery = RecoveryJournalManager(workspace)
         self.db = Database(workspace.db_path)
         self.telemetry_repo = TelemetryRepository(self.db)
@@ -183,6 +186,7 @@ class DaemonState:
         self.router_client = RouterClient(
             base_url=base_url,
             api_key_provider=lambda: self.secrets.get_secret("CHASSIS_ROUTER_API_KEY"),
+            admin_token_provider=lambda: self.secrets.get_router_admin_token(),
         )
 
         self.hardware: HardwareProfile = probe_hardware(settings, nvml_backend=nvml_backend)
@@ -199,7 +203,7 @@ class DaemonState:
         # Power controller (opt-in Linux sudoers helper; zero-sudo Noop default)
         if power_controller is not None:
             self.power_controller: PowerController = power_controller
-        elif settings.power_enabled and DEFAULT_LINUX_HELPER_PATH.is_file():
+        elif settings.power_enabled and resolve_default_helper_path().is_file():
             self.power_controller = LinuxSudoersPowerController(
                 expected_sha256=bundled_priv_helper_sha256(),
                 recovery_journal=self.recovery,
@@ -488,11 +492,26 @@ class DaemonState:
                 details={"worker_pid": lease.worker_pid, "terminated": killed},
             )
 
+        async def _clean_ephemeral_worker(rec: EphemeralWorkerRecord) -> None:
+            if rec.pid:
+                _terminate_orphaned_pid(rec.pid)
+                from chassis.worker.nvml_barrier import wait_for_nvml_vram_release
+
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(
+                        wait_for_nvml_vram_release,
+                        {rec.pid},
+                        gpu_uuids=rec.gpu_uuids or None,
+                        nvml_backend=self.nvml_backend,
+                        timeout_s=10.0,
+                    )
+
         self.boot_recovery_report = await self.recovery.replay(
             power_restorer=_restore_power,
             router_resumer=self._resume_journal_slots,
             auth_restorer=_restore_auth,
             lease_cleaner=_clean_orphaned_lease,
+            ephemeral_worker_cleaner=_clean_ephemeral_worker,
         )
 
         # 4. Load plugins, start lease reaper, EgressWatchdog, telemetry & router SSE

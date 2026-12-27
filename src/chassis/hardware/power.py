@@ -10,13 +10,58 @@ import re
 import stat
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from chassis.core.models import HardwareProfile, SettingsConfig, normalize_pci_bus_id
 from chassis.core.recovery import RecoveryJournalManager
 
 _PCI_RE = re.compile(r"^(?:[0-9a-f]{4,8}:)?[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
-DEFAULT_LINUX_HELPER_PATH = Path("/usr/local/libexec/chassis-priv-helper")
+DEFAULT_LINUX_HELPER_PATH = Path("/usr/local/libexec/chassis/priv-helper-v1")
+LEGACY_LINUX_HELPER_PATH = Path("/usr/local/libexec/chassis-priv-helper")
+
+
+def resolve_default_helper_path() -> Path:
+    """Prefer versioned priv-helper-v1, fall back to legacy path, default to versioned."""
+    if DEFAULT_LINUX_HELPER_PATH.is_file():
+        return DEFAULT_LINUX_HELPER_PATH
+    if LEGACY_LINUX_HELPER_PATH.is_file():
+        return LEGACY_LINUX_HELPER_PATH
+    return DEFAULT_LINUX_HELPER_PATH
+
+
+def verify_priv_helper(
+    helper_path: Path | None = None,
+    *,
+    expected_sha256: str | None = None,
+    check_ownership: bool = False,
+) -> dict[str, Any]:
+    """Verify installed helper SHA-256 against bundled helper; return report + remediation."""
+    path = Path(helper_path) if helper_path else resolve_default_helper_path()
+    expected = expected_sha256 or bundled_priv_helper_sha256()
+    actual = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() and not path.is_symlink() else None
+    ownership_ok = True
+    if check_ownership and os.name == "posix" and path.is_file():
+        st = path.stat()
+        ownership_ok = (st.st_uid == 0) and ((st.st_mode & 0o022) == 0)
+    ok = bool(actual and expected and actual.lower() == expected.lower() and ownership_ok)
+    remediation = []
+    if not ok:
+        remediation = [
+            f"sudo mkdir -p {path.parent} && sudo cp scripts/linux/chassis-priv-helper {path}",
+            f"sudo chown root:root {path} && sudo chmod 0755 {path}",
+            f"sudo install -m 0440 <(chassis power sudoers --helper-path {path}) /etc/sudoers.d/chassis",
+            "chassis power verify",
+        ]
+    return {
+        "installed": path.is_file(),
+        "path": str(path),
+        "sha256": actual,
+        "expected_sha256": expected,
+        "ownership_ok": ownership_ok,
+        "ok": ok,
+        "remediation": remediation,
+    }
+
 
 
 class PowerControlError(RuntimeError):
@@ -196,14 +241,14 @@ class LinuxSudoersPowerController:
     def __init__(
         self,
         *,
-        helper_path: Path = DEFAULT_LINUX_HELPER_PATH,
+        helper_path: Path | None = None,
         expected_sha256: str | None = None,
         recovery_journal: RecoveryJournalManager | None = None,
         settings: SettingsConfig | None = None,
         require_sha256: bool = False,
         check_ownership: bool = True,
     ) -> None:
-        self.helper_path = Path(helper_path)
+        self.helper_path = Path(helper_path) if helper_path else resolve_default_helper_path()
         self.expected_sha256 = expected_sha256
         self.recovery_journal = recovery_journal
         self.settings = settings or SettingsConfig()
@@ -358,10 +403,11 @@ class LinuxSudoersPowerController:
 
 def render_sudoers_snippet(
     user: str | None = None,
-    helper_path: Path = DEFAULT_LINUX_HELPER_PATH,
+    helper_path: Path | None = None,
     expected_sha256: str | None = None,
 ) -> str:
     """Render the minimal `/etc/sudoers.d/chassis` rule permitting only clamped `set-power`."""
+    helper_path = Path(helper_path) if helper_path else resolve_default_helper_path()
     username = user or os.environ.get("USER", "chassis")
     digest = expected_sha256 if expected_sha256 is not None else bundled_priv_helper_sha256()
     if digest:
