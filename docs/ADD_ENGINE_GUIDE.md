@@ -148,6 +148,12 @@ Boot an ephemeral `chassis _worker` canary (respects `serving.startup_timeout_s`
 chassis engine canary llama.cpp:ik_llama --artifact <artifact_id>
 ```
 
+If the manifest declares `provisioning.repo` and a `github_release` strategy, verify live asset-pattern matching, checksum discovery, and `--help` flag compatibility against GitHub Releases (see [UPDATE_GUIDE.md](UPDATE_GUIDE.md)):
+
+```bash
+.venv/bin/python scripts/check_upstreams.py --component <engine_id> --probe-binaries --strict
+```
+
 ---
 
 ## 7. Empirical Tuning (`tuning_knobs`)

@@ -17,9 +17,9 @@ This guide is structured for both **human maintainers** and **coding agents** up
 
 | Component ID | Upstream Repo | Launch Model | Native Doctor / Validate |
 | --- | --- | --- | --- |
-| `llama-swap` | `mostlygeek/llama-swap` (`v286` verified) | Decoupled sibling (`-watch-config`) | `llama-swap -config <tmp> -validate` (`authFile` `settings.path` + explicit grants, `capacity.pools`, `evict_cost`, `cmdStop` wait) + ephemeral contract canary |
-| `llama.cpp:baseline` | `ggml-org/llama.cpp` | CLI flags (`llama-server`) | `--help` flag diff + OpenAI/Anthropic SSE + sanity canary |
-| `llama.cpp:llamAmpere` | `JakeATX/llamAmpere` (`v0.9.3` verified) | CLI flags (`llama-server`, `sm_86`) | `--help` flag diff (`--preset`, `--moe-ram-mib`, `--sjkvarn-body-type`, `--spec-draft-n-min-adaptive`, `--draft-temp-scale`, `--embd-gpu`/`--embd-host`, `--moe-cache-prior*`, `--agent-loop-warn`/`--agent-loop-block`) + canary |
+| `llama-swap` | `mostlygeek/llama-swap` (`v286` verified) | Decoupled sibling (`-watch-config`) | `llama-swap -config <tmp> -validate` (`authFile` `settings.path` + explicit grants, `capacity.pools`, `evict_cost`, `cmdStop` wait, `*checksums.txt`, `linux-amd64`/`linux-arm64`/`windows-amd64`) + ephemeral contract canary |
+| `llama.cpp:baseline` | `ggml-org/llama.cpp` (`v1.2.0` / `b13368+` verified) | CLI flags (`llama-server`) | `nightly-tag.txt` pointer resolution, `llama-*-bin-*` CUDA 13/12/CPU patterns (excluding `cudart-*`), `--help` flag diff (`--no-chat-input-special`, `--no-webui`) + OpenAI/Anthropic SSE + sanity canary |
+| `llama.cpp:llamAmpere` | `JakeATX/llamAmpere` (`v0.9.4` verified) | CLI flags (`llama-server`, `sm_86`, prebuilt CUDA 12 `.tar`/`.zip` + `git_cmake`) | `--help` flag diff (`--preset`, `--moe-ram-mib`, `--sjkvarn-body-type`, `--spec-draft-n-min-adaptive`, `--draft-temp-scale`, `--embd-gpu`/`--embd-host`, `--moe-cache-prior*`, `--agent-loop-warn`/`--agent-loop-block`, `--ple`, `--kv-tier`, `--attn-sparse`, `--lsa-map`, `--spec-tree`, `--moe-cache`, `--cpu-moe`, `--loop-effort-map`) + canary |
 | `vllm:baseline` | `vllm-project/vllm` | Confined `uv` venv (`python -m vllm.entrypoints.openai.api_server`, `sm_80+`) | `--help` flag diff + `/health` + OpenAI SSE + canary |
 | `strata:baseline` | `niko1221/strata` | Synthesized `engine_config.json` | `serve --help` + JSON schema + canary |
 | `strata:basalt` | `jesdga95/basalt` (`v0.10.0` schema) | Synthesized `engine_config.json` (`sm_120`, OpenAI + Anthropic) | `basalt doctor` + CUDA 13 `cuBLAS` check + strict `basalt_config.schema.json` + canary |
@@ -30,6 +30,29 @@ This guide is structured for both **human maintainers** and **coding agents** up
 ---
 
 ## Step-by-Step Procedure (Human or Coding Agent)
+
+### 0. Audit Upstream Releases & Asset Patterns (Maintainer / Agent Entry Point)
+
+Before editing manifests or staging releases, run the automated upstream audit script against `docs/upstream_compat.json`:
+
+```bash
+# 1. Check all repo-backed manifests for version drift, asset-pattern mismatches,
+#    missing checksums, suspicious matches (e.g. cudart-*), or newly available prebuilts
+.venv/bin/python scripts/check_upstreams.py --strict
+
+# 2. Machine-readable JSON report for coding agents (optionally scoped to specific components)
+.venv/bin/python scripts/check_upstreams.py --component llama-swap --component llama.cpp:baseline --component llama.cpp:llamAmpere --json
+
+# 3. Live binary contract probe: download/stage matched host binary with SHA-256 verification,
+#    run `llama-swap -validate` against a real compiled config, or diff `--help` against all manifest flags
+.venv/bin/python scripts/check_upstreams.py --component llama-swap --probe-binaries --strict
+```
+
+After adapting manifests/tests for a new release and confirming `--probe-binaries --strict` + `pytest` pass, refresh `docs/upstream_compat.json`:
+
+```bash
+.venv/bin/python scripts/check_upstreams.py --component <id> --update-compat
+```
 
 ### 1. Stage & Assess Candidate Release
 
@@ -64,11 +87,11 @@ When `assess` reports `verdict: "fail"` — or before promoting any major upstre
    - **KV cache estimator sync:** If an engine adds new KV quant types (e.g., `sjkvarn4..8`), add their aliases and bits-per-element to `memory.kv_aliases` and `memory.kv_bits_per_element` in that engine's YAML manifest so analytical `n_ctx` seeding and the Web UI Memory Simulator stay in sync automatically.
    - **Test-double parity:** Update `tests/fakes/fake_llama_swap.py` whenever `llama-swap` changes accepted/rejected config keys or `authFile` grants so offline CI unit tests stay faithful to the real binary.
    - Validate any modified manifest with `chassis engine validate <path>`.
-4. Run the unified adapter contract suite and router compiler tests:
+4. Run the unified adapter contract suite, upstream audit unit tests, and router compiler tests:
    ```bash
-   pytest tests/contract/test_all_adapters.py tests/contract/test_adapter_llama_cpp.py tests/unit/test_router_compiler.py tests/unit/test_secrets_recovery.py tests/integration/test_update_canary.py
+   pytest tests/contract/test_all_adapters.py tests/contract/test_adapter_llama_cpp.py tests/unit/test_latest_upstream_support.py tests/unit/test_check_upstreams.py tests/unit/test_router_compiler.py tests/unit/test_secrets_recovery.py tests/integration/test_update_canary.py
    ```
-5. Re-run `chassis update assess` until `verdict` is `"pass"`.
+5. Re-run `scripts/check_upstreams.py --component <id> --probe-binaries --strict` (updating `docs/upstream_compat.json` with `--update-compat` once clean) and `chassis update assess` until `verdict` is `"pass"`.
 
 ### 3. Atomic Promotion
 

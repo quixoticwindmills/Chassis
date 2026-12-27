@@ -11,9 +11,11 @@ chassis/
 │   ├── ADD_ENGINE_GUIDE.md                # Human + coding-agent declarative engine authoring & tuning playbook
 │   ├── ADD_MODEL_GUIDE.md                 # Human + coding-agent model onboarding & architecture playbook
 │   ├── UPDATE_GUIDE.md                    # Human + coding-agent upstream update & assessment playbook
+│   ├── upstream_compat.json               # Checked-in last-verified upstream release tags & notes
 │   └── engine_manifest.schema.json        # Exported JSON Schema for EngineManifest YAML authoring & LSP validation
 ├── scripts/
 │   ├── linux/chassis-priv-helper          # Root-owned, SHA-256-pinned clamped NVML power helper
+│   ├── check_upstreams.py                 # Maintainer/agent live GitHub release, asset-pattern & binary contract auditor
 │   └── hil_gpu_smoke.py                   # Real-GPU hardware-in-the-loop verification script
 ├── src/chassis/
 │   ├── __init__.py
