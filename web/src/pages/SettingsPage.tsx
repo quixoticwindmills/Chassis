@@ -271,8 +271,8 @@ export function SettingsPage({
           <div>
             <h2 className="font-semibold text-sm">Roles &amp; Color Schema</h2>
             <p className="text-[var(--ch-muted)] mt-0.5">
-              Roles group Launchpad cards and tint their surface color. Toggle{" "}
-              <strong>Expose as API Role</strong> to publish a role as a stable API model name in{" "}
+              Roles group Launchpad cards and tint their accent stripe. Toggle{" "}
+              <strong>API Role</strong> to publish a role as a stable API model name in{" "}
               <code>llama-swap</code>.
             </p>
           </div>
@@ -290,23 +290,21 @@ export function SettingsPage({
           {draft.role_definitions.map((r, idx) => (
             <div
               key={`${r.id}-${idx}`}
-              className="p-3 rounded-lg ch-surface grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-center"
+              className="p-3 rounded-lg ch-surface flex flex-wrap items-center gap-2.5"
             >
-              <div className="sm:col-span-1 flex items-center">
-                <input
-                  type="color"
-                  value={r.color}
-                  onChange={(e) => updateRole(idx, { color: e.target.value })}
-                  className="w-7 h-7 rounded cursor-pointer border-0 bg-transparent"
-                  title="Role accent & card tint color"
-                />
-              </div>
+              <input
+                type="color"
+                value={r.color}
+                onChange={(e) => updateRole(idx, { color: e.target.value })}
+                className="w-7 h-7 rounded cursor-pointer border-0 bg-transparent shrink-0"
+                title="Role accent & card tint color"
+              />
               <input
                 type="text"
                 value={r.label}
                 onChange={(e) => updateRole(idx, { label: e.target.value })}
                 placeholder="Label"
-                className="sm:col-span-3 px-2.5 py-1.5 rounded-lg ch-btn font-medium"
+                className="w-32 px-2.5 py-1.5 rounded-lg ch-btn font-medium"
               />
               <input
                 type="text"
@@ -317,17 +315,17 @@ export function SettingsPage({
                   })
                 }
                 placeholder="slug"
-                className="sm:col-span-2 px-2.5 py-1.5 rounded-lg ch-btn font-mono"
+                className="w-36 px-2.5 py-1.5 rounded-lg ch-btn font-mono"
               />
               <input
                 type="text"
                 value={r.desc}
                 onChange={(e) => updateRole(idx, { desc: e.target.value })}
                 placeholder="Description"
-                className="sm:col-span-3 px-2.5 py-1.5 rounded-lg ch-btn"
+                className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-lg ch-btn"
               />
-              <div className="sm:col-span-3 flex items-center justify-between gap-2">
-                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <div className="flex items-center gap-2 shrink-0 ml-auto">
+                <label className="inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap">
                   <input
                     type="checkbox"
                     checked={r.api_exposed}

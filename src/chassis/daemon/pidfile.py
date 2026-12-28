@@ -97,6 +97,10 @@ def wait_for_health(host: str, port: int, *, timeout_s: float = 10.0) -> bool:
     return health_check(host, port, timeout=1.0)
 
 
+def daemon_log_path(workspace: Workspace) -> Path:
+    return workspace.logs_dir / "daemon.log"
+
+
 def status_dict(workspace: Workspace) -> dict[str, Any]:
     record = read_pidfile(workspace)
     alive = is_record_alive(record)
@@ -110,6 +114,7 @@ def status_dict(workspace: Workspace) -> dict[str, Any]:
         "port": record.port if record else None,
         "process_start_time": record.process_start_time if record else None,
         "pid_file": str(pid_file_path(workspace)),
+        "log_file": str(daemon_log_path(workspace)),
     }
 
 
@@ -152,10 +157,20 @@ def stop_record(workspace: Workspace, *, grace_s: float = 10.0) -> dict[str, Any
 
 
 def spawn_daemon(workspace: Workspace, host: str, port: int) -> int:
+    workspace.ensure_layout()
+    log_path = daemon_log_path(workspace)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
     argv = [sys.executable, "-m", "chassis.cli.main", "daemon", "start", "--foreground", "--host", host, "--port", str(port), "--chassis-home", str(workspace.root)]
-    kwargs: dict[str, Any] = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "close_fds": True}
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "env": workspace.confined_env(),
+        "close_fds": True,
+    }
     if os.name == "nt":
         kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     else:
         kwargs["start_new_session"] = True
-    return subprocess.Popen(argv, **kwargs).pid
+    with log_path.open("ab") as log_fh:
+        kwargs["stdout"] = log_fh
+        kwargs["stderr"] = log_fh
+        return subprocess.Popen(argv, **kwargs).pid

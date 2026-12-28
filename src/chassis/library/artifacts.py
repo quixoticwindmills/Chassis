@@ -588,24 +588,42 @@ def _count_base_models_in_dir(directory: Path) -> int:
     return count + len(seen_prefixes)
 
 
+_MANAGED_FORMAT_DIRS: frozenset[str] = frozenset(
+    {"gguf", "basalt", "ninfer", "strata", "exl3", "safetensors"}
+)
+
+
+def _companion_search_dirs(directory: Path) -> list[Path]:
+    """Return the artifact's directory plus sibling quant subdirs in managed layout."""
+    dirs = [directory]
+    parent = directory.parent
+    if parent.name.lower() in _MANAGED_FORMAT_DIRS and parent.is_dir():
+        for child in sorted(parent.iterdir()):
+            if child.is_dir() and child != directory:
+                dirs.append(child)
+    return dirs
+
+
 def _find_companion_file(
     directory: Path,
     patterns: tuple[str, ...],
     *,
     stem_prefix: str | None = None,
 ) -> str | None:
-    matches: list[Path] = []
-    for pat in patterns:
-        matches.extend(sorted(p for p in directory.glob(pat) if p.is_file()))
-    if not matches:
-        return None
-    if stem_prefix:
-        prefixed = [m for m in matches if m.name.lower().startswith(stem_prefix)]
-        if prefixed:
-            return str(prefixed[0].resolve())
-        if _count_base_models_in_dir(directory) > 1:
-            return None
-    return str(matches[0].resolve())
+    for search_dir in _companion_search_dirs(directory):
+        matches: list[Path] = []
+        for pat in patterns:
+            matches.extend(sorted(p for p in search_dir.glob(pat) if p.is_file()))
+        if not matches:
+            continue
+        if stem_prefix:
+            prefixed = [m for m in matches if m.name.lower().startswith(stem_prefix)]
+            if prefixed:
+                return str(prefixed[0].resolve())
+            if search_dir == directory and _count_base_models_in_dir(search_dir) > 1:
+                continue
+        return str(matches[0].resolve())
+    return None
 
 
 def _find_all_companion_files(
@@ -621,30 +639,31 @@ def _find_all_companion_files(
         ("media", ("*media*.gguf", "*projector*.gguf")),
         ("drafter", ("*draft*.gguf", "*dflash*.gguf", "*dflash*.basalt", "*mtp*.gguf")),
     )
-    allow_unprefixed = True
-    if stem_prefix and _count_base_models_in_dir(directory) > 1:
-        allow_unprefixed = False
     discovered: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for kind, globs in patterns:
-        for pat in globs:
-            for match in sorted(directory.glob(pat)):
-                if not match.is_file():
-                    continue
-                if stem_prefix and not allow_unprefixed and not match.name.lower().startswith(stem_prefix):
-                    continue
-                resolved = str(match.resolve())
-                if resolved in seen:
-                    continue
-                seen.add(resolved)
-                discovered.append(
-                    {
-                        "kind": kind,
-                        "name": match.name,
-                        "path": resolved,
-                        "size_bytes": match.stat().st_size,
-                    }
-                )
+    for search_dir in _companion_search_dirs(directory):
+        allow_unprefixed = True
+        if stem_prefix and search_dir == directory and _count_base_models_in_dir(search_dir) > 1:
+            allow_unprefixed = False
+        for kind, globs in patterns:
+            for pat in globs:
+                for match in sorted(search_dir.glob(pat)):
+                    if not match.is_file():
+                        continue
+                    if stem_prefix and not allow_unprefixed and not match.name.lower().startswith(stem_prefix):
+                        continue
+                    resolved = str(match.resolve())
+                    if resolved in seen:
+                        continue
+                    seen.add(resolved)
+                    discovered.append(
+                        {
+                            "kind": kind,
+                            "name": match.name,
+                            "path": resolved,
+                            "size_bytes": match.stat().st_size,
+                        }
+                    )
     return discovered
 
 

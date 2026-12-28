@@ -50,26 +50,46 @@ def test_setup_md_flow_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     hw = probe_hardware(nvml_backend=make_single_3090_nvml())
     monkeypatch.setattr("chassis.cli.main.probe_hardware", lambda *a, **k: hw)
 
-    # Fake llama-swap: only `-validate` is exercised by slot create --validate.
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    fake_swap = bin_dir / "llama-swap"
-    fake_swap.write_text("#!/bin/sh\nexit 0\n")
-    fake_swap.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{bin_dir}:{__import__('os').environ['PATH']}")
-
-    # power verify: bundled-helper comparison is environment-specific; make it pass.
-    monkeypatch.setattr(
-        "chassis.hardware.power.verify_priv_helper",
-        lambda *a, **k: {"installed": True, "path": "/usr/local/libexec/chassis/priv-helper-v1",
-                         "sha256": "a" * 64, "expected_sha256": "a" * 64, "ok": True, "remediation": []},
-    )
+    # Provision a confined fake llama-swap in upstream.lock.json (never relying on PATH fallback).
+    from chassis.core.config_store import ConfigStore
+    from chassis.core.models import ComponentLock, ComponentVersion
+    from chassis.core.workspace import Workspace
 
     recorded: list[str] = []
     kw = dict(recorded=recorded, home=home, models_dir=models_dir)
 
-    res = _invoke(["init", "--workspace-only", "--home", str(home), "--json"], **kw)
+    res = _invoke(["init", "--workspace-only", "--chassis-home", str(home), "--json"], **kw)
     assert json.loads(res.output)["workspace_only"] is True
+
+    # Stage confined fake llama-swap into data/bin/pkg/llama-swap/v286/llama-swap
+    ws = Workspace(home)
+    pkg_dir = ws.bin_pkg_dir / "llama-swap" / "v286"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    fake_swap = pkg_dir / "llama-swap"
+    fake_swap.write_text("#!/bin/sh\nexit 0\n")
+    fake_swap.chmod(0o755)
+    store = ConfigStore(ws)
+    lock = store.load_upstream_lock()
+    lock.components["llama-swap"] = ComponentLock(
+        active_version="v286",
+        versions={
+            "v286": ComponentVersion(
+                platform="linux-amd64",
+                asset="llama-swap-v286.tar.gz",
+                url="https://example.invalid/llama-swap-v286.tar.gz",
+                sha256="a" * 64,
+                install_dir="data/bin/pkg/llama-swap/v286",
+                binary_relpath="llama-swap",
+            )
+        },
+    )
+    store.save_upstream_lock(lock)
+
+    res = _invoke(["info", "--chassis-home", str(home), "--json"], **kw)
+    assert json.loads(res.output)["chassis_home"] == str(home.resolve())
+
+    res = _invoke(["doctor", "env", "--chassis-home", str(home), "--json"], **kw)
+    assert "clean_room_ready" in json.loads(res.output)
 
     res = _invoke(["hardware", "probe", "--save", "--chassis-home", str(home), "--json"], **kw)
     assert json.loads(res.output)["gpus"][0]["name"] == "NVIDIA GeForce RTX 3090"
@@ -106,12 +126,21 @@ def test_setup_md_flow_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     payload = json.loads(res.output)
     assert payload["daemon_host"] == "127.0.0.1" and payload["require_local_auth"] is False
 
+    # power verify: bundled-helper comparison is environment-specific; make it pass.
+    monkeypatch.setattr(
+        "chassis.hardware.power.verify_priv_helper",
+        lambda *a, **k: {"installed": True, "path": "/usr/local/libexec/chassis/priv-helper-v1",
+                         "sha256": "a" * 64, "expected_sha256": "a" * 64, "ok": True, "remediation": []},
+    )
+
     res = _invoke(["power", "verify", "--chassis-home", str(home), "--json"], **kw)
     assert json.loads(res.output)["ok"] is True
 
     res = _invoke(["bench", "quick", "--slot", "fake-model", "--calibrate",
                    "--chassis-home", str(home), "--json"], **kw)
-    assert json.loads(res.output)["calibrated"] is True
+    bench_out = json.loads(res.output)
+    assert bench_out["status"] == "analytical_only"
+    assert bench_out["analytical_fallback"] is True
 
     # No daemon is running in CI: status must report running=false with exit 1.
     recorded.append("chassis daemon status --chassis-home <path> --json")

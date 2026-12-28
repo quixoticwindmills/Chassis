@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import shlex
-import shutil
 import subprocess
 import sys
 import uuid
@@ -68,12 +67,13 @@ def _quote_cmd(parts: list[str], *, target_os: str) -> str:
 
 
 def _resolve_chassis_cmd_prefix(chassis_executable: str | None) -> list[str]:
-    """Resolve an absolute `chassis` command prefix so minimal systemd PATH never fails."""
+    """Resolve an absolute `chassis` command prefix bound to the active Python environment."""
     if chassis_executable is not None:
         return [chassis_executable]
-    found = shutil.which("chassis")
-    if found:
-        return [str(Path(found).resolve())]
+    exe_name = "chassis.exe" if os.name == "nt" else "chassis"
+    sibling = Path(sys.executable).resolve().parent / exe_name
+    if sibling.is_file() and (os.name == "nt" or os.access(sibling, os.X_OK)):
+        return [str(sibling)]
     return [sys.executable, "-m", "chassis.cli.main"]
 
 

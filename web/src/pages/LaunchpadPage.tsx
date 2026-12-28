@@ -157,7 +157,7 @@ export function LaunchpadPage({
       </div>
 
       {/* Role Filter Pills */}
-      <div className="flex items-center gap-1 overflow-x-auto pb-1">
+      <div className="flex flex-wrap items-center gap-1 pb-1">
         <button
           type="button"
           onClick={() => setRoleFilter("all")}
@@ -208,7 +208,7 @@ export function LaunchpadPage({
                 <h2 className="text-sm font-semibold tracking-tight">Starred Launches</h2>
                 <span className="text-xs tnum text-[var(--ch-muted)]">{starred.length}</span>
               </div>
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
+              <div className="grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] gap-3.5">
                 {starred.map(renderCard)}
               </div>
             </section>
@@ -229,7 +229,7 @@ export function LaunchpadPage({
                     </span>
                   )}
                 </div>
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
+                <div className="grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] gap-3.5">
                   {items.map(renderCard)}
                 </div>
               </section>
@@ -243,7 +243,7 @@ export function LaunchpadPage({
                 <span className="w-2.5 h-2.5 rounded-full bg-[var(--ch-muted)]" />
                 <h2 className="text-sm font-semibold tracking-tight">Unassigned</h2>
               </div>
-              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
+              <div className="grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] gap-3.5">
                 {unassigned.map(renderCard)}
               </div>
             </section>

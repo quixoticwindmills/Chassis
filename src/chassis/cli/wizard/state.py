@@ -189,6 +189,7 @@ class WizardConfig(BaseModel):
     install_uv: bool = True
     install_router: bool = True
     install_engines: bool = True
+    ignore_system_binaries: bool = False
     sandbox_profile: SandboxProfile = "direct"
     power_enabled: bool = False
     power_psu_cap_w: int | None = None

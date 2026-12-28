@@ -26,10 +26,50 @@ while [ "$_i" -lt "$_argc" ]; do
     *) set -- "$@" "$_arg" ;;
   esac
 done
+case "$CHASSIS_HOME" in
+  "~"*) CHASSIS_HOME="$HOME${CHASSIS_HOME#~}" ;;
+esac
+mkdir -p "$CHASSIS_HOME"
+CHASSIS_HOME=$(CDPATH= cd -- "$CHASSIS_HOME" && pwd -P 2>/dev/null || pwd)
 export CHASSIS_HOME
 export UV_PYTHON_INSTALL_DIR="$CHASSIS_HOME/data/python"
 export UV_CACHE_DIR="$CHASSIS_HOME/data/cache/uv"
-mkdir -p "$UV_PYTHON_INSTALL_DIR" "$UV_CACHE_DIR"
+export HF_HOME="$CHASSIS_HOME/data/cache/hf"
+export HF_HUB_CACHE="$HF_HOME/hub"
+export NPM_CONFIG_CACHE="$CHASSIS_HOME/data/cache/npm"
+export npm_config_cache="$CHASSIS_HOME/data/cache/npm"
+export XDG_CACHE_HOME="$CHASSIS_HOME/data/cache/xdg"
+mkdir -p "$UV_PYTHON_INSTALL_DIR" "$UV_CACHE_DIR" "$HF_HOME" "$HF_HUB_CACHE" "$NPM_CONFIG_CACHE" "$XDG_CACHE_HOME"
+printf '%s\n' "$CHASSIS_HOME" > "$ROOT_DIR/.chassis-home"
+cat > "$ROOT_DIR/chassis" <<'CHASSIS_LAUNCHER_EOF'
+#!/bin/sh
+set -eu
+ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ -n "${CHASSIS_HOME:-}" ]; then
+  :
+elif [ -f "$ROOT_DIR/.chassis-home" ]; then
+  CHASSIS_HOME=$(awk '!/^[[:space:]]*#/ && NF {print $1; exit}' "$ROOT_DIR/.chassis-home" 2>/dev/null || true)
+fi
+if [ -z "${CHASSIS_HOME:-}" ]; then
+  CHASSIS_HOME="$HOME/.local/share/chassis"
+fi
+case "$CHASSIS_HOME" in
+  "~"*) CHASSIS_HOME="$HOME${CHASSIS_HOME#~}" ;;
+  /*) ;;
+  *) CHASSIS_HOME="$ROOT_DIR/$CHASSIS_HOME" ;;
+esac
+export CHASSIS_HOME
+export UV_PYTHON_INSTALL_DIR="$CHASSIS_HOME/data/python"
+export UV_CACHE_DIR="$CHASSIS_HOME/data/cache/uv"
+export HF_HOME="$CHASSIS_HOME/data/cache/hf"
+export HF_HUB_CACHE="$HF_HOME/hub"
+export NPM_CONFIG_CACHE="$CHASSIS_HOME/data/cache/npm"
+export npm_config_cache="$CHASSIS_HOME/data/cache/npm"
+export XDG_CACHE_HOME="$CHASSIS_HOME/data/cache/xdg"
+mkdir -p "$UV_PYTHON_INSTALL_DIR" "$UV_CACHE_DIR" "$HF_HOME" "$HF_HUB_CACHE" "$NPM_CONFIG_CACHE" "$XDG_CACHE_HOME"
+exec "$ROOT_DIR/.venv/bin/chassis" "$@"
+CHASSIS_LAUNCHER_EOF
+chmod +x "$ROOT_DIR/chassis"
 VENV_DIR="$ROOT_DIR/.venv"
 CHASSIS_BIN="$VENV_DIR/bin/chassis"
 cd "$ROOT_DIR"
@@ -62,7 +102,7 @@ if [ ! -f "$ROOT_DIR/src/chassis/web/dist/index.html" ]; then
   fi
 fi
 if [ "$NO_WIZARD" -eq 1 ]; then
-  exec "$CHASSIS_BIN" init --workspace-only --home "$CHASSIS_HOME" --json
+  exec "$CHASSIS_BIN" init --workspace-only --chassis-home "$CHASSIS_HOME" --json
 else
   exec "$CHASSIS_BIN" init --chassis-home "$CHASSIS_HOME" "$@"
 fi

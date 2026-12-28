@@ -54,7 +54,13 @@ from chassis.core.network import connect_host_for_bind, format_http_url
 from chassis.core.paths import safe_resolve_under, validate_safe_segment
 from chassis.core.recovery import RecoveryJournalManager
 from chassis.core.secrets import SecretsStore
-from chassis.core.workspace import Workspace, WorkspaceError
+from chassis.core.workspace import (
+    Workspace,
+    WorkspaceError,
+    check_git_confinement_warnings,
+    default_chassis_home,
+    detect_git_repo_root,
+)
 from chassis.daemon.app import create_app
 from chassis.db.engine import Database
 from chassis.ecosystem.plugins import (
@@ -100,6 +106,8 @@ library_app = typer.Typer(help="Manage model library roots, scans, starters and 
 slot_app = typer.Typer(help="Manage slots.", no_args_is_help=True)
 security_app = typer.Typer(help="Configure security, sandbox and bind mode.", no_args_is_help=True)
 router_app = typer.Typer(help="Manage decoupled llama-swap router.", no_args_is_help=True)
+doctor_app = typer.Typer(help="Run environment and installation diagnostics.", no_args_is_help=True)
+secrets_app = typer.Typer(help="Manage Chassis secrets.", no_args_is_help=True)
 app.add_typer(daemon_app, name="daemon")
 app.add_typer(hardware_app, name="hardware")
 app.add_typer(library_app, name="library")
@@ -115,6 +123,8 @@ app.add_typer(power_app, name="power")
 app.add_typer(update_app, name="update")
 app.add_typer(plugin_app, name="plugin")
 app.add_typer(engine_app, name="engine")
+app.add_typer(doctor_app, name="doctor")
+app.add_typer(secrets_app, name="secrets")
 
 
 @app.callback()
@@ -123,9 +133,106 @@ def main() -> None:
 
 
 @app.command()
-def version() -> None:
+def version(
+    chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
     """Print the Chassis version."""
+    if as_json:
+        ws = Workspace(chassis_home)
+        typer.echo(
+            json.dumps(
+                {
+                    "version": __version__,
+                    "chassis_home": str(ws.root),
+                    "resolution_source": ws.resolution_source,
+                },
+                indent=2,
+            )
+        )
+        return
     typer.echo(f"chassis {__version__}")
+
+
+def _build_env_info(ws: Workspace) -> dict[str, Any]:
+    confined = ws.confined_env({})
+    lock = ConfigStore(ws).load_upstream_lock()
+    provisioned: dict[str, Any] = {}
+    for component_id, c in lock.components.items():
+        try:
+            resolved: Path | None = ws.resolve_component_binary(lock, component_id)
+        except Exception:
+            resolved = None
+        provisioned[component_id] = {
+            "active_version": c.active_version,
+            "local_binary": c.local_binary,
+            "resolved_binary": str(resolved) if resolved else None,
+        }
+    repo = detect_git_repo_root(ws.root)
+    return {
+        "version": __version__,
+        "chassis_home": str(ws.root),
+        "resolution_source": ws.resolution_source,
+        "default_chassis_home": str(default_chassis_home()),
+        "git_repo_root": str(repo) if repo else None,
+        "git_warnings": check_git_confinement_warnings(ws.root),
+        "confined_env": {
+            key: confined[key]
+            for key in (
+                "CHASSIS_HOME",
+                "UV_PYTHON_INSTALL_DIR",
+                "UV_CACHE_DIR",
+                "HF_HOME",
+                "HF_HUB_CACHE",
+                "NPM_CONFIG_CACHE",
+                "XDG_CACHE_HOME",
+            )
+            if key in confined
+        },
+        "provisioned_components": provisioned,
+    }
+
+
+@app.command("info")
+def chassis_info(
+    chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Show Chassis environment and installation info."""
+    ws = Workspace(chassis_home)
+    _emit(_build_env_info(ws), as_json, f"chassis {__version__} at {ws.root}")
+
+
+@doctor_app.command("env")
+def doctor_env(
+    chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Diagnose environment confinement and external binaries/caches."""
+    import shutil as _sh
+
+    ws = Workspace(chassis_home)
+    payload = _build_env_info(ws)
+    external_binaries: dict[str, str] = {}
+    for name in ["llama-swap", "llama-server", "basalt", "strata", "ninfer-serve", "vllm"]:
+        found = _sh.which(name)
+        if found:
+            resolved = Path(found).resolve()
+            if not resolved.is_relative_to(ws.root):
+                external_binaries[name] = str(resolved)
+    candidates = [
+        Path.home() / ".cache" / "huggingface",
+        Path.home() / ".npm",
+        Path.home() / ".cache" / "uv",
+        Path.home() / ".local" / "share" / "uv",
+    ]
+    external_caches = [
+        str(c) for c in candidates if c.exists() and not c.resolve().is_relative_to(ws.root)
+    ]
+    payload["external_binaries_on_path"] = external_binaries
+    payload["external_caches_present"] = external_caches
+    payload["clean_room_ready"] = not external_binaries and not payload["git_warnings"]
+    _emit(payload, as_json, "Environment diagnostics")
 
 
 @app.command()
@@ -144,6 +251,7 @@ def init(
     config: Annotated[Path | None, typer.Option("--config", help="YAML config file for headless init")] = None,
     workspace_only: Annotated[bool, typer.Option("--workspace-only", help="Only create CHASSIS_HOME, migrate DB and init secrets/auth")] = False,
     home: Annotated[Path | None, typer.Option("--home", help="Alias for --chassis-home")] = None,
+    ignore_system_binaries: Annotated[bool, typer.Option("--ignore-system-binaries", help="Ignore pre-installed LLM binaries on PATH during wizard setup")] = False,
     as_json: Annotated[bool, typer.Option("--json", help="Emit JSON")] = False,
 ) -> None:
     """Run the guided hardware-adaptive Chassis setup wizard."""
@@ -166,13 +274,21 @@ def init(
             async with Database(ws.db_path) as db:
                 return await db.migrate()
         applied = asyncio.run(_migrate())
-        payload = {"chassis_home": str(ws.root), "workspace_only": True, "migrations_applied": applied, "secrets_env": str(ws.secrets_env), "auth_yaml": str(ws.auth_yaml), "has_router_admin_token": bool(secrets.get_secret("CHASSIS_ROUTER_ADMIN_TOKEN")), "has_daemon_token": bool(secrets.get_secret("CHASSIS_DAEMON_TOKEN"))}
+        payload = {"chassis_home": str(ws.root), "workspace_only": True, "migrations_applied": applied, "secrets_env": str(ws.secrets_env), "auth_yaml": str(ws.auth_yaml), "has_router_admin_token": bool(secrets.get_secret("CHASSIS_ROUTER_ADMIN_TOKEN")), "has_daemon_token": bool(secrets.get_secret("CHASSIS_DAEMON_TOKEN")), "warnings": check_git_confinement_warnings(ws.root)}
         if as_json:
             typer.echo(json.dumps(payload, indent=2))
         else:
             typer.echo(f"Workspace initialized at {ws.root}")
         return
     if non_interactive:
+        if config is None and ignore_system_binaries:
+            import tempfile
+
+            import yaml as _yaml
+
+            with tempfile.NamedTemporaryFile("w", suffix=".yaml", delete=False, encoding="utf-8") as _tmp:
+                _yaml.safe_dump({"ignore_system_binaries": True}, _tmp)
+                config = Path(_tmp.name)
         summary = run_non_interactive_wizard(
             config, chassis_home=chassis_home, provision_local=provision
         )
@@ -180,6 +296,7 @@ def init(
         return
 
     initial_cfg = load_wizard_config_yaml(config) if config is not None else WizardConfig()
+    initial_cfg.ignore_system_binaries = ignore_system_binaries
     if chassis_home is not None:
         initial_cfg.chassis_home = str(chassis_home)
 
@@ -243,7 +360,7 @@ def daemon_start(host: Annotated[str | None, typer.Option("--host")] = None, por
     pid = pf.spawn_daemon(ws, bh, bp)
     healthy = pf.wait_for_health(bh, bp, timeout_s=10.0)
     rec = pf.read_pidfile(ws)
-    payload = {"running": True, "healthy": healthy, "pid": rec.pid if rec else pid, "host": bh, "port": bp, "started_at": rec.started_at if rec else None, "process_start_time": rec.process_start_time if rec else None, "pid_file": str(pf.pid_file_path(ws))}
+    payload = {"running": True, "healthy": healthy, "pid": rec.pid if rec else pid, "host": bh, "port": bp, "started_at": rec.started_at if rec else None, "process_start_time": rec.process_start_time if rec else None, "pid_file": str(pf.pid_file_path(ws)), "log_file": str(pf.daemon_log_path(ws))}
     _emit(payload, as_json, f"Daemon started (pid {payload['pid']}) at http://{bh}:{bp}")
     if not healthy:
         raise typer.Exit(code=1)
@@ -273,7 +390,7 @@ def daemon_restart(host: Annotated[str | None, typer.Option("--host")] = None, p
     pid = pf.spawn_daemon(ws, bh, bp)
     healthy = pf.wait_for_health(bh, bp, timeout_s=10.0)
     rec = pf.read_pidfile(ws)
-    payload = {"running": True, "healthy": healthy, "pid": rec.pid if rec else pid, "host": bh, "port": bp, "started_at": rec.started_at if rec else None, "process_start_time": rec.process_start_time if rec else None, "pid_file": str(pf.pid_file_path(ws))}
+    payload = {"running": True, "healthy": healthy, "pid": rec.pid if rec else pid, "host": bh, "port": bp, "started_at": rec.started_at if rec else None, "process_start_time": rec.process_start_time if rec else None, "pid_file": str(pf.pid_file_path(ws)), "log_file": str(pf.daemon_log_path(ws))}
     _emit(payload, as_json, f"Daemon restarted (pid {payload['pid']})")
     if not healthy:
         raise typer.Exit(code=1)
@@ -608,8 +725,13 @@ def bench_run(
     router_info = RouterLifecycleManager(ws, settings).status()
     router_client: RouterClient | None = None
     if router_info.running:
+        secrets = SecretsStore(ws)
         router_url = format_http_url(connect_host_for_bind(settings.router_host), settings.router_port)
-        router_client = RouterClient(router_url)
+        router_client = RouterClient(
+            base_url=router_url,
+            api_key_provider=lambda: secrets.get_secret('CHASSIS_ROUTER_API_KEY'),
+            admin_token_provider=lambda: secrets.get_router_admin_token(),
+        )
 
     async def _run() -> dict:
         async with Database(ws.db_path) as db:
@@ -642,6 +764,7 @@ def bench_run(
                 template_path=template_path,
                 lora_paths=lora_paths,
                 pause_router=router_client is not None,
+                log_path=ws.logs_dir / f'bench_{run_id}.log',
             )
 
     typer.echo(json.dumps(asyncio.run(_run()), indent=2))
@@ -1185,14 +1308,20 @@ def engine_doctor(
     try:
         adapter = reg.get(engine_id)
     except KeyError as exc:
-        typer.echo(str(exc), err=True)
+        if as_json:
+            typer.echo(json.dumps({"engine_id": engine_id, "healthy": False, "error": str(exc)}, indent=2))
+        else:
+            typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from exc
 
     lock = store.load_upstream_lock()
     try:
         binary_path = ws.resolve_component_binary(lock, engine_id)
     except WorkspaceError as exc:
-        typer.echo(str(exc), err=True)
+        if as_json:
+            typer.echo(json.dumps({"engine_id": engine_id, "healthy": False, "error": str(exc)}, indent=2))
+        else:
+            typer.echo(str(exc), err=True)
         raise typer.Exit(code=1) from exc
 
     result = asyncio.run(adapter.doctor(binary_path, hw))
@@ -1271,6 +1400,100 @@ def engine_canary(
         raise typer.Exit(code=1)
 
 
+
+# ---------------------------------------------------------------------------
+# `chassis secrets` subcommands
+# ---------------------------------------------------------------------------
+
+
+@secrets_app.command("set")
+def secrets_set(
+    key: Annotated[str, typer.Argument()],
+    from_stdin: Annotated[bool, typer.Option("--stdin", help="Read secret value from stdin")] = False,
+    from_file: Annotated[Path | None, typer.Option("--from-file", help="Read secret value from a file")] = None,
+    prompt: Annotated[bool, typer.Option("--prompt", help="Prompt interactively with hidden input")] = False,
+    chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Set a secret value (via --prompt, --stdin, or --from-file; value never echoed)."""
+    import getpass as _getpass
+
+    if from_stdin:
+        value = sys.stdin.read().rstrip("\r\n")
+    elif from_file is not None:
+        value = from_file.read_text(encoding="utf-8").rstrip("\r\n")
+    elif prompt or sys.stdin.isatty():
+        value = _getpass.getpass(f"Enter value for {key} (input hidden): ").rstrip("\r\n")
+    else:
+        typer.echo("Provide --prompt, --stdin, or --from-file", err=True)
+        raise typer.Exit(code=1)
+    if not value:
+        typer.echo("Secret value is empty", err=True)
+        raise typer.Exit(code=1)
+    ws = Workspace(chassis_home)
+    ws.ensure_layout()
+    SecretsStore(ws).set_secret(key, value)
+    _emit({"key": key, "set": True, "length": len(value), "secrets_env": str(ws.secrets_env)}, as_json, f"Set secret {key}")
+
+
+@secrets_app.command("status")
+def secrets_status(
+    chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Show secret presence/lengths without echoing values."""
+    ws = Workspace(chassis_home)
+    store = SecretsStore(ws)
+    env = store.load_env()
+    auth_keys = store.load_auth_keys()
+    _emit(
+        {
+            "secrets_env": str(ws.secrets_env),
+            "secrets": {k: {"present": True, "length": len(v)} for k, v in env.items()},
+            "auth_yaml": str(ws.auth_yaml),
+            "auth_key_count": len(auth_keys),
+        },
+        as_json,
+        "Secrets status",
+    )
+
+
+@secrets_app.command("unset")
+def secrets_unset(
+    key: Annotated[str, typer.Argument()],
+    chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Delete a secret by key."""
+    ws = Workspace(chassis_home)
+    removed = SecretsStore(ws).delete_secret(key)
+    _emit({"key": key, "removed": removed}, as_json, f"Removed secret {key}" if removed else f"Secret {key} not present")
+
+
+@secrets_app.command("mint-router-key")
+def secrets_mint_router_key(
+    save_as_env: Annotated[bool, typer.Option("--save-as-env/--no-save-as-env")] = True,
+    chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Mint a router API key (raw value never echoed)."""
+    ws = Workspace(chassis_home)
+    ws.ensure_layout()
+    raw, hashed = SecretsStore(ws).add_router_api_key()
+    if save_as_env:
+        SecretsStore(ws).set_secret("CHASSIS_ROUTER_API_KEY", raw)
+    _emit(
+        {
+            "minted": True,
+            "saved_as": "CHASSIS_ROUTER_API_KEY" if save_as_env else None,
+            "hash_prefix": hashed[:19],
+            "auth_yaml": str(ws.auth_yaml),
+        },
+        as_json,
+        "Minted router API key",
+    )
+
+
 # --- Phase 3.2 atomic --json primitives ---
 @hardware_app.command("probe")
 def hardware_probe(save: Annotated[bool, typer.Option("--save")] = False, chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
@@ -1324,15 +1547,39 @@ def engine_catalog(match_hardware: Annotated[bool, typer.Option("--match-hardwar
     store = ConfigStore(ws)
     hw = store.load_hardware() or probe_hardware(store.load_settings())
     reg = build_registry(ws)
+    from chassis.engines.manifest import parse_version_tuple
+
     rows = []
     for m in sorted(reg.list_manifests(), key=lambda x: (-x.priority, x.id)):
         matches = reg.get(m.id).matches_hardware(hw)
         if match_hardware and not matches:
             continue
-        rows.append({"id": m.id, "tier": m.tier, "extends": m.extends, "default_on_match": m.default_on_match, "priority": m.priority, "formats": [a.format for a in m.accepts], "matches_hardware": matches})
+        runtime_blockers: list[str] = []
+        catalog_warnings: list[str] = []
+        readiness = hw.runtime_readiness
+        if any("cublas" in str(lib).lower() and "13" in str(lib) for lib in m.runtime_prereqs.required_libs) and readiness and not readiness.cublas_13_available:
+            runtime_blockers.append("Missing CUDA 13 cuBLAS (libcublas.so.13)")
+        if m.runtime_prereqs.cuda_min and hw.cuda_version:
+            host_cuda = parse_version_tuple(hw.cuda_version)
+            if host_cuda and tuple(host_cuda) < tuple(m.runtime_prereqs.cuda_min):
+                runtime_blockers.append(f"Host CUDA {hw.cuda_version} below required CUDA {m.runtime_prereqs.cuda_min[0]}.{m.runtime_prereqs.cuda_min[1]}")
+        strategy = m.provisioning.strategies[0].method if m.provisioning.strategies else None
+        if strategy == "uv_venv" and readiness and not readiness.uv_available:
+            runtime_blockers.append("uv not installed")
+        if strategy == "git_cmake" and readiness and (not readiness.git_available or not readiness.cmake_available):
+            catalog_warnings.append("Requires git and cmake to build from source")
+        if strategy == "uv_venv":
+            estimated_install_mb: int | None = 4500 if "vllm" in m.id else 1500
+        elif strategy == "github_release":
+            estimated_install_mb = 150
+        elif strategy == "git_cmake":
+            estimated_install_mb = 500
+        else:
+            estimated_install_mb = None
+        rows.append({"id": m.id, "tier": m.tier, "extends": m.extends, "default_on_match": m.default_on_match, "priority": m.priority, "formats": [a.format for a in m.accepts], "matches_hardware": matches, "strategy": strategy, "estimated_install_mb": estimated_install_mb, "runtime_blockers": runtime_blockers, "warnings": catalog_warnings, "ready_to_install": bool(matches and not runtime_blockers)})
     _emit(rows, as_json, f"{len(rows)} engine(s)")
 
-def _compile_and_promote_router(ws: Workspace, store: ConfigStore, settings: Any) -> tuple[bool, str | None]:
+def _compile_and_promote_router(ws: Workspace, store: ConfigStore, settings: Any, *, allow_system_llama_swap: bool = False) -> tuple[bool, str | None, list[str]]:
     """Compile llama-swap.yaml and validate via `llama-swap -validate` when available."""
     import shutil as _sh
 
@@ -1347,23 +1594,139 @@ def _compile_and_promote_router(ws: Workspace, store: ConfigStore, settings: Any
     compiled = compile_llama_swap_config(
         workspace=ws, hw=hw, slots=store.list_slots(), roles=store.load_roles(), settings=settings
     )
+    warnings: list[str] = []
     binary: Path | None = None
     try:
         binary = ws.resolve_component_binary(store.load_upstream_lock(), "llama-swap")
     except Exception:
+        binary = None
+    if binary is None and allow_system_llama_swap:
         w = _sh.which("llama-swap")
-        binary = Path(w) if w else None
+        if w:
+            binary = Path(w)
+            warnings.append(f"Using external system llama-swap on PATH: {binary} (--allow-system-llama-swap)")
     if binary and binary.is_file():
         stage_and_promote_router_config(workspace=ws, compiled=compiled, validator=make_llama_swap_validator(binary))
-        return True, None
+        return True, None, warnings
     atomic_write_text(ws.llama_swap_yaml, compiled.yaml_text)
-    return False, None
+    if binary is None:
+        return False, "llama-swap not provisioned in upstream.lock.json; run 'chassis engine install llama-swap'", warnings
+    return False, None, warnings
+
+
+def _resolve_gpu_bindings(hw: Any, gpu_selectors: list[str] | None) -> list[SlotGpuBinding]:
+    if not gpu_selectors:
+        return [SlotGpuBinding(pool=hw.gpus[0].pool, pci_bus_id=hw.gpus[0].pci_bus_id, gpu_uuid=hw.gpus[0].gpu_uuid)] if hw.gpus else []
+    bindings: list[SlotGpuBinding] = []
+    seen: set[str] = set()
+    for selector in gpu_selectors:
+        match = next(
+            (g for g in hw.gpus if selector.lower() in {g.pool.lower(), g.pci_bus_id.lower(), g.gpu_uuid.lower()}),
+            None,
+        )
+        if match is None:
+            available = ", ".join(g.pool for g in hw.gpus) or "none"
+            raise ValueError(f"GPU {selector!r} not found; available GPUs: {available}")
+        if match.gpu_uuid not in seen:
+            seen.add(match.gpu_uuid)
+            bindings.append(SlotGpuBinding(pool=match.pool, pci_bus_id=match.pci_bus_id, gpu_uuid=match.gpu_uuid))
+    return bindings
+
+
+def _parse_kv_quant(
+    kv_quant: str | None,
+    kv_k: str | None,
+    kv_v: str | None,
+    *,
+    default_k: str = "q8_0",
+    default_v: str = "q8_0",
+) -> tuple[str, str]:
+    k, v = default_k, default_v
+    if kv_quant:
+        raw = kv_quant.strip()
+        if ":" in raw:
+            left, right = raw.split(":", 1)
+            k = left.strip() or k
+            v = right.strip() or v
+        elif raw:
+            k = raw
+            v = raw
+    if kv_k:
+        k = kv_k.strip()
+    if kv_v:
+        v = kv_v.strip()
+    return k, v
+
+
+def _coerce_override_value(raw: str) -> Any:
+    val = raw.strip()
+    low = val.lower()
+    if low in {"true", "yes"}:
+        return True
+    if low in {"false", "no"}:
+        return False
+    if low in {"null", "none"}:
+        return None
+    try:
+        return int(val)
+    except ValueError:
+        pass
+    try:
+        return float(val)
+    except ValueError:
+        pass
+    return val
+
+
+def _parse_key_value_items(items: list[str] | None, *, flag_name: str, coerce: bool = True) -> dict[str, Any]:
+    parsed: dict[str, Any] = {}
+    for item in items or []:
+        if "=" not in item:
+            raise ValueError(f"Invalid {flag_name} value {item!r}: expected KEY=VALUE")
+        key, raw_val = item.split("=", 1)
+        key = key.strip()
+        if not key:
+            raise ValueError(f"Invalid {flag_name} value {item!r}: key cannot be empty")
+        parsed[key] = _coerce_override_value(raw_val) if coerce else raw_val
+    return parsed
+
+
+def _resolve_companion_path(raw: Path | None, *, flag_name: str) -> str | None:
+    if raw is None:
+        return None
+    resolved = raw.expanduser().resolve()
+    if not resolved.is_file():
+        raise ValueError(f"{flag_name} path does not exist or is not a file: {resolved}")
+    return str(resolved)
 
 
 @slot_app.command("create")
-def slot_create(slot_id: Annotated[str, typer.Argument()], artifact: Annotated[str | None, typer.Option("--artifact")] = None, engine: Annotated[str | None, typer.Option("--engine")] = None, display_name: Annotated[str | None, typer.Option("--display-name")] = None, n_ctx: Annotated[int, typer.Option("--n-ctx")] = 8192, parallel: Annotated[int, typer.Option("--parallel")] = 1, sandbox: Annotated[str | None, typer.Option("--sandbox")] = None, validate: Annotated[bool, typer.Option("--validate")] = False, chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+def slot_create(
+    slot_id: Annotated[str, typer.Argument()],
+    artifact: Annotated[str | None, typer.Option("--artifact")] = None,
+    engine: Annotated[str | None, typer.Option("--engine")] = None,
+    display_name: Annotated[str | None, typer.Option("--display-name")] = None,
+    n_ctx: Annotated[int, typer.Option("--n-ctx")] = 8192,
+    parallel: Annotated[int, typer.Option("--parallel")] = 1,
+    kv_quant: Annotated[str | None, typer.Option("--kv-quant", help="KV cache quant for both K and V (e.g. sjkvarn4) or K:V pair (e.g. q8_0:q4_0).")] = None,
+    kv_k: Annotated[str | None, typer.Option("--kv-k", help="KV cache quant for K (overrides --kv-quant).")] = None,
+    kv_v: Annotated[str | None, typer.Option("--kv-v", help="KV cache quant for V (overrides --kv-quant).")] = None,
+    drafter: Annotated[Path | None, typer.Option("--drafter", help="Path to a speculative/DFlash draft model GGUF; enables drafter automatically.")] = None,
+    mmproj: Annotated[Path | None, typer.Option("--mmproj", help="Path to a vision/multimodal projector file.")] = None,
+    engine_override: Annotated[list[str] | None, typer.Option("--engine-override", "--override", help="Repeatable KEY=VALUE engine config override (e.g. spec_type=draft-dflash).")] = None,
+    extra_arg: Annotated[list[str] | None, typer.Option("--extra-arg", help="Repeatable raw CLI argument passed to the engine.")] = None,
+    extra_env: Annotated[list[str] | None, typer.Option("--extra-env", help="Repeatable KEY=VALUE environment variable for the worker.")] = None,
+    offload_strategy: Annotated[str | None, typer.Option("--offload-strategy", help="Placement offload strategy (e.g. vram_only, moe_ram_offload).")] = None,
+    reasoning_mode: Annotated[str | None, typer.Option("--reasoning-mode", help="Reasoning mode (off, on, auto).")] = None,
+    sandbox: Annotated[str | None, typer.Option("--sandbox")] = None,
+    gpu: Annotated[list[str] | None, typer.Option("--gpu")] = None,
+    allow_system_llama_swap: Annotated[bool, typer.Option("--allow-system-llama-swap")] = False,
+    validate: Annotated[bool, typer.Option("--validate")] = False,
+    chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    from chassis.core.models import KvQuant as _KV
     from chassis.core.models import SlotConfig as _SC
-    from chassis.core.models import SlotGpuBinding as _SGB
     from chassis.core.models import SlotPlacement as _SP
     from chassis.core.models import SlotRuntime as _SR
     ws = Workspace(chassis_home)
@@ -1371,36 +1734,298 @@ def slot_create(slot_id: Annotated[str, typer.Argument()], artifact: Annotated[s
     store = ConfigStore(ws)
     settings = store.load_settings()
     hw = store.load_hardware() or probe_hardware(settings)
-    gpu_bindings = (
-        [_SGB(pool=hw.gpus[0].pool, pci_bus_id=hw.gpus[0].pci_bus_id, gpu_uuid=hw.gpus[0].gpu_uuid)]
-        if hw.gpus
-        else []
-    )
-    slot = _SC(
-        slot_id=slot_id,
-        display_name=display_name or slot_id,
-        artifact_id=artifact or "unknown",
-        engine_component=engine or "llama.cpp:baseline",
-        sandbox_profile=sandbox or settings.sandbox_default,
-        placement=_SP(gpus=gpu_bindings),
-        runtime=_SR(n_ctx=n_ctx, parallel=parallel),
-    )
+    try:
+        gpu_bindings = _resolve_gpu_bindings(hw, gpu)
+        k_val, v_val = _parse_kv_quant(kv_quant, kv_k, kv_v)
+        drafter_str = _resolve_companion_path(drafter, flag_name="--drafter")
+        mmproj_str = _resolve_companion_path(mmproj, flag_name="--mmproj")
+        overrides = _parse_key_value_items(engine_override, flag_name="--engine-override", coerce=True)
+        env_map = _parse_key_value_items(extra_env, flag_name="--extra-env", coerce=False)
+    except ValueError as exc:
+        _emit({"slot_id": slot_id, "error": str(exc)}, as_json, str(exc))
+        raise typer.Exit(code=1) from exc
+    placement_kwargs: dict[str, Any] = {"gpus": gpu_bindings}
+    if offload_strategy:
+        placement_kwargs["offload_strategy"] = offload_strategy
+    slot_kwargs: dict[str, Any] = {
+        "slot_id": slot_id,
+        "display_name": display_name or slot_id,
+        "artifact_id": artifact or "unknown",
+        "engine_component": engine or "llama.cpp:baseline",
+        "sandbox_profile": sandbox or settings.sandbox_default,
+        "placement": _SP(**placement_kwargs),
+        "runtime": _SR(
+            n_ctx=n_ctx,
+            parallel=parallel,
+            kv_quant=_KV(k=k_val, v=v_val),
+            enable_drafter=bool(drafter_str),
+            drafter_path=drafter_str,
+            mmproj_path=mmproj_str,
+            extra_args=list(extra_arg or []),
+            engine_config_overrides=overrides,
+            extra_env=env_map,
+        ),
+    }
+    if reasoning_mode:
+        slot_kwargs["reasoning_mode"] = reasoning_mode
+    try:
+        slot = _SC(**slot_kwargs)
+    except Exception as exc:
+        _emit({"slot_id": slot_id, "error": str(exc)}, as_json, str(exc))
+        raise typer.Exit(code=1) from exc
     path = store.save_slot(slot)
     validated = False
     validation_error = None
+    warnings: list[str] = []
     try:
-        validated, validation_error = _compile_and_promote_router(ws, store, settings)
+        validated, validation_error, warnings = _compile_and_promote_router(ws, store, settings, allow_system_llama_swap=allow_system_llama_swap)
     except Exception as exc:
         validation_error = str(exc)
         if validate:
-            _emit({"slot_id": slot_id, "path": str(path), "validated": False, "error": validation_error}, as_json, f"Validation failed: {validation_error}")
+            _emit({"slot_id": slot_id, "path": str(path), "validated": False, "error": validation_error, "gpus": [b.model_dump(mode="json") for b in gpu_bindings], "warnings": warnings}, as_json, f"Validation failed: {validation_error}")
             raise typer.Exit(code=1) from exc
-    _emit({"slot_id": slot_id, "path": str(path), "artifact_id": slot.artifact_id, "engine_component": slot.engine_component, "validated": validated, "validation_error": validation_error, "llama_swap_yaml": str(ws.llama_swap_yaml)}, as_json, f"Slot {slot_id} created")
+    if validate and not validated:
+        _emit({"slot_id": slot_id, "path": str(path), "validated": False, "error": validation_error, "gpus": [b.model_dump(mode="json") for b in gpu_bindings], "warnings": warnings, "llama_swap_yaml": str(ws.llama_swap_yaml)}, as_json, f"Validation failed: {validation_error}")
+        raise typer.Exit(code=1)
+    _emit(
+        {
+            "slot_id": slot_id,
+            "path": str(path),
+            "artifact_id": slot.artifact_id,
+            "engine_component": slot.engine_component,
+            "runtime": slot.runtime.model_dump(mode="json"),
+            "validated": validated,
+            "validation_error": validation_error,
+            "gpus": [b.model_dump(mode="json") for b in gpu_bindings],
+            "warnings": warnings,
+            "llama_swap_yaml": str(ws.llama_swap_yaml),
+        },
+        as_json,
+        f"Slot {slot_id} created",
+    )
+
+
+@slot_app.command("configure")
+def slot_configure(
+    slot_id: Annotated[str, typer.Argument()],
+    artifact: Annotated[str | None, typer.Option("--artifact")] = None,
+    engine: Annotated[str | None, typer.Option("--engine")] = None,
+    display_name: Annotated[str | None, typer.Option("--display-name")] = None,
+    n_ctx: Annotated[int | None, typer.Option("--n-ctx")] = None,
+    parallel: Annotated[int | None, typer.Option("--parallel")] = None,
+    kv_quant: Annotated[str | None, typer.Option("--kv-quant", help="KV cache quant for both K and V (e.g. sjkvarn4) or K:V pair (e.g. q8_0:q4_0).")] = None,
+    kv_k: Annotated[str | None, typer.Option("--kv-k", help="KV cache quant for K.")] = None,
+    kv_v: Annotated[str | None, typer.Option("--kv-v", help="KV cache quant for V.")] = None,
+    drafter: Annotated[Path | None, typer.Option("--drafter", help="Attach a speculative/DFlash draft model path and enable drafter.")] = None,
+    no_drafter: Annotated[bool, typer.Option("--no-drafter", help="Disable and clear drafter_path on this slot.")] = False,
+    mmproj: Annotated[Path | None, typer.Option("--mmproj", help="Attach a vision/multimodal projector path.")] = None,
+    engine_override: Annotated[list[str] | None, typer.Option("--engine-override", "--override", help="Repeatable KEY=VALUE override (use KEY=null to remove).")] = None,
+    extra_arg: Annotated[list[str] | None, typer.Option("--extra-arg", help="Replace extra_args with these repeatable raw CLI arguments.")] = None,
+    extra_env: Annotated[list[str] | None, typer.Option("--extra-env", help="Repeatable KEY=VALUE worker env override.")] = None,
+    offload_strategy: Annotated[str | None, typer.Option("--offload-strategy")] = None,
+    reasoning_mode: Annotated[str | None, typer.Option("--reasoning-mode")] = None,
+    sandbox: Annotated[str | None, typer.Option("--sandbox")] = None,
+    gpu: Annotated[list[str] | None, typer.Option("--gpu")] = None,
+    allow_system_llama_swap: Annotated[bool, typer.Option("--allow-system-llama-swap")] = False,
+    validate: Annotated[bool, typer.Option("--validate")] = False,
+    chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    from chassis.core.models import KvQuant as _KV
+    ws = Workspace(chassis_home)
+    ws.ensure_layout()
+    store = ConfigStore(ws)
+    settings = store.load_settings()
+    hw = store.load_hardware() or probe_hardware(settings)
+    slot = store.load_slot(slot_id)
+    if slot is None:
+        _emit({"slot_id": slot_id, "error": f"Slot {slot_id!r} not found"}, as_json, f"Slot {slot_id!r} not found")
+        raise typer.Exit(code=1)
+    try:
+        if gpu is not None:
+            slot.placement.gpus = _resolve_gpu_bindings(hw, gpu)
+        if offload_strategy is not None:
+            slot.placement.offload_strategy = offload_strategy  # type: ignore[assignment]
+        if artifact is not None:
+            slot.artifact_id = artifact
+        if engine is not None:
+            slot.engine_component = engine
+        if display_name is not None:
+            slot.display_name = display_name
+        if sandbox is not None:
+            slot.sandbox_profile = sandbox  # type: ignore[assignment]
+        if reasoning_mode is not None:
+            slot.reasoning_mode = reasoning_mode  # type: ignore[assignment]
+        if n_ctx is not None:
+            slot.runtime.n_ctx = n_ctx
+        if parallel is not None:
+            slot.runtime.parallel = parallel
+        if kv_quant is not None or kv_k is not None or kv_v is not None:
+            k_val, v_val = _parse_kv_quant(
+                kv_quant,
+                kv_k,
+                kv_v,
+                default_k=slot.runtime.kv_quant.k,
+                default_v=slot.runtime.kv_quant.v,
+            )
+            slot.runtime.kv_quant = _KV(k=k_val, v=v_val)
+        if drafter is not None and no_drafter:
+            raise ValueError("Cannot pass both --drafter and --no-drafter")
+        if no_drafter:
+            slot.runtime.enable_drafter = False
+            slot.runtime.drafter_path = None
+        elif drafter is not None:
+            slot.runtime.drafter_path = _resolve_companion_path(drafter, flag_name="--drafter")
+            slot.runtime.enable_drafter = True
+        if mmproj is not None:
+            slot.runtime.mmproj_path = _resolve_companion_path(mmproj, flag_name="--mmproj")
+        if engine_override is not None:
+            updates = _parse_key_value_items(engine_override, flag_name="--engine-override", coerce=True)
+            for k, v in updates.items():
+                if v is None:
+                    slot.runtime.engine_config_overrides.pop(k, None)
+                else:
+                    slot.runtime.engine_config_overrides[k] = v
+        if extra_arg is not None:
+            slot.runtime.extra_args = list(extra_arg)
+        if extra_env is not None:
+            env_updates = _parse_key_value_items(extra_env, flag_name="--extra-env", coerce=False)
+            slot.runtime.extra_env.update(env_updates)
+    except ValueError as exc:
+        _emit({"slot_id": slot_id, "error": str(exc)}, as_json, str(exc))
+        raise typer.Exit(code=1) from exc
+    path = store.save_slot(slot)
+    validated = False
+    validation_error = None
+    warnings: list[str] = []
+    try:
+        validated, validation_error, warnings = _compile_and_promote_router(ws, store, settings, allow_system_llama_swap=allow_system_llama_swap)
+    except Exception as exc:
+        validation_error = str(exc)
+        if validate:
+            _emit({"slot_id": slot_id, "path": str(path), "runtime": slot.runtime.model_dump(mode="json"), "validated": False, "error": validation_error, "warnings": warnings}, as_json, f"Validation failed: {validation_error}")
+            raise typer.Exit(code=1) from exc
+    if validate and not validated:
+        _emit({"slot_id": slot_id, "path": str(path), "runtime": slot.runtime.model_dump(mode="json"), "validated": False, "error": validation_error, "warnings": warnings, "llama_swap_yaml": str(ws.llama_swap_yaml)}, as_json, f"Validation failed: {validation_error}")
+        raise typer.Exit(code=1)
+    _emit(
+        {
+            "slot_id": slot_id,
+            "path": str(path),
+            "artifact_id": slot.artifact_id,
+            "engine_component": slot.engine_component,
+            "runtime": slot.runtime.model_dump(mode="json"),
+            "placement": slot.placement.model_dump(mode="json"),
+            "validated": validated,
+            "validation_error": validation_error,
+            "warnings": warnings,
+            "llama_swap_yaml": str(ws.llama_swap_yaml),
+        },
+        as_json,
+        f"Slot {slot_id} configured",
+    )
+
+@slot_app.command("placement")
+def slot_placement(slot_id: Annotated[str, typer.Argument()], gpu: Annotated[list[str], typer.Option("--gpu")] = ..., validate: Annotated[bool, typer.Option("--validate")] = False, allow_system_llama_swap: Annotated[bool, typer.Option("--allow-system-llama-swap")] = False, chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    ws = Workspace(chassis_home)
+    ws.ensure_layout()
+    store = ConfigStore(ws)
+    settings = store.load_settings()
+    hw = store.load_hardware() or probe_hardware(settings)
+    slot = store.load_slot(slot_id)
+    if slot is None:
+        _emit({"slot_id": slot_id, "error": f"Slot {slot_id!r} not found"}, as_json, f"Slot {slot_id!r} not found")
+        raise typer.Exit(code=1)
+    try:
+        bindings = _resolve_gpu_bindings(hw, gpu)
+    except ValueError as exc:
+        _emit({"slot_id": slot_id, "error": str(exc)}, as_json, str(exc))
+        raise typer.Exit(code=1) from exc
+    slot.placement.gpus = bindings
+    path = store.save_slot(slot)
+    validated = False
+    validation_error = None
+    warnings: list[str] = []
+    try:
+        validated, validation_error, warnings = _compile_and_promote_router(ws, store, settings, allow_system_llama_swap=allow_system_llama_swap)
+    except Exception as exc:
+        validation_error = str(exc)
+        if validate:
+            _emit({"slot_id": slot_id, "path": str(path), "placement": slot.placement.model_dump(mode="json"), "validated": False, "error": validation_error, "warnings": warnings}, as_json, f"Validation failed: {validation_error}")
+            raise typer.Exit(code=1) from exc
+    if validate and not validated:
+        _emit({"slot_id": slot_id, "path": str(path), "placement": slot.placement.model_dump(mode="json"), "validated": False, "error": validation_error, "warnings": warnings, "llama_swap_yaml": str(ws.llama_swap_yaml)}, as_json, f"Validation failed: {validation_error}")
+        raise typer.Exit(code=1)
+    _emit({"slot_id": slot_id, "path": str(path), "placement": slot.placement.model_dump(mode="json"), "gpus": [b.model_dump(mode="json") for b in bindings], "validated": validated, "validation_error": validation_error, "warnings": warnings, "llama_swap_yaml": str(ws.llama_swap_yaml)}, as_json, f"Slot {slot_id} placement updated")
 
 @slot_app.command("list")
 def slot_list(chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
     slots = ConfigStore(Workspace(chassis_home)).list_slots()
     _emit([s.model_dump(mode="json") for s in slots], as_json, f"{len(slots)} slot(s)")
+
+@slot_app.command("show")
+def slot_show(slot_id: Annotated[str, typer.Argument()], chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    ws = Workspace(chassis_home)
+    slot = ConfigStore(ws).load_slot(slot_id)
+    if slot is None:
+        _emit({"slot_id": slot_id, "error": f"Slot {slot_id!r} not found"}, as_json, f"Slot {slot_id!r} not found")
+        raise typer.Exit(code=1)
+    typer.echo(json.dumps(slot.model_dump(mode="json"), indent=2))
+
+@slot_app.command("delete")
+def slot_delete(slot_id: Annotated[str, typer.Argument()], validate: Annotated[bool, typer.Option("--validate")] = False, allow_system_llama_swap: Annotated[bool, typer.Option("--allow-system-llama-swap")] = False, chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    ws = Workspace(chassis_home)
+    ws.ensure_layout()
+    store = ConfigStore(ws)
+    deleted = store.delete_slot(slot_id)
+    if not deleted:
+        _emit({"slot_id": slot_id, "error": f"Slot {slot_id!r} not found"}, as_json, f"Slot {slot_id!r} not found")
+        raise typer.Exit(code=1)
+    validated = False
+    validation_error = None
+    warnings: list[str] = []
+    try:
+        validated, validation_error, warnings = _compile_and_promote_router(ws, store, store.load_settings(), allow_system_llama_swap=allow_system_llama_swap)
+    except Exception as exc:
+        validation_error = str(exc)
+    payload = {"slot_id": slot_id, "deleted": True, "validated": validated, "validation_error": validation_error, "warnings": warnings}
+    _emit(payload, as_json, f"Slot {slot_id} deleted")
+    if validate and not validated:
+        raise typer.Exit(code=1)
+
+def _slot_set_enabled(slot_id: str, enabled: bool, *, validate: bool, allow_system_llama_swap: bool, chassis_home: Path | None, as_json: bool) -> None:
+    ws = Workspace(chassis_home)
+    ws.ensure_layout()
+    store = ConfigStore(ws)
+    slot = store.load_slot(slot_id)
+    if slot is None:
+        _emit({"slot_id": slot_id, "error": f"Slot {slot_id!r} not found"}, as_json, f"Slot {slot_id!r} not found")
+        raise typer.Exit(code=1)
+    slot.enabled = enabled
+    if not enabled:
+        slot.status = "disabled"
+    elif slot.status == "disabled":
+        slot.status = "ready" if slot.placement.calibrated_capacities_mib else "uncalibrated"
+    store.save_slot(slot)
+    validated = False
+    validation_error = None
+    warnings: list[str] = []
+    try:
+        validated, validation_error, warnings = _compile_and_promote_router(ws, store, store.load_settings(), allow_system_llama_swap=allow_system_llama_swap)
+    except Exception as exc:
+        validation_error = str(exc)
+    payload = {"slot_id": slot_id, "enabled": slot.enabled, "status": slot.status, "validated": validated, "validation_error": validation_error, "warnings": warnings}
+    _emit(payload, as_json, f"Slot {slot_id} {'enabled' if enabled else 'disabled'}")
+    if validate and not validated:
+        raise typer.Exit(code=1)
+
+@slot_app.command("enable")
+def slot_enable(slot_id: Annotated[str, typer.Argument()], validate: Annotated[bool, typer.Option("--validate")] = False, allow_system_llama_swap: Annotated[bool, typer.Option("--allow-system-llama-swap")] = False, chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    _slot_set_enabled(slot_id, True, validate=validate, allow_system_llama_swap=allow_system_llama_swap, chassis_home=chassis_home, as_json=as_json)
+
+@slot_app.command("disable")
+def slot_disable(slot_id: Annotated[str, typer.Argument()], validate: Annotated[bool, typer.Option("--validate")] = False, allow_system_llama_swap: Annotated[bool, typer.Option("--allow-system-llama-swap")] = False, chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    _slot_set_enabled(slot_id, False, validate=validate, allow_system_llama_swap=allow_system_llama_swap, chassis_home=chassis_home, as_json=as_json)
 
 @role_app.command("set")
 def role_set(role: Annotated[str, typer.Argument()], target: Annotated[str, typer.Argument()], chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
@@ -1416,8 +2041,24 @@ def role_set(role: Annotated[str, typer.Argument()], target: Annotated[str, type
     validated = False
     validation_error = None
     with contextlib.suppress(Exception):
-        validated, validation_error = _compile_and_promote_router(ws, store, store.load_settings())
+        validated, validation_error, _warnings = _compile_and_promote_router(ws, store, store.load_settings())
     _emit({"role": role, "target": target, "mode": roles.active_mode, "roles": dict(mode.roles), "validated": validated, "validation_error": validation_error}, as_json, f"{role} -> {target}")
+
+@role_app.command("unset")
+def role_unset(role: Annotated[str, typer.Argument()], chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    from chassis.core.models import RigMode
+    ws = Workspace(chassis_home)
+    ws.ensure_layout()
+    store = ConfigStore(ws)
+    roles = store.load_roles()
+    mode = roles.modes.get(roles.active_mode) or RigMode(label=roles.active_mode)
+    removed = mode.roles.pop(role, None) is not None
+    roles.modes[roles.active_mode] = mode
+    store.save_roles(roles)
+    validated = False
+    with contextlib.suppress(Exception):
+        validated, _validation_error, _warnings = _compile_and_promote_router(ws, store, store.load_settings())
+    _emit({"role": role, "removed": removed, "mode": roles.active_mode, "roles": dict(mode.roles), "validated": validated}, as_json, f"Removed {role} from {roles.active_mode}" if removed else f"{role} not in {roles.active_mode}")
 
 @security_app.command("configure")
 def security_configure(sandbox: Annotated[str, typer.Option("--sandbox")] = "off", bind: Annotated[str, typer.Option("--bind")] = "localhost", require_local_auth: Annotated[bool, typer.Option("--require-local-auth/--no-require-local-auth")] = False, chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
@@ -1454,7 +2095,6 @@ def bench_quick(slot: Annotated[str, typer.Option("--slot")], calibrate: Annotat
     if sl is None:
         _emit({"slot_id": slot, "error": "slot not found"}, as_json, f"Slot {slot!r} not found")
         raise typer.Exit(code=1)
-
     settings = store.load_settings()
     hw = store.load_hardware() or probe_hardware(settings)
     reg = build_registry(ws)
@@ -1463,50 +2103,39 @@ def bench_quick(slot: Annotated[str, typer.Option("--slot")], calibrate: Annotat
     binary_path: Path | None = None
     with contextlib.suppress(Exception):
         binary_path = ws.resolve_component_binary(store.load_upstream_lock(), sl.engine_component)
-
     if binary_path is not None and binary_path.is_file() and artifact is not None:
         from chassis.bench.runner import BenchmarkRunner
-        from chassis.core.recovery import RecoveryJournalManager
-        from chassis.db.repos.benchmark_repo import BenchmarkRepository
         from chassis.router.client import RouterClient
+        from chassis.worker.supervisor import resolve_slot_launch_assets
 
+        adapter = reg.get(sl.engine_component)
+        lock = store.load_upstream_lock()
+        comp_lock = lock.components.get(sl.engine_component)
+        engine_ver = (comp_lock.active_version if comp_lock else None) or "local"
+        template_path, lora_paths, mmproj_path = resolve_slot_launch_assets(
+            sl, artifact, config_store=store, template_registry=ChatTemplateRegistry(ws), lora_registry=LoraRegistry(ws)
+        )
+        if mmproj_path is not None and not artifact.mmproj_path:
+            artifact = artifact.model_copy(update={"mmproj_path": str(mmproj_path)})
+        router_client: RouterClient | None = None
+        if RouterLifecycleManager(ws, settings).status().running:
+            secrets = SecretsStore(ws)
+            router_url = format_http_url(connect_host_for_bind(settings.router_host), settings.router_port)
+            router_client = RouterClient(
+                base_url=router_url,
+                api_key_provider=lambda: secrets.get_secret("CHASSIS_ROUTER_API_KEY"),
+                admin_token_provider=lambda: secrets.get_router_admin_token(),
+            )
         async def _run_quick() -> dict[str, Any]:
             async with Database(ws.db_path) as db:
                 await db.migrate()
-                secrets = SecretsStore(ws)
-                router_url = format_http_url(connect_host_for_bind(settings.router_host), settings.router_port)
-                router_client = RouterClient(
-                    base_url=router_url,
-                    api_key_provider=lambda: secrets.get_secret("CHASSIS_ROUTER_API_KEY"),
-                    admin_token_provider=lambda: secrets.get_router_admin_token(),
-                )
-                runner_svc = BenchmarkRunner(
-                    workspace=ws,
-                    config_store=store,
-                    registry=reg,
-                    bench_repo=BenchmarkRepository(db),
-                    recovery=RecoveryJournalManager(ws),
-                    router_client=router_client,
-                    hw=hw,
-                )
-                run_id = await runner_svc.create_run(
-                    slot=sl,
-                    artifact=artifact,
-                    mode="quick",
-                    hw=hw,
-                )
-                return await runner_svc.execute_run(
-                    run_id=run_id,
-                    slot=sl,
-                    artifact=artifact,
-                    binary_path=binary_path,
-                    hw=hw,
-                    apply_calibration=calibrate,
-                )
-
+                runner_svc = BenchmarkRunner(workspace=ws, db=db, config_store=store, recovery=RecoveryJournalManager(ws), router_client=router_client, registry=reg)
+                run_id = await runner_svc.create_sweep_run(slot=sl, artifact=artifact, engine_version=engine_ver, mode="calibrate" if calibrate else "target_ctx", profile_name="quick", adapter=adapter, hw=hw)
+                log_path = (ws.logs_dir / f"bench_{run_id}.log") if as_json else None
+                return await runner_svc.execute_run(run_id=run_id, slot=sl, artifact=artifact, adapter=adapter, binary_path=binary_path, hw=hw, template_path=template_path, lora_paths=lora_paths, pause_router=router_client is not None, log_path=log_path)
         result = asyncio.run(_run_quick())
         updated_slot = store.load_slot(slot) or sl
-        payload = {
+        payload: dict[str, Any] = {
             "slot_id": slot,
             "mode": "quick",
             "executed": True,
@@ -1516,23 +2145,26 @@ def bench_quick(slot: Annotated[str, typer.Option("--slot")], calibrate: Annotat
             "run_id": result.get("run_id"),
             "summary": result.get("summary"),
             "calibrated_capacities_mib": updated_slot.placement.calibrated_capacities_mib,
+            "warnings": result.get("warnings", []),
         }
+        if as_json and result.get("run_id"):
+            payload["log_path"] = str(ws.logs_dir / f"bench_{result.get('run_id')}.log")
         _emit(payload, as_json, f"Quick bench for {slot}: {payload['status']}")
         if payload["status"] == "failed":
             raise typer.Exit(code=1)
         return
-
-    # Analytical fallback when engine binary or artifact is not yet provisioned
     _emit(
         {
             "slot_id": slot,
             "mode": "quick",
             "executed": False,
             "calibrate": calibrate,
-            "calibrated": calibrate,
+            "calibrated": False,
             "status": "analytical_only",
             "reason": "engine binary or artifact not provisioned",
             "calibrated_capacities_mib": sl.placement.calibrated_capacities_mib,
+            "warnings": ["Engine binary or artifact not provisioned; ran analytical fallback only"],
+            "analytical_fallback": True,
         },
         as_json,
         f"Quick bench for {slot} (analytical fallback: engine binary or artifact not provisioned)",
@@ -1553,20 +2185,26 @@ def router_stop(chassis_home: Annotated[Path | None, typer.Option("--chassis-hom
     _emit({"stopped": stopped, "running": False}, as_json, "Router stopped" if stopped else "Router not running")
 
 @router_app.command("start")
-def router_start(chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+def router_start(chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, allow_system_llama_swap: Annotated[bool, typer.Option("--allow-system-llama-swap")] = False, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
     import shutil as _sh
     ws = Workspace(chassis_home)
     ws.ensure_layout()
     store = ConfigStore(ws)
     settings = store.load_settings()
+    warnings: list[str] = []
     binary = None
     with contextlib.suppress(Exception):
         binary = ws.resolve_component_binary(store.load_upstream_lock(), "llama-swap")
-    if binary is None or not binary.is_file():
+    if (binary is None or not binary.is_file()) and allow_system_llama_swap:
         w = _sh.which("llama-swap")
-        binary = Path(w) if w else None
-    if binary is None:
-        _emit({"running": False, "error": "llama-swap binary not found"}, as_json, "llama-swap binary not found")
+        if w:
+            binary = Path(w)
+            warnings.append(f"Using external system llama-swap on PATH: {binary} (--allow-system-llama-swap)")
+    if binary is None or not binary.is_file():
+        payload: dict[str, Any] = {"running": False, "error": "llama-swap not provisioned in upstream.lock.json; run 'chassis engine install llama-swap' (or pass --allow-system-llama-swap)"}
+        if warnings:
+            payload["warnings"] = warnings
+        _emit(payload, as_json, payload["error"])
         raise typer.Exit(code=1)
     if not ws.llama_swap_yaml.exists():
         try:
@@ -1578,7 +2216,66 @@ def router_start(chassis_home: Annotated[Path | None, typer.Option("--chassis-ho
         except Exception:
             pass
     info = RouterLifecycleManager(ws, settings).ensure_running(binary)
-    _emit({"running": info.running, "pid": info.pid, "mode": info.mode, "listen_addr": info.listen_addr, "config_path": info.config_path, "binary_path": info.binary_path}, as_json, "Router started")
+    payload = {"running": info.running, "pid": info.pid, "mode": info.mode, "listen_addr": info.listen_addr, "config_path": info.config_path, "binary_path": info.binary_path}
+    if warnings:
+        payload["warnings"] = warnings
+    _emit(payload, as_json, "Router started")
+    if not info.running:
+        raise typer.Exit(code=1)
+
+@router_app.command("apply")
+def router_apply(allow_system_llama_swap: Annotated[bool, typer.Option("--allow-system-llama-swap")] = False, chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    ws = Workspace(chassis_home)
+    ws.ensure_layout()
+    store = ConfigStore(ws)
+    validated = False
+    err = None
+    warnings: list[str] = []
+    try:
+        validated, err, warnings = _compile_and_promote_router(ws, store, store.load_settings(), allow_system_llama_swap=allow_system_llama_swap)
+    except Exception as exc:
+        err = str(exc)
+    _emit({"applied": validated, "validated": validated, "error": err, "warnings": warnings, "llama_swap_yaml": str(ws.llama_swap_yaml)}, as_json, "Router config applied" if validated else f"Router config apply failed: {err}")
+    if not validated:
+        raise typer.Exit(code=1)
+
+@router_app.command("restart")
+def router_restart(allow_system_llama_swap: Annotated[bool, typer.Option("--allow-system-llama-swap")] = False, chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    import shutil as _sh
+    ws = Workspace(chassis_home)
+    ws.ensure_layout()
+    store = ConfigStore(ws)
+    settings = store.load_settings()
+    RouterLifecycleManager(ws, settings).stop()
+    warnings: list[str] = []
+    binary = None
+    with contextlib.suppress(Exception):
+        binary = ws.resolve_component_binary(store.load_upstream_lock(), "llama-swap")
+    if (binary is None or not binary.is_file()) and allow_system_llama_swap:
+        w = _sh.which("llama-swap")
+        if w:
+            binary = Path(w)
+            warnings.append(f"Using external system llama-swap on PATH: {binary} (--allow-system-llama-swap)")
+    if binary is None or not binary.is_file():
+        payload: dict[str, Any] = {"running": False, "error": "llama-swap not provisioned in upstream.lock.json; run 'chassis engine install llama-swap' (or pass --allow-system-llama-swap)"}
+        if warnings:
+            payload["warnings"] = warnings
+        _emit(payload, as_json, payload["error"])
+        raise typer.Exit(code=1)
+    if not ws.llama_swap_yaml.exists():
+        try:
+            from chassis.core.config_store import atomic_write_text
+            from chassis.router.compiler import compile_llama_swap_config
+            hw = store.load_hardware() or probe_hardware(settings)
+            compiled = compile_llama_swap_config(workspace=ws, hw=hw, slots=store.list_slots(), roles=store.load_roles(), settings=settings)
+            atomic_write_text(ws.llama_swap_yaml, compiled.yaml_text)
+        except Exception:
+            pass
+    info = RouterLifecycleManager(ws, settings).ensure_running(binary)
+    payload = {"running": info.running, "pid": info.pid, "mode": info.mode, "listen_addr": info.listen_addr, "config_path": info.config_path, "binary_path": info.binary_path}
+    if warnings:
+        payload["warnings"] = warnings
+    _emit(payload, as_json, "Router restarted")
     if not info.running:
         raise typer.Exit(code=1)
 
@@ -1601,6 +2298,18 @@ def roots_list(chassis_home: Annotated[Path | None, typer.Option("--chassis-home
     ws = Workspace(chassis_home)
     reg = ArtifactRegistry(ws, ConfigStore(ws), engine_registry=build_registry(ws))
     _emit(reg.list_roots(), as_json, "Roots listed")
+
+@_roots_app.command("remove")
+def roots_remove(directory: Annotated[Path, typer.Argument()], chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    ws = Workspace(chassis_home)
+    ws.ensure_layout()
+    reg = ArtifactRegistry(ws, ConfigStore(ws), engine_registry=build_registry(ws))
+    try:
+        roots = reg.remove_external_root(directory)
+    except Exception as exc:
+        _emit({"error": str(exc)}, as_json, str(exc))
+        raise typer.Exit(code=1) from exc
+    _emit({"removed": str(Path(directory).expanduser().resolve()), "roots": roots}, as_json, f"Removed root {directory}")
 
 library_app.add_typer(_roots_app, name="roots")
 

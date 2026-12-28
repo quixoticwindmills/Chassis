@@ -19,6 +19,11 @@ web/node_modules/
 web/.vite/
 
 # Local Chassis workspaces & runtime state
+/config/
+/data/
+.chassis-home
+/chassis
+/chassis.ps1
 chassis-workspace/
 .chassis/
 *.sqlite

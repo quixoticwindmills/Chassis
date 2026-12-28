@@ -660,7 +660,8 @@ class HuggingFaceClient:
         self.workspace.ensure_layout()
         safe_repo = _validate_repo_id(repo_id)
         safe_rel = _validate_rel_path(filename)
-        os.environ.setdefault("HF_HUB_CACHE", str(self.workspace.hf_cache_dir))
+        os.environ["HF_HOME"] = str(self.workspace.hf_cache_dir)
+        os.environ["HF_HUB_CACHE"] = str(self.workspace.hf_cache_dir / "hub")
 
         target_dir = resolve_managed_dest_dir(
             self.workspace.models_dir,
@@ -697,7 +698,8 @@ class HuggingFaceClient:
         """Download a composite sharded GGUF or multi-file repo snapshot into `data/models/<family>/<format>/<variant>/`."""
         self.workspace.ensure_layout()
         safe_repo = _validate_repo_id(repo_id)
-        os.environ.setdefault("HF_HUB_CACHE", str(self.workspace.hf_cache_dir))
+        os.environ["HF_HOME"] = str(self.workspace.hf_cache_dir)
+        os.environ["HF_HUB_CACHE"] = str(self.workspace.hf_cache_dir / "hub")
 
         repo_files: list[dict[str, Any]] = []
         try:

@@ -9,7 +9,7 @@ from textual.widgets import Button, Checkbox, Footer, Header, ProgressBar, RichL
 
 from chassis.cli.wizard.installer import describe_component_install_action
 from chassis.cli.wizard.state import WizardApplySummary, apply_wizard_config
-from chassis.core.workspace import Workspace
+from chassis.core.workspace import Workspace, default_chassis_home
 from chassis.engines.registry import build_registry
 
 
@@ -60,7 +60,7 @@ class SmokeTestScreen(Screen[None]):
 
         lines = [
             "Configuration Review:",
-            f"  Workspace     : {cfg.chassis_home or '~/.chassis'}",
+            f"  Workspace     : {cfg.chassis_home or str(default_chassis_home())}",
             f"  External Roots: {', '.join(cfg.external_model_roots) or 'none'}",
             f"  HF Token      : {'provided (chmod 0600 secrets.env)' if cfg.hf_token else 'not set'}",
             f"  GPUs Probed   : {len(hw.gpus) if hw else 0} (P2P: {'ready' if (hw and hw.p2p_ready) else 'auto-gated/single'})",

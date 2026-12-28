@@ -46,7 +46,11 @@ def test_slot_role_security_bench(tmp_path: Path) -> None:
     res = runner.invoke(app, ["security", "configure", "--sandbox", "on", "--bind", "localhost", "--json", "--chassis-home", str(tmp_path)])
     assert res.exit_code == 0 and json.loads(res.output)["sandbox"] == "linux_bwrap_offline"
     res = runner.invoke(app, ["bench", "quick", "--slot", "s1", "--calibrate", "--json", "--chassis-home", str(tmp_path)])
-    assert res.exit_code == 0 and json.loads(res.output)["calibrated"] is True
+    bench_payload = json.loads(res.output)
+    assert res.exit_code == 0
+    assert bench_payload["status"] == "analytical_only"
+    assert bench_payload["analytical_fallback"] is True
+    assert bench_payload["calibrated"] is False
 
 
 def test_scripts_posix() -> None:

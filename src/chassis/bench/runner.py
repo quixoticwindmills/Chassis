@@ -609,6 +609,36 @@ def _expand_tuning_knob_variants(
     return variants
 
 
+_UNQUANTIZED_KV_TYPES = frozenset({"f16", "bf16", "f32", "fp16", "fp32"})
+
+
+def _is_incompatible_flash_attn_kv(spec: dict[str, Any], engine_component: str) -> str | None:
+    """Return a skip reason when a llama.cpp trial disables flash_attn with quantized V cache."""
+    if not engine_component.startswith("llama.cpp"):
+        return None
+    kv_v = str(spec.get("kv_quant_v", "f16")).strip().lower()
+    if kv_v in _UNQUANTIZED_KV_TYPES:
+        return None
+    flags = spec.get("flags") or {}
+    extra_args = [str(a) for a in (flags.get("extra_args") or [])]
+    fa_off = False
+    for idx, arg in enumerate(extra_args):
+        low = arg.lower()
+        if low in {"--flash-attn=off", "--flash-attn=0", "--flash-attn=false", "-fa=off", "-fa=0"}:
+            fa_off = True
+            break
+        if (
+            low in {"--flash-attn", "-fa"}
+            and idx + 1 < len(extra_args)
+            and extra_args[idx + 1].strip().lower() in {"off", "0", "false"}
+        ):
+            fa_off = True
+            break
+    if fa_off:
+        return f"Skipped expected_unsupported_variant: quantized V cache ({kv_v}) requires --flash-attn on"
+    return None
+
+
 class BenchmarkRunner:
     """Executes pause-isolated ephemeral `_worker` benchmark sweeps checkpointed to SQLite."""
 
@@ -715,6 +745,18 @@ class BenchmarkRunner:
                 power_limits_w=powers,
             )
 
+        preflight_warnings: list[str] = []
+        filtered_specs: list[dict[str, Any]] = []
+        for spec in trial_specs:
+            reason = _is_incompatible_flash_attn_kv(spec, slot.engine_component)
+            if reason is not None:
+                if reason not in preflight_warnings:
+                    preflight_warnings.append(reason)
+                continue
+            filtered_specs.append(spec)
+        if filtered_specs:
+            trial_specs = filtered_specs
+
         concurrencies = [max(1, int(c)) for c in (profile.concurrencies or [1])]
         expanded_specs: list[tuple[dict[str, Any], int]] = []
         for spec in trial_specs:
@@ -738,6 +780,7 @@ class BenchmarkRunner:
                 "engine_component": slot.engine_component,
                 "engine_version": engine_version,
                 "trial_count": len(expanded_specs),
+                **({"preflight_warnings": preflight_warnings} if preflight_warnings else {}),
                 **({"speed_floor_tps": float(speed_floor_tps)} if speed_floor_tps is not None else {}),
             },
             status="queued",
@@ -789,6 +832,7 @@ class BenchmarkRunner:
         lora_paths: dict[int, Path] | None = None,
         prefer_systemd: bool = False,
         pause_router: bool = True,
+        log_path: Path | None = None,
     ) -> dict[str, Any]:
         """Run (or resume) all pending trials of `run_id` inside pause-isolated ephemeral workers."""
         run = await self.bench_repo.get_run(run_id)
@@ -911,6 +955,7 @@ class BenchmarkRunner:
                                     spec_obj,
                                     port=p,
                                     chassis_home=self.workspace.root,
+                                    log_path=log_path,
                                 ) as proc:
                                     if proc.pid:
                                         box.append(proc.pid)
@@ -1219,6 +1264,7 @@ class BenchmarkRunner:
                                 spec_obj,
                                 port=p,
                                 chassis_home=self.workspace.root,
+                                log_path=log_path,
                             ) as proc:
                                 if proc.pid:
                                     box.append(proc.pid)
@@ -1511,10 +1557,13 @@ class BenchmarkRunner:
                         config_store=self.config_store,
                         exclusive_gpu_pool=exclusive_gpu_pool,
                     )
+                preflight_warnings = list(run_cfg.get("preflight_warnings") or [])
                 summary = {
                     "completed_trials": completed_count,
                     "failed_trials": failed_count,
                     "total_trials": len(trials),
+                    **({"warnings": preflight_warnings} if preflight_warnings else {}),
+                    **({"log_path": str(log_path)} if log_path is not None else {}),
                     **({"calibrated_capacities_mib": calibrated_caps} if calibrated_caps else {}),
                     **(
                         {

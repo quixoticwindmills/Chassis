@@ -567,11 +567,13 @@ async def spawn_ephemeral_worker(
     chassis_home: Path | None = None,
     grace_s: float = 15.0,
     nonce: str | None = None,
+    log_path: Path | None = None,
 ) -> AsyncIterator[asyncio.subprocess.Process]:
     """Spawn `chassis _worker --spec-file <tmp>` in a subprocess and tear it down cleanly."""
     fd, raw_spec_path = tempfile.mkstemp(prefix="chassis-worker-spec-", suffix=".json")
     spec_path = Path(raw_spec_path)
     proc: asyncio.subprocess.Process | None = None
+    log_fh = None
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(spec.model_dump_json())
@@ -594,7 +596,16 @@ async def spawn_ephemeral_worker(
         if nonce:
             cmd.extend(["--nonce", nonce])
 
-        proc = await asyncio.create_subprocess_exec(*cmd)
+        if log_path is not None:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_fh = log_path.open("ab")
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                stdout=log_fh,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+        else:
+            proc = await asyncio.create_subprocess_exec(*cmd)
         yield proc
     finally:
         if proc is not None and proc.returncode is None:
@@ -628,6 +639,9 @@ async def spawn_ephemeral_worker(
                     await asyncio.wait_for(proc.wait(), timeout=2.0)
         with contextlib.suppress(OSError):
             spec_path.unlink(missing_ok=True)
+        if log_fh is not None:
+            with contextlib.suppress(OSError):
+                log_fh.close()
 
 
 def _fallback_hardware_profile() -> HardwareProfile:

@@ -3,6 +3,7 @@ import { api, onAuthRequired, setAdminToken } from "./api/client";
 import { useTelemetryStream } from "./api/useTelemetryStream";
 import { CommandPalette } from "./components/CommandPalette";
 import { Header } from "./components/Header";
+import { QuickConnectModal } from "./components/QuickConnectModal";
 import { ServingDrawer } from "./components/ServingDrawer";
 import { Sidebar } from "./components/Sidebar";
 import { SlotInspector } from "./components/SlotInspector";
@@ -114,7 +115,11 @@ export function App() {
   // Drawers & modals
   const [inspectorSlotId, setInspectorSlotId] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<"overview" | "modify" | "test" | "connect">("overview");
-  const [servingOpen, setServingOpen] = useState(false);
+  const [navCollapsed, setNavCollapsed] = useState(false);
+  const [servingOpen, setServingOpen] = useState(() =>
+    typeof window !== "undefined" ? window.innerWidth >= 1100 : true,
+  );
+  const [connectOpen, setConnectOpen] = useState(false);
   const [cmdkOpen, setCmdkOpen] = useState(false);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
 
@@ -204,7 +209,7 @@ export function App() {
       } else if (e.key === "Escape") {
         setCmdkOpen(false);
         setInspectorSlotId(null);
-        setServingOpen(false);
+        setConnectOpen(false);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -549,24 +554,39 @@ export function App() {
     : null;
 
   return (
-    <div className="min-h-screen flex flex-col text-sm">
+    <div className="h-screen overflow-hidden flex flex-col text-sm">
       <Header
         hardware={hardware}
         liveGpus={stream.gpus}
         liveHost={stream.host}
         settings={settings}
+        routerStatus={mergedRouterStatus}
         runningCount={runningCount}
         pendingStaged={Boolean(mergedRouterStatus?.pending_staged)}
+        rightOpen={servingOpen}
         onOpenCommandPalette={() => setCmdkOpen(true)}
+        onRefresh={() => {
+          void loadAll();
+          showToast("Refreshed state");
+        }}
         onToggleServing={() => setServingOpen((o) => !o)}
+        onResumeRouter={async () => {
+          await api.resumeRouter().catch(() => {});
+          showToast("Router resumed");
+          const rs = await api.getRouterStatus().catch(() => null);
+          if (rs) setRouterStatus(rs);
+        }}
         onNavigate={(tab) => setActiveTab(tab)}
       />
 
-      <div className="flex-1 flex min-h-0 min-w-0">
+      <div className="flex-1 flex flex-col md:flex-row min-h-0 min-w-0">
         <Sidebar
           activeTab={activeTab}
           plugins={plugins}
           theme={theme}
+          runningCount={runningCount}
+          collapsed={navCollapsed}
+          onToggleCollapse={() => setNavCollapsed((c) => !c)}
           onSelectTab={(tab) => {
             setActiveTab(tab);
             if (tab === "models") {
@@ -579,7 +599,8 @@ export function App() {
           onChangeTheme={handleThemeChange}
         />
 
-        <main className="flex-1 min-w-0 px-4 sm:px-7 py-5 sm:py-6 max-w-6xl w-full mx-auto">
+        <main className="flex-1 min-w-0 overflow-y-auto px-4 sm:px-6 py-5">
+          <div className="max-w-7xl mx-auto">
           {(settings.pending_downloads ?? []).length > 0 && (
             <div className="mb-4 ch-card rounded-xl p-3.5 text-xs flex flex-wrap items-center justify-between gap-3 border ch-divider">
               <div className="space-y-0.5">
@@ -792,7 +813,48 @@ export function App() {
           )}
 
           {activePlugin && <PluginHostPage plugin={activePlugin} />}
+          </div>
         </main>
+
+        {/* Persistent Right Model Serving Panel (Apollo-style) */}
+        <ServingDrawer
+          open={servingOpen}
+          routerStatus={mergedRouterStatus}
+          roles={roles}
+          slots={slots}
+          settings={settings}
+          systemStatus={systemStatus}
+          onClose={() => setServingOpen(false)}
+          onActivateMode={handleActivateMode}
+          onActivatePowerProfile={handleActivatePowerProfile}
+          onLoadSlot={(slot) => handleToggleLaunch(slot, false)}
+          onTestSlot={(slotId) => {
+            setInspectorSlotId(slotId);
+            setInspectorTab("test");
+          }}
+          onOpenConnect={() => setConnectOpen(true)}
+          onApplyConfig={async (force) => {
+            try {
+              const res = await api.applyRouterConfig(force);
+              await loadAll();
+              showToast(`Router config ${res.status}`);
+            } catch (err) {
+              showToast(`Apply failed: ${err instanceof Error ? err.message : String(err)}`);
+            }
+          }}
+          onPauseAll={async () => {
+            await api.pauseRouter().catch(() => {});
+            showToast("Router paused");
+          }}
+          onResumeAll={async () => {
+            await api.resumeRouter().catch(() => {});
+            showToast("Router resumed");
+          }}
+          onStopSlot={async (slotId) => {
+            await api.pauseRouter(slotId).catch(() => {});
+            showToast(`Paused ${slotId}`);
+          }}
+        />
       </div>
 
       {/* Overlays */}
@@ -823,37 +885,12 @@ export function App() {
         onToast={showToast}
       />
 
-      <ServingDrawer
-        open={servingOpen}
-        routerStatus={mergedRouterStatus}
-        roles={roles}
+      <QuickConnectModal
+        open={connectOpen}
         slots={slots}
+        roles={roles}
         settings={settings}
-        systemStatus={systemStatus}
-        onClose={() => setServingOpen(false)}
-        onActivateMode={handleActivateMode}
-        onActivatePowerProfile={handleActivatePowerProfile}
-        onApplyConfig={async (force) => {
-          try {
-            const res = await api.applyRouterConfig(force);
-            await loadAll();
-            showToast(`Router config ${res.status}`);
-          } catch (err) {
-            showToast(`Apply failed: ${err instanceof Error ? err.message : String(err)}`);
-          }
-        }}
-        onPauseAll={async () => {
-          await api.pauseRouter().catch(() => {});
-          showToast("Router paused");
-        }}
-        onResumeAll={async () => {
-          await api.resumeRouter().catch(() => {});
-          showToast("Router resumed");
-        }}
-        onStopSlot={async (slotId) => {
-          await api.pauseRouter(slotId).catch(() => {});
-          showToast(`Paused ${slotId}`);
-        }}
+        onClose={() => setConnectOpen(false)}
       />
 
       <CommandPalette

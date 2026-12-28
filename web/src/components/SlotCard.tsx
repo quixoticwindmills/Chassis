@@ -69,7 +69,7 @@ export function SlotCard({
         }
       }}
       style={{ "--role-color": role.color } as CSSProperties}
-      className="ch-role-card rounded-xl p-4 cursor-pointer flex flex-col justify-between gap-3.5 text-left"
+      className="ch-role-card rounded-xl p-4 cursor-pointer flex flex-col justify-between gap-3.5 text-left min-w-0 overflow-hidden"
     >
       {/* Top: Title, clean Role Badge (NO 'API:' text), Star */}
       <div className="flex items-start justify-between gap-2">
@@ -118,10 +118,10 @@ export function SlotCard({
       {/* Two Clean Read-Only Bands: Run + Execution */}
       <div className="space-y-2.5 pt-2 border-t ch-divider text-xs tnum">
         {/* Band 1: Run (Speed, Context, Reasoning) */}
-        <div className="grid grid-cols-3 gap-2">
-          <div>
+        <div className="grid grid-cols-3 gap-3">
+          <div className="min-w-0">
             <div className="text-[var(--ch-muted)]">Speed</div>
-            <div className="font-semibold font-mono mt-0.5" style={{ color: role.color }}>
+            <div className="font-semibold font-mono mt-0.5 truncate" style={{ color: role.color }}>
               {measuredDecodeTps != null ? (
                 <>
                   {measuredDecodeTps.toFixed(0)}{" "}
@@ -132,13 +132,13 @@ export function SlotCard({
               )}
             </div>
           </div>
-          <div>
+          <div className="min-w-0">
             <div className="text-[var(--ch-muted)]">Context</div>
-            <div className="font-semibold font-mono mt-0.5">{fmtCtx(slot.runtime.n_ctx)}</div>
+            <div className="font-semibold font-mono mt-0.5 truncate">{fmtCtx(slot.runtime.n_ctx)}</div>
           </div>
-          <div>
+          <div className="min-w-0">
             <div className="text-[var(--ch-muted)]">Reasoning</div>
-            <div className="font-semibold mt-0.5">{reasoningLabel}</div>
+            <div className="font-semibold mt-0.5 truncate">{reasoningLabel}</div>
           </div>
         </div>
 
@@ -164,26 +164,26 @@ export function SlotCard({
 
       {/* Actions: Modify, Duplicate, Launch */}
       <div
-        className="flex items-center justify-between gap-2 pt-1"
+        className="flex flex-wrap items-center justify-between gap-2 pt-1"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center gap-1">
           <button
             type="button"
             onClick={() => onInspect(slot.slot_id, "modify")}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs ch-btn-ghost"
+            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs ch-btn-ghost whitespace-nowrap"
             title="Modify run & sampler settings and simulate memory"
           >
-            <SlidersHorizontal className="w-3.5 h-3.5" />
+            <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
             <span>Modify</span>
           </button>
           <button
             type="button"
             onClick={() => onDuplicate(slot)}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs ch-btn-ghost"
+            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg text-xs ch-btn-ghost whitespace-nowrap"
             title="Duplicate config for A/B testing"
           >
-            <Copy className="w-3.5 h-3.5" />
+            <Copy className="w-3.5 h-3.5 shrink-0" />
             <span>Duplicate</span>
           </button>
         </div>
@@ -191,7 +191,7 @@ export function SlotCard({
         <button
           type="button"
           onClick={() => onToggleLaunch(slot, isLoaded)}
-          className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold ${
+          className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap shrink-0 ${
             isLoaded ? "ch-btn-running" : "ch-btn-primary"
           }`}
         >

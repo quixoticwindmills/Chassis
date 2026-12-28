@@ -10,7 +10,7 @@ from textual.screen import Screen
 from textual.widgets import Button, Footer, Header, Input, Static
 
 from chassis.cli.wizard.state import quick_scan_model_roots
-from chassis.core.workspace import Workspace
+from chassis.core.workspace import Workspace, default_chassis_home
 from chassis.engines.registry import build_registry
 
 
@@ -33,7 +33,7 @@ class WorkspaceScreen(Screen[None]):
                 classes="help-text",
             )
             yield Static("Chassis workspace folder (CHASSIS_HOME):")
-            yield Input(value=cfg.chassis_home or "~/.chassis", id="input-home")
+            yield Input(value=cfg.chassis_home or str(default_chassis_home()), id="input-home")
 
             yield Static(
                 "\nAlready have model files on disk? Add their folder(s) below (comma-separated). "

@@ -508,12 +508,12 @@ export function BenchmarksPage({
                   className="border-b ch-divider text-[var(--ch-muted)]"
                   style={{ backgroundColor: "var(--ch-surface)" }}
                 >
-                  <th className="px-4 py-3 font-medium">Model &amp; Quant</th>
-                  <th className="px-3 py-3 font-medium">Engine &amp; Setup</th>
-                  <th className="px-3 py-3 font-medium w-44">Decode</th>
-                  <th className="px-3 py-3 font-medium w-40">Prefill</th>
-                  <th className="px-3 py-3 font-medium text-right">VRAM / Eff.</th>
-                  <th className="px-4 py-3 font-medium text-right">Sanity</th>
+                  <th className="px-3 py-2.5 font-medium">Model &amp; Quant</th>
+                  <th className="px-2.5 py-2.5 font-medium">Engine &amp; Setup</th>
+                  <th className="px-2.5 py-2.5 font-medium whitespace-nowrap">Decode</th>
+                  <th className="px-2.5 py-2.5 font-medium whitespace-nowrap">Prefill / TTFT</th>
+                  <th className="px-2.5 py-2.5 font-medium text-right whitespace-nowrap">VRAM / Eff.</th>
+                  <th className="px-3 py-2.5 font-medium text-right whitespace-nowrap">Sanity</th>
                 </tr>
               </thead>
               <tbody>
@@ -547,13 +547,13 @@ export function BenchmarksPage({
                           {String(r.kv_quant ?? "—")}
                         </div>
                       </td>
-                      <td className="px-3 py-3 tnum">
+                      <td className="px-2.5 py-3 tnum whitespace-nowrap">
                         <div className="text-sm font-semibold font-mono mb-1">
                           {dec > 0 ? dec.toFixed(1) : "—"}{" "}
                           <span className="text-xs font-normal text-[var(--ch-muted)]">t/s</span>
                         </div>
                         <div
-                          className="h-1.5 rounded-full overflow-hidden"
+                          className="h-1.5 w-24 rounded-full overflow-hidden"
                           style={{ backgroundColor: "var(--ch-surface)" }}
                         >
                           <div
@@ -562,17 +562,17 @@ export function BenchmarksPage({
                           />
                         </div>
                       </td>
-                      <td className="px-3 py-3 tnum">
-                        <div className="flex justify-between mb-1 font-mono">
+                      <td className="px-2.5 py-3 tnum whitespace-nowrap">
+                        <div className="flex items-center justify-between gap-2.5 mb-1 font-mono">
                           <span className="font-semibold">
                             {pre > 0 ? Math.round(pre).toLocaleString() : "—"}
                           </span>
-                          <span className="text-[var(--ch-muted)]">
+                          <span className="text-[var(--ch-muted)] text-[11px]">
                             {r.cold_ttft_ms ? `${Math.round(Number(r.cold_ttft_ms))}ms` : ""}
                           </span>
                         </div>
                         <div
-                          className="h-1.5 rounded-full overflow-hidden"
+                          className="h-1.5 w-28 rounded-full overflow-hidden"
                           style={{ backgroundColor: "var(--ch-surface)" }}
                         >
                           <div
@@ -581,7 +581,7 @@ export function BenchmarksPage({
                           />
                         </div>
                       </td>
-                      <td className="px-3 py-3 text-right tnum font-mono">
+                      <td className="px-2.5 py-3 text-right tnum font-mono whitespace-nowrap">
                         <div>
                           {r.peak_vram_mib ? `${fmtGiB(Number(r.peak_vram_mib))} GB` : "—"}
                         </div>
@@ -589,7 +589,7 @@ export function BenchmarksPage({
                           {r.toks_per_watt ? `${Number(r.toks_per_watt).toFixed(2)} t/s/W` : "—"}
                         </div>
                       </td>
-                      <td className="px-4 py-3 text-right">
+                      <td className="px-3 py-3 text-right whitespace-nowrap">
                         {r.sanity_pass === false || r.sanity_pass === 0 ? (
                           <span className="px-2 py-0.5 rounded-full font-medium ch-pill-err">
                             Fail

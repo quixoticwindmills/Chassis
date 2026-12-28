@@ -31,7 +31,11 @@ class EnginesScreen(Screen[None]):
         cfg = self.app.wizard_config  # type: ignore[attr-defined]
         ws = Workspace(cfg.chassis_home)
         reg = build_registry(ws)
-        self._detected = detect_local_binaries(workspace=ws, registry=reg)
+        self._detected = (
+            {}
+            if getattr(cfg, "ignore_system_binaries", False)
+            else detect_local_binaries(workspace=ws, registry=reg)
+        )
         for k, v in cfg.local_binaries.items():
             if v:
                 self._detected[k] = v

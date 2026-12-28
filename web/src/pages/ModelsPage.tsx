@@ -775,17 +775,22 @@ export function ModelsPage({
         </div>
 
         {/* Variant Specs & Attached Add-ons */}
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3.5 text-xs">
-          <div className="ch-card rounded-xl p-4 space-y-2">
-            <div className="flex items-center justify-between">
+        <div className="grid grid-cols-1 xl:grid-cols-3 gap-3.5 text-xs">
+          <div className="ch-card rounded-xl p-4 space-y-2 min-w-0">
+            <div className="flex items-center justify-between gap-2">
               <span className="font-semibold">Artifact File</span>
-              <span className="font-mono text-[var(--ch-muted)]">
+              <span className="font-mono text-[var(--ch-muted)] whitespace-nowrap">
                 {fmtBytesGiB(activeVariant.size_bytes)} GB
               </span>
             </div>
             <div className="font-mono break-all text-[var(--ch-muted)]">{activeVariant.path}</div>
             <div className="font-mono text-[var(--ch-muted)]">
-              SHA-256: {activeVariant.sha256 ? `${activeVariant.sha256.slice(0, 14)}…` : "unhashed"}
+              SHA-256:{" "}
+              {activeVariant.sha256
+                ? `${activeVariant.sha256.slice(0, 14)}…`
+                : activeVariant.artifact_id.startsWith("sha256:")
+                  ? `${activeVariant.artifact_id.slice(7, 21)}…`
+                  : "unhashed"}
             </div>
             <div className="text-[var(--ch-muted)]">
               Format: <code>{activeVariant.format}</code>
@@ -884,7 +889,7 @@ export function ModelsPage({
               No saved Launch Configs for this quant yet.
             </div>
           ) : (
-            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
+            <div className="grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] gap-3.5">
               {varSlots.map((slot) => {
                 const role = findRole(settings.role_definitions, slot.role_id);
                 const poolVram =
@@ -896,6 +901,15 @@ export function ModelsPage({
                   24576;
                 const st = modelStates[slot.slot_id];
                 const isLoaded = st === "ready" || st === "running" || st === "starting";
+                const matchingBench = matrixRows.filter(
+                  (r) =>
+                    r.source !== "community" &&
+                    r.engine === slot.engine_component &&
+                    (activeVariant.sha256 ? r.artifact_sha256 === activeVariant.sha256 : true),
+                );
+                const measuredDecodeTps = matchingBench.length
+                  ? Math.max(...matchingBench.map((r) => Number(r.decode_tps ?? 0)))
+                  : null;
                 return (
                   <SlotCard
                     key={slot.slot_id}
@@ -911,6 +925,7 @@ export function ModelsPage({
                     )}
                     isLoaded={isLoaded}
                     isPinnedRole={Boolean(role.api_exposed && activePins[role.id] === slot.slot_id)}
+                    measuredDecodeTps={measuredDecodeTps}
                     onInspect={onInspectSlot}
                     onToggleStar={onToggleStar}
                     onDuplicate={onDuplicateSlot}

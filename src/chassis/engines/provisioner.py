@@ -757,7 +757,16 @@ class EngineProvisioner:
         src_root = self.workspace.data_dir / "src"
         src_root.mkdir(parents=True, exist_ok=True)
         repo_dir = src_root / comp_seg
-        env = _apply_proxy_env(dict(os.environ), self.proxy_url)
+        build_env = self.workspace.confined_env()
+        go_dir = self.workspace.cache_dir / "go"
+        go_build_dir = self.workspace.cache_dir / "go-build"
+        cargo_dir = self.workspace.cache_dir / "cargo"
+        for d in (go_dir, go_build_dir, cargo_dir):
+            d.mkdir(parents=True, exist_ok=True)
+        build_env["GOPATH"] = str(go_dir)
+        build_env["GOCACHE"] = str(go_build_dir)
+        build_env["CARGO_HOME"] = str(cargo_dir)
+        env = _apply_proxy_env(build_env, self.proxy_url)
 
         if (repo_dir / ".git").is_dir():
             if on_stage:

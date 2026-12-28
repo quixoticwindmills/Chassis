@@ -6,7 +6,8 @@ build-backend = "hatchling.build"
 name = "chassis"
 version = "0.1.0"
 description = "Hardware-adaptive local LLM serving and optimization control plane"
-readme = "CONCEPT.md"
+readme = "README.md"
+license = { text = "MIT" }
 requires-python = ">=3.12"
 dependencies = [
     "aiosqlite>=0.20.0",

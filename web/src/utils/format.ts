@@ -217,6 +217,18 @@ export function computeEngineRelativePerf(
 
   const myRuns = localPassed.filter((r) => String(r.engine ?? "") === engineComponent);
   if (!myRuns.length) {
+    const myAnyRuns = rows.filter(
+      (r) => r.source !== "community" && String(r.engine ?? "") === engineComponent && Number(r.decode_tps ?? 0) > 0,
+    );
+    if (myAnyRuns.length) {
+      const peakAny = Math.max(...myAnyRuns.map((r) => Number(r.decode_tps ?? 0)));
+      return {
+        badge: `${myAnyRuns.length} run${myAnyRuns.length === 1 ? "" : "s"}`,
+        headline: `Peak ${peakAny.toFixed(1)} t/s (${myAnyRuns.length} run${myAnyRuns.length === 1 ? "" : "s"})`,
+        secondary: "Sanity check did not pass on recorded runs",
+        peakTps: peakAny,
+      };
+    }
     return {
       badge: null,
       headline: "No local benchmarks yet",

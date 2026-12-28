@@ -307,18 +307,21 @@ export function SlotInspector({
 
   return (
     <div
-      className="fixed inset-0 z-40 flex justify-end"
+      role="dialog"
+      aria-modal="true"
+      aria-label={`Slot Inspector: ${draft.display_name || draft.slot_id}`}
+      className="fixed inset-0 z-50 flex justify-end"
       style={{ backgroundColor: "rgba(0,0,0,0.45)" }}
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
       <div
-        className="w-full max-w-xl h-full overflow-y-auto border-l ch-divider flex flex-col"
+        className="w-full max-w-xl h-full overflow-hidden border-l ch-divider flex flex-col"
         style={{ backgroundColor: "var(--ch-bg)" }}
       >
         {/* Header */}
-        <div className="p-5 border-b ch-divider flex items-start justify-between gap-3">
+        <div className="shrink-0 p-5 border-b ch-divider flex items-start justify-between gap-3">
           <div className="space-y-1 min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
               <h2 className="text-base font-semibold truncate">
@@ -337,13 +340,18 @@ export function SlotInspector({
             </div>
             <div className="text-xs font-mono text-[var(--ch-muted)]">{draft.slot_id}</div>
           </div>
-          <button type="button" onClick={onClose} className="p-1.5 rounded-lg ch-btn">
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close slot inspector"
+            className="p-1.5 rounded-lg ch-btn"
+          >
             <X className="w-4 h-4" />
           </button>
         </div>
 
         {/* Inspector Sub-tabs */}
-        <div className="px-5 pt-2 border-b ch-divider flex items-center gap-1 text-xs">
+        <div className="shrink-0 px-5 pt-2 border-b ch-divider flex items-center gap-1 text-xs">
           {(
             [
               ["overview", "Overview"],
@@ -368,7 +376,7 @@ export function SlotInspector({
         </div>
 
         {/* Body */}
-        <div className="p-5 space-y-4 flex-1 text-xs">
+        <div className="p-5 space-y-4 flex-1 overflow-y-auto text-xs">
           {tab === "overview" && (
             <>
               <div className="ch-card rounded-xl p-4">
@@ -757,7 +765,18 @@ export function SlotInspector({
                       }
                       style={{ accentColor: "var(--ch-accent)" }}
                     />
-                    <span>Enable Vision / Multimodal (mmproj)</span>
+                    <span>
+                      Enable Vision / Multimodal (mmproj)
+                      {!draft.runtime.mmproj_path &&
+                        !family?.default_mmproj_path &&
+                        !(family?.companions ?? []).some(
+                          (c) => c.kind === "mmproj" || c.kind === "vision" || c.kind === "media",
+                        ) && (
+                          <span className="ml-1.5 text-[11px] text-[var(--ch-muted)]">
+                            (no mmproj attached)
+                          </span>
+                        )}
+                    </span>
                   </label>
                   {draft.runtime.enable_vision && (
                     <label className="block space-y-1">
@@ -787,6 +806,106 @@ export function SlotInspector({
                           ))}
                       </select>
                     </label>
+                  )}
+                </div>
+
+                {/* Speculative / DFlash Drafter Control */}
+                <div className="pt-2 border-t ch-divider space-y-2">
+                  <label className="inline-flex items-center gap-2 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(draft.runtime.enable_drafter)}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          runtime: {
+                            ...draft.runtime,
+                            enable_drafter: e.target.checked,
+                          },
+                        })
+                      }
+                      style={{ accentColor: "var(--ch-accent)" }}
+                    />
+                    <span>Enable Speculative / DFlash Drafter</span>
+                  </label>
+                  {draft.runtime.enable_drafter && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                      <label className="block space-y-1 sm:col-span-2">
+                        <span className="text-[var(--ch-muted)]">Drafter Model Path</span>
+                        <input
+                          type="text"
+                          value={draft.runtime.drafter_path ?? ""}
+                          onChange={(e) =>
+                            setDraft({
+                              ...draft,
+                              runtime: { ...draft.runtime, drafter_path: e.target.value || null },
+                            })
+                          }
+                          placeholder={
+                            artifact?.drafter_path || "/path/to/dflash-draft-model.gguf"
+                          }
+                          className="w-full px-2.5 py-1.5 rounded-lg ch-btn font-mono"
+                        />
+                        {(family?.companions ?? []).some((c) => c.kind === "drafter") && (
+                          <div className="flex flex-wrap gap-1 pt-1">
+                            {(family?.companions ?? [])
+                              .filter((c) => c.kind === "drafter")
+                              .map((c) => (
+                                <button
+                                  key={c.asset_id}
+                                  type="button"
+                                  onClick={() =>
+                                    setDraft({
+                                      ...draft,
+                                      runtime: {
+                                        ...draft.runtime,
+                                        enable_drafter: true,
+                                        drafter_path: c.path,
+                                      },
+                                    })
+                                  }
+                                  className={`px-2 py-0.5 rounded text-[11px] font-mono ${
+                                    draft.runtime.drafter_path === c.path
+                                      ? "ch-btn-primary"
+                                      : "ch-btn"
+                                  }`}
+                                >
+                                  {c.name}
+                                </button>
+                              ))}
+                          </div>
+                        )}
+                      </label>
+                      <label className="block space-y-1 sm:col-span-2">
+                        <span className="text-[var(--ch-muted)]">
+                          Speculation Mode (<code>spec_type</code>)
+                        </span>
+                        <select
+                          value={String(draft.runtime.engine_config_overrides?.spec_type ?? "")}
+                          onChange={(e) => {
+                            const nextOverrides = { ...draft.runtime.engine_config_overrides };
+                            if (!e.target.value) delete nextOverrides.spec_type;
+                            else nextOverrides.spec_type = e.target.value;
+                            setDraft({
+                              ...draft,
+                              runtime: {
+                                ...draft.runtime,
+                                engine_config_overrides: nextOverrides,
+                              },
+                            });
+                          }}
+                          className="w-full px-2.5 py-1.5 rounded-lg ch-btn font-mono"
+                        >
+                          <option value="">default (auto)</option>
+                          <option value="draft-dflash">draft-dflash (DFlash)</option>
+                          <option value="draft-dspark">draft-dspark (DSpark)</option>
+                          <option value="draft-simple">draft-simple</option>
+                          <option value="draft-mtp">draft-mtp</option>
+                          <option value="draft-mtp-adaptive">draft-mtp-adaptive</option>
+                          <option value="draft-eagle3">draft-eagle3</option>
+                        </select>
+                      </label>
+                    </div>
                   )}
                 </div>
 
@@ -963,13 +1082,17 @@ export function SlotInspector({
                   </label>
                 </div>
 
-                {(selectedEngine?.tuning_knobs ?? []).length > 0 && (
+                {(selectedEngine?.tuning_knobs ?? []).filter(
+                  (k) => k.name !== "kv_quant" && k.override_key !== "kv_quant",
+                ).length > 0 && (
                   <div className="space-y-2 pt-3 border-t ch-divider">
                     <div className="font-semibold text-[var(--ch-fg)]">
                       Engine Tuning Knobs ({selectedEngine?.id})
                     </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      {(selectedEngine?.tuning_knobs ?? []).map((knob) => {
+                      {(selectedEngine?.tuning_knobs ?? [])
+                        .filter((k) => k.name !== "kv_quant" && k.override_key !== "kv_quant")
+                        .map((knob) => {
                         const overrideKey = knob.override_key || knob.name;
                         const currentVal = draft.runtime.engine_config_overrides[overrideKey];
                         const setOverride = (val: unknown) => {
@@ -1103,8 +1226,20 @@ export function SlotInspector({
 
           {tab === "connect" && (
             <div className="ch-card rounded-xl p-4 space-y-3">
-              <div className="font-semibold text-sm">
-                Quick Connect ({draft.protocols.join(" + ")})
+              <div className="flex items-center justify-between gap-2">
+                <div className="font-semibold text-sm">
+                  Quick Connect ({draft.protocols.join(" + ")})
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const snippet = `curl ${routerBase}/v1/chat/completions \\\n  -H "Authorization: Bearer <ROUTER_API_KEY>" \\\n  -H "Content-Type: application/json" \\\n  -d '{"model":"${apiModelName}","messages":[{"role":"user","content":"Hello"}],"max_tokens":400}'`;
+                    navigator.clipboard?.writeText(snippet).then(() => onToast("Copied curl snippet")).catch(() => {});
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg ch-btn text-[11px]"
+                >
+                  <Copy className="w-3 h-3" /> Copy
+                </button>
               </div>
               <div className="text-[var(--ch-muted)]">
                 Zero-hop connection directly to <code>llama-swap</code> at{" "}
@@ -1112,20 +1247,23 @@ export function SlotInspector({
               </div>
               <pre className="p-3 rounded-lg ch-surface font-mono overflow-x-auto">
 {`curl ${routerBase}/v1/chat/completions \\
+  -H "Authorization: Bearer <ROUTER_API_KEY>" \\
   -H "Content-Type: application/json" \\
   -d '{
     "model": "${apiModelName}",
-    "messages": [{"role": "user", "content": "Hello"}]
+    "messages": [{"role": "user", "content": "Hello"}],
+    "max_tokens": 400
   }'`}
               </pre>
               {draft.protocols.includes("anthropic") && (
                 <pre className="p-3 rounded-lg ch-surface font-mono overflow-x-auto">
 {`curl ${routerBase}/v1/messages \\
+  -H "Authorization: Bearer <ROUTER_API_KEY>" \\
   -H "Content-Type: application/json" \\
   -H "anthropic-version: 2023-06-01" \\
   -d '{
     "model": "${apiModelName}",
-    "max_tokens": 256,
+    "max_tokens": 400,
     "messages": [{"role": "user", "content": "Hello"}]
   }'`}
                 </pre>
@@ -1136,7 +1274,7 @@ export function SlotInspector({
 
         {/* Footer */}
         <div
-          className="p-4 border-t ch-divider flex items-center justify-between gap-2 text-xs"
+          className="shrink-0 p-4 border-t ch-divider flex items-center justify-between gap-2 text-xs"
           style={{ backgroundColor: "var(--ch-sidebar)" }}
         >
           <div className="flex items-center gap-1.5">

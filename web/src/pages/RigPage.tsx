@@ -199,8 +199,7 @@ export function RigPage({
           </div>
           <span className="text-[var(--ch-muted)]">
             Live Rig Mode, Power Profile, Router &amp; Background Job controls are in the{" "}
-            <strong className="text-[var(--ch-fg)]">Serving Plane</strong> drawer (header status
-            pill).
+            <strong className="text-[var(--ch-fg)]">Model Serving</strong> sidebar (right panel).
           </span>
         </div>
         {!powerEnabled && (
@@ -264,7 +263,7 @@ export function RigPage({
               <div key={g.gpu_uuid} className="ch-card rounded-xl p-4 space-y-3 tnum">
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0">
-                    <div className="font-semibold truncate">
+                    <div className="font-semibold leading-snug">
                       {g.pool.toUpperCase()} · {g.name}
                     </div>
                     <div className="text-xs font-mono text-[var(--ch-muted)] mt-0.5">
