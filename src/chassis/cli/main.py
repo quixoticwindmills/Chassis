@@ -808,6 +808,153 @@ def bench_share(
     typer.echo(asyncio.run(_export()), nl=False)
 
 
+def _load_bench_run_details(db_path: Path, run_id: str) -> dict[str, Any] | None:
+    import sqlite3
+
+    if not db_path.is_file():
+        return None
+    conn = sqlite3.connect(str(db_path))
+    conn.row_factory = sqlite3.Row
+    try:
+        run_row = conn.execute("SELECT * FROM benchmark_runs WHERE run_id = ?", (run_id,)).fetchone()
+        if run_row is None:
+            return None
+        trials: list[dict[str, Any]] = []
+        for trow in conn.execute(
+            "SELECT * FROM benchmark_trials WHERE run_id = ? ORDER BY seq, rowid", (run_id,)
+        ):
+            td = dict(trow)
+            grows = [
+                dict(g)
+                for g in conn.execute(
+                    "SELECT * FROM benchmark_gpu_metrics WHERE trial_id = ?", (td["trial_id"],)
+                )
+            ]
+            td["gpu_metrics"] = grows
+            td["peak_vram_mib"] = max((int(g.get("peak_vram_mib") or 0) for g in grows), default=None)
+            trials.append(td)
+        return {"run": dict(run_row), "trials": trials}
+    finally:
+        conn.close()
+
+
+@bench_app.command("show")
+def bench_show(
+    run_id: Annotated[str, typer.Argument(help="Benchmark run ID (e.g. run-38fcfee22378)")],
+    chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Inspect trial metrics, VRAM, and sanity status for a completed benchmark run."""
+    ws = Workspace(chassis_home)
+    details = _load_bench_run_details(ws.db_path, run_id)
+    if details is None:
+        _emit({"run_id": run_id, "error": f"Benchmark run {run_id!r} not found"}, as_json, f"Benchmark run {run_id!r} not found")
+        raise typer.Exit(code=1)
+    if as_json:
+        typer.echo(json.dumps(details, indent=2, default=str))
+        return
+    run = details["run"]
+    typer.echo(f"Run {run_id} | slot={run.get('slot_id')} | mode={run.get('mode')} | status={run.get('status')}")
+    typer.echo(
+        f"{'SEQ':<4} {'FILL':>8} {'DECODE':>9} {'ENG_DEC':>9} {'PREFILL':>9} {'TTFT_S':>8} {'TOK/W':>7} {'VRAM':>8} {'RSS':>7} {'SANITY':<6} {'STATUS'}"
+    )
+    typer.echo("-" * 100)
+    def _fmt_num(val: Any, spec: str) -> str:
+        return format(val, spec) if val is not None else "-"
+
+    for t in details["trials"]:
+        sanity_val = t.get("sanity_passed")
+        sanity_str = "PASS" if sanity_val == 1 else ("FAIL" if sanity_val == 0 else "-")
+        ttft_s = (t["client_ttft_ms"] / 1000.0) if t.get("client_ttft_ms") is not None else None
+        typer.echo(
+            f"{str(t.get('seq', '-')):<4} "
+            f"{str(t.get('prompt_fill_tokens') or '-'):>8} "
+            f"{_fmt_num(t.get('client_decode_tps'), '.2f'):>9} "
+            f"{_fmt_num(t.get('engine_decode_tps'), '.2f'):>9} "
+            f"{_fmt_num(t.get('client_effective_prefill_tps'), '.1f'):>9} "
+            f"{_fmt_num(ttft_s, '.2f'):>8} "
+            f"{_fmt_num(t.get('toks_per_watt'), '.3f'):>7} "
+            f"{str(t.get('peak_vram_mib') if t.get('peak_vram_mib') is not None else '-'):>8} "
+            f"{str(t.get('host_peak_rss_mib') if t.get('host_peak_rss_mib') is not None else '-'):>7} "
+            f"{sanity_str:<6} "
+            f"{t.get('status', '-')}"
+        )
+
+
+@bench_app.command("compare")
+def bench_compare(
+    run_a: Annotated[str, typer.Argument(help="Baseline run ID")],
+    run_b: Annotated[str, typer.Argument(help="Candidate run ID")],
+    chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Compare two benchmark runs side by side, aligned by prompt fill tokens."""
+    ws = Workspace(chassis_home)
+    det_a = _load_bench_run_details(ws.db_path, run_a)
+    det_b = _load_bench_run_details(ws.db_path, run_b)
+    if det_a is None or det_b is None:
+        missing = run_a if det_a is None else run_b
+        _emit({"error": f"Benchmark run {missing!r} not found"}, as_json, f"Benchmark run {missing!r} not found")
+        raise typer.Exit(code=1)
+
+    by_fill_a = {t.get("prompt_fill_tokens") or t.get("seq"): t for t in det_a["trials"]}
+    by_fill_b = {t.get("prompt_fill_tokens") or t.get("seq"): t for t in det_b["trials"]}
+    all_keys = sorted(set(by_fill_a) | set(by_fill_b), key=lambda x: (x is None, x))
+
+    comparisons: list[dict[str, Any]] = []
+    for k in all_keys:
+        ta = by_fill_a.get(k)
+        tb = by_fill_b.get(k)
+        dec_a = ta.get("client_decode_tps") if ta else None
+        dec_b = tb.get("client_decode_tps") if tb else None
+        pref_a = ta.get("client_effective_prefill_tps") if ta else None
+        pref_b = tb.get("client_effective_prefill_tps") if tb else None
+        vram_a = ta.get("peak_vram_mib") if ta else None
+        vram_b = tb.get("peak_vram_mib") if tb else None
+        dec_pct = round(((dec_b - dec_a) / dec_a) * 100.0, 1) if (dec_a and dec_b) else None
+        pref_pct = round(((pref_b - pref_a) / pref_a) * 100.0, 1) if (pref_a and pref_b) else None
+        vram_delta = (vram_b - vram_a) if (vram_a is not None and vram_b is not None) else None
+        comparisons.append({
+            "prompt_fill_tokens": k,
+            "run_a": ta,
+            "run_b": tb,
+            "decode_delta_pct": dec_pct,
+            "prefill_delta_pct": pref_pct,
+            "vram_delta_mib": vram_delta,
+        })
+
+    if as_json:
+        typer.echo(json.dumps({"run_a": det_a["run"], "run_b": det_b["run"], "comparisons": comparisons}, indent=2, default=str))
+        return
+
+    typer.echo(f"A: {run_a} ({det_a['run'].get('slot_id')})  vs  B: {run_b} ({det_b['run'].get('slot_id')})")
+    typer.echo(
+        f"{'FILL':>8} {'DEC_A':>8} {'DEC_B':>8} {'DEC_%':>8} {'PREF_A':>8} {'PREF_B':>8} {'VRAM_A':>8} {'VRAM_B':>8} {'SAN_A':>6} {'SAN_B':>6}"
+    )
+    typer.echo("-" * 92)
+    def _fmt_num(val: Any, spec: str) -> str:
+        return format(val, spec) if val is not None else "-"
+
+    for row in comparisons:
+        ta = row["run_a"] or {}
+        tb = row["run_b"] or {}
+        sa = "PASS" if ta.get("sanity_passed") == 1 else ("FAIL" if ta.get("sanity_passed") == 0 else "-")
+        sb = "PASS" if tb.get("sanity_passed") == 1 else ("FAIL" if tb.get("sanity_passed") == 0 else "-")
+        dec_pct_s = f"{row['decode_delta_pct']:+.1f}%" if row["decode_delta_pct"] is not None else "-"
+        typer.echo(
+            f"{str(row['prompt_fill_tokens'] or '-'):>8} "
+            f"{_fmt_num(ta.get('client_decode_tps'), '.2f'):>8} "
+            f"{_fmt_num(tb.get('client_decode_tps'), '.2f'):>8} "
+            f"{dec_pct_s:>8} "
+            f"{_fmt_num(ta.get('client_effective_prefill_tps'), '.1f'):>8} "
+            f"{_fmt_num(tb.get('client_effective_prefill_tps'), '.1f'):>8} "
+            f"{str(ta.get('peak_vram_mib') if ta.get('peak_vram_mib') is not None else '-'):>8} "
+            f"{str(tb.get('peak_vram_mib') if tb.get('peak_vram_mib') is not None else '-'):>8} "
+            f"{sa:>6} "
+            f"{sb:>6}"
+        )
+
+
 @power_app.command("verify")
 def power_verify(
     json_output: Annotated[bool, typer.Option("--json", help="Emit JSON report")] = False,
@@ -1512,6 +1659,26 @@ def library_scan(chassis_home: Annotated[Path | None, typer.Option("--chassis-ho
     arts = reg.scan()
     _emit([a.model_dump(mode="json") for a in arts], as_json, f"Scanned {len(arts)} artifact(s)")
 
+
+@library_app.command("list")
+def library_list(chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    """List scanned model artifacts with their IDs, formats, quants, sizes, and paths."""
+    ws = Workspace(chassis_home)
+    ws.ensure_layout()
+    reg = ArtifactRegistry(ws, ConfigStore(ws), engine_registry=build_registry(ws))
+    arts = reg.list_artifacts()
+    if as_json:
+        typer.echo(json.dumps([a.model_dump(mode="json") for a in arts], indent=2))
+        return
+    if not arts:
+        typer.echo("No artifacts indexed. Run `chassis library scan` first.")
+        return
+    typer.echo(f"{'ARTIFACT_ID':<24} {'FORMAT':<12} {'QUANT':<12} {'SIZE_GB':>8}  {'PATH'}")
+    typer.echo("-" * 96)
+    for a in arts:
+        size_gb = (a.size_bytes / (1024 ** 3)) if a.size_bytes else 0.0
+        typer.echo(f"{a.artifact_id:<24} {a.format:<12} {(a.quant or '-'):<12} {size_gb:>8.2f}  {a.path}")
+
 @library_app.command("starters")
 def library_starters(fit: Annotated[bool, typer.Option("--fit")] = False, chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
     from chassis.library.hf_downloader import load_starter_models
@@ -1964,13 +2131,55 @@ def slot_list(chassis_home: Annotated[Path | None, typer.Option("--chassis-home"
     _emit([s.model_dump(mode="json") for s in slots], as_json, f"{len(slots)} slot(s)")
 
 @slot_app.command("show")
-def slot_show(slot_id: Annotated[str, typer.Argument()], chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+def slot_show(
+    slot_id: Annotated[str, typer.Argument()],
+    launch_spec: Annotated[
+        bool,
+        typer.Option("--launch-spec", help="Render resolved engine argv and env without starting a worker"),
+    ] = False,
+    chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
     ws = Workspace(chassis_home)
-    slot = ConfigStore(ws).load_slot(slot_id)
+    store = ConfigStore(ws)
+    slot = store.load_slot(slot_id)
     if slot is None:
         _emit({"slot_id": slot_id, "error": f"Slot {slot_id!r} not found"}, as_json, f"Slot {slot_id!r} not found")
         raise typer.Exit(code=1)
-    typer.echo(json.dumps(slot.model_dump(mode="json"), indent=2))
+    if not launch_spec:
+        typer.echo(json.dumps(slot.model_dump(mode="json"), indent=2))
+        return
+    eng_reg = build_registry(ws)
+    art_reg = ArtifactRegistry(ws, store, engine_registry=eng_reg)
+    art = next((a for a in art_reg.list_artifacts() if a.artifact_id == slot.artifact_id), None)
+    if art is None:
+        _emit({"slot_id": slot_id, "error": f"Artifact {slot.artifact_id!r} not found in library"}, as_json, f"Artifact {slot.artifact_id!r} not found")
+        raise typer.Exit(code=1)
+    hw = store.load_hardware() or probe_hardware(store.load_settings())
+    adapter = eng_reg.get(slot.engine_component)
+    lock = store.load_upstream_lock()
+    bin_path = ws.resolve_component_binary(lock, slot.engine_component)
+    spec = adapter.build_launch_spec(
+        slot=slot,
+        artifact=art,
+        binary_path=bin_path or Path(f"<{slot.engine_component}-binary>"),
+        hw=hw,
+        port=18080,
+        synth_dir=ws.run_dir / "preview",
+        template_path=None,
+        lora_paths=[],
+    )
+    payload = {
+        "slot_id": slot_id,
+        "engine_component": slot.engine_component,
+        "artifact_id": slot.artifact_id,
+        "artifact_path": art.path,
+        "binary_path": str(bin_path) if bin_path else None,
+        "argv": spec.argv,
+        "env_overrides": spec.env_overrides,
+        "synthesized_files": list(spec.synthesized_files.keys()),
+    }
+    typer.echo(json.dumps(payload, indent=2))
 
 @slot_app.command("delete")
 def slot_delete(slot_id: Annotated[str, typer.Argument()], validate: Annotated[bool, typer.Option("--validate")] = False, allow_system_llama_swap: Annotated[bool, typer.Option("--allow-system-llama-swap")] = False, chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:

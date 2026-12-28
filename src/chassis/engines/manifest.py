@@ -92,11 +92,13 @@ class RuntimePrereqs(BaseModel):
 class ProvisioningStrategy(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    method: Literal["github_release", "git_cmake", "git_auto_native", "git_go", "uv_venv"]
+    method: Literal["github_release", "git_cmake", "git_auto_native", "git_go", "git_script", "uv_venv"]
     asset_patterns: dict[str, str] = Field(default_factory=dict)
     cmake_target: str | None = None
     cmake_args: list[str] = Field(default_factory=list)
     cuda_arch_override: str | None = None
+    script: str | None = None
+    script_args: list[str] = Field(default_factory=list)
     stage_dir: str | None = None
     venv_name: str | None = None
     python_version: str = "3.12"

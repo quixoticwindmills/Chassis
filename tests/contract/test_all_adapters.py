@@ -69,6 +69,7 @@ def _hw_dual_ampere_blackwell(*, cuda_version: str = "13.0", os_name: str = "Lin
 ALL_COMPONENT_IDS = [
     "llama.cpp:baseline",
     "llama.cpp:llamAmpere",
+    "llama.cpp:glimmer-turbo",
     "llama.cpp:custom",
     "strata:baseline",
     "strata:PolyStrata",

@@ -213,6 +213,63 @@ def _derive_cuda_architectures(hw: HardwareProfile | None, override: str | None 
     return "native"
 
 
+def _discover_cuda_toolchain(env: dict[str, str]) -> tuple[str | None, Path | None]:
+    """Locate nvcc (PATH, standard dirs, or ~/cuda*/bin/nvcc) and its sibling lib64 directory."""
+    nvcc_candidate = env.get("NVCC") or shutil.which("nvcc")
+    if not nvcc_candidate:
+        for probe in [
+            Path("/usr/local/cuda/bin/nvcc"),
+            Path("/opt/cuda/bin/nvcc"),
+            *sorted(Path.home().glob("cuda*/bin/nvcc"), reverse=True),
+        ]:
+            if probe.is_file() and os.access(probe, os.X_OK):
+                nvcc_candidate = str(probe)
+                break
+    if not nvcc_candidate:
+        return None, None
+    cuda_lib64 = Path(nvcc_candidate).resolve().parent.parent / "lib64"
+    return nvcc_candidate, (cuda_lib64 if cuda_lib64.is_dir() else None)
+
+
+def _apply_cuda_build_env(env: dict[str, str], nvcc_path: str | None, cuda_lib64: Path | None) -> dict[str, str]:
+    out = dict(env)
+    if nvcc_path:
+        out.setdefault("NVCC", nvcc_path)
+    if cuda_lib64 is not None and cuda_lib64.is_dir():
+        for var in ("LD_LIBRARY_PATH", "LIBRARY_PATH"):
+            prev = out.get(var, "")
+            parts = [p for p in prev.split(os.pathsep) if p]
+            if str(cuda_lib64) not in parts:
+                out[var] = os.pathsep.join([str(cuda_lib64), *parts])
+        rpath_flags = f"-Wl,-rpath,$ORIGIN -Wl,-rpath,{cuda_lib64}"
+        prev_ld = out.get("LDFLAGS", "")
+        if str(cuda_lib64) not in prev_ld:
+            out["LDFLAGS"] = f"{rpath_flags} {prev_ld}".strip()
+    return out
+
+
+async def _patch_staged_rpath(
+    install_dir: Path,
+    staged_bin: Path,
+    cuda_lib64: Path | None,
+    *,
+    env: dict[str, str],
+) -> None:
+    """Ensure staged Linux ELF binaries/libs resolve colocated $ORIGIN and local CUDA lib64."""
+    if os.name != "posix":
+        return
+    patchelf_bin = shutil.which("patchelf")
+    if not patchelf_bin:
+        return
+    rpath_parts = ["$ORIGIN"]
+    if cuda_lib64 is not None and cuda_lib64.is_dir():
+        rpath_parts.append(str(cuda_lib64))
+    rpath_val = ":".join(rpath_parts)
+    for candidate in [staged_bin, *install_dir.glob("*.so*")]:
+        if candidate.is_file() and not candidate.is_symlink():
+            await _run_logged_cmd([patchelf_bin, "--set-rpath", rpath_val, str(candidate)], env=env)
+
+
 def _apply_proxy_env(base_env: dict[str, str], proxy_url: str | None) -> dict[str, str]:
     env = dict(base_env)
     if proxy_url:
@@ -351,6 +408,8 @@ class EngineProvisioner:
             return "release / go build"
         if "git_cmake" in methods:
             return "release / cmake+CUDA"
+        if "git_script" in methods:
+            return "release / script build" if "github_release" in methods else "script build"
         if "github_release" in methods:
             return "release / local build"
         return "local build"
@@ -422,7 +481,7 @@ class EngineProvisioner:
                 detail="no provisioning strategy in manifest; configure binary path manually",
             )
 
-        # Prefer uv_venv for Python runtimes, then github_release, else source builds (git_go, git_cmake, git_auto_native)
+        # Prefer uv_venv for Python runtimes, then github_release, else source builds (git_go, git_cmake, git_auto_native, git_script)
         uv_strat = next((s for s in manifest.provisioning.strategies if s.method == "uv_venv"), None)
         if uv_strat is not None:
             return await self._provision_uv_venv(
@@ -431,7 +490,7 @@ class EngineProvisioner:
 
         gh_strat = next((s for s in manifest.provisioning.strategies if s.method == "github_release"), None)
         build_strat = next(
-            (s for s in manifest.provisioning.strategies if s.method in {"git_go", "git_cmake", "git_auto_native"}),
+            (s for s in manifest.provisioning.strategies if s.method in {"git_go", "git_cmake", "git_auto_native", "git_script"}),
             None,
         )
         if gh_strat is not None:
@@ -801,6 +860,8 @@ class EngineProvisioner:
         binary_names = manifest.provisioning.binary_names or [comp_seg]
         built_bin: Path | None = None
         stage_source_dir: Path | None = None
+        nvcc_path, cuda_lib64 = _discover_cuda_toolchain(env)
+        native_env = _apply_cuda_build_env(env, nvcc_path, cuda_lib64)
 
         if strat.method == "git_go":
             go_bin = shutil.which("go")
@@ -825,6 +886,55 @@ class EngineProvisioner:
                     detail=f"go build failed (exit {rc})",
                 )
             built_bin = target_bin
+        elif strat.method == "git_script":
+            if not strat.script:
+                return ProvisionTaskResult(
+                    task_id=f"build:{component_id}",
+                    label=component_id,
+                    status="failed",
+                    detail=f"git_script strategy for {component_id} is missing 'script'",
+                )
+            script_path = safe_resolve_under(repo_dir, strat.script, allow_self=False)
+            if not script_path.is_file():
+                return ProvisionTaskResult(
+                    task_id=f"build:{component_id}",
+                    label=component_id,
+                    status="failed",
+                    detail=f"build script {strat.script!r} not found in {repo_dir}",
+                )
+            bash_bin = shutil.which("bash")
+            if not bash_bin:
+                return ProvisionTaskResult(
+                    task_id=f"build:{component_id}",
+                    label=component_id,
+                    status="failed",
+                    detail="bash not found on PATH",
+                )
+            script_env = dict(native_env)
+            script_env.setdefault("JOBS", jobs)
+            if on_stage:
+                on_stage(f"Running {strat.script} for {component_id}...")
+            rc, tail = await _run_logged_cmd(
+                [bash_bin, str(script_path), *strat.script_args],
+                cwd=repo_dir,
+                env=script_env,
+                on_log=on_log,
+            )
+            if rc != 0:
+                return ProvisionTaskResult(
+                    task_id=f"build:{component_id}",
+                    label=component_id,
+                    status="failed",
+                    detail=f"{strat.script} failed (exit {rc}): {tail.splitlines()[-1] if tail else ''}".strip(),
+                )
+            if strat.stage_dir:
+                candidate_stage = safe_resolve_under(repo_dir, strat.stage_dir, allow_self=False)
+                if candidate_stage.is_dir():
+                    stage_source_dir = candidate_stage
+            built_bin = _find_built_binary(
+                [*([] if stage_source_dir is None else [stage_source_dir]), repo_dir / "build" / "bin", repo_dir],
+                binary_names,
+            )
         else:
             has_cmake = (repo_dir / "CMakeLists.txt").is_file()
             has_cargo = (repo_dir / "Cargo.toml").is_file()
@@ -845,10 +955,12 @@ class EngineProvisioner:
                 if has_gpu:
                     arches = _derive_cuda_architectures(hw, strat.cuda_arch_override)
                     cfg_cmd.append(f"-DCMAKE_CUDA_ARCHITECTURES={arches}")
+                    if nvcc_path and not any(a.startswith("-DCMAKE_CUDA_COMPILER=") for a in strat.cmake_args):
+                        cfg_cmd.append(f"-DCMAKE_CUDA_COMPILER={nvcc_path}")
                 cfg_cmd.extend(strat.cmake_args)
                 if on_stage:
                     on_stage(f"Configuring {component_id} with CMake...")
-                rc, _ = await _run_logged_cmd(cfg_cmd, cwd=repo_dir, env=env, on_log=on_log)
+                rc, _ = await _run_logged_cmd(cfg_cmd, cwd=repo_dir, env=native_env, on_log=on_log)
                 if rc != 0:
                     return ProvisionTaskResult(
                         task_id=f"build:{component_id}",
@@ -861,7 +973,7 @@ class EngineProvisioner:
                     build_cmd.extend(["--target", strat.cmake_target])
                 if on_stage:
                     on_stage(f"Building {component_id} ({jobs} threads)...")
-                rc, _ = await _run_logged_cmd(build_cmd, cwd=repo_dir, env=env, on_log=on_log)
+                rc, _ = await _run_logged_cmd(build_cmd, cwd=repo_dir, env=native_env, on_log=on_log)
                 if rc != 0:
                     return ProvisionTaskResult(
                         task_id=f"build:{component_id}",
@@ -950,6 +1062,9 @@ class EngineProvisioner:
 
         if os.name == "posix" and staged_bin.is_file():
             staged_bin.chmod(staged_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+        if strat.method in {"git_script", "git_cmake", "git_auto_native"}:
+            await _patch_staged_rpath(install_dir, staged_bin, cuda_lib64, env=env)
 
         binary_rel = str(staged_bin.resolve().relative_to(install_dir))
         sha = sha256_file(staged_bin)

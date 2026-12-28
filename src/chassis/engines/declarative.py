@@ -1009,16 +1009,16 @@ class DeclarativeEngineAdapter:
                 elif mode == "high" and rmap.high:
                     argv.extend(rmap.high)
 
-        # Override map (CLI flags & env toggles)
-        overrides = slot.runtime.engine_config_overrides
-        for ov_key, orule in launch.override_map.items():
-            self._apply_override_rule(ov_key, orule, overrides, extra_flag_names, context, argv, env_overrides)
-
-        # Static manifest env
+        # Static manifest env (defaults — applied before override_map so slot overrides take precedence)
         for ek, ev in launch.env.items():
             rendered_ev = eval_native_template(ev, context)
             if rendered_ev is not None:
                 env_overrides[ek] = str(rendered_ev)
+
+        # Override map (CLI flags & env toggles)
+        overrides = slot.runtime.engine_config_overrides
+        for ov_key, orule in launch.override_map.items():
+            self._apply_override_rule(ov_key, orule, overrides, extra_flag_names, context, argv, env_overrides)
 
         # Multi-GPU P2P auto-gating
         if gpu_count > 1 and not hw.p2p_ready:
@@ -1087,17 +1087,17 @@ class DeclarativeEngineAdapter:
                     argv.extend([orule.flag, orule.auto_value])
             return
 
-        # Env boolean toggles
+        # Env boolean toggles (explicit slot override wins over static launch.env defaults)
         if orule.env_true or orule.env_false:
             if val is True:
                 for ek, ev in orule.env_true.items():
-                    env_overrides.setdefault(ek, ev)
+                    env_overrides[ek] = ev
             elif val is False:
                 for ek, ev in orule.env_false.items():
-                    env_overrides.setdefault(ek, ev)
+                    env_overrides[ek] = ev
             elif val:
                 for ek, ev in orule.env_true.items():
-                    env_overrides.setdefault(ek, ev)
+                    env_overrides[ek] = ev
             return
 
         if extra_flag_names & conflicts:
@@ -1212,11 +1212,12 @@ class DeclarativeEngineAdapter:
     # Diagnostics: list_supported_flags, doctor, extract_engine_timings
     # ------------------------------------------------------------------
 
-    def list_supported_flags(self, binary_path: Path) -> set[str]:
+    def _probe_cli_flags(self, binary_path: Path) -> tuple[set[str], str | None]:
         if not binary_path.exists():
-            return set()
+            return set(), f"binary not found: {binary_path}"
         prefix = self._runtime_prefix(binary_path)
         diag = self.manifest.diagnostics
+        last_err: str | None = None
         try:
             proc = subprocess.run(
                 [*prefix, *diag.help_args],
@@ -1226,6 +1227,11 @@ class DeclarativeEngineAdapter:
                 check=False,
             )
             flags = set(_FLAG_RE.findall(f"{proc.stdout}\n{proc.stderr}"))
+            if not flags:
+                err_text = (proc.stderr.strip() or proc.stdout.strip()).splitlines()
+                err_tail = err_text[-1][:200] if err_text else ""
+                if proc.returncode != 0 or err_tail:
+                    last_err = f"exit={proc.returncode}" + (f": {err_tail}" if err_tail else "")
             if not flags and diag.fallback_help_args:
                 proc2 = subprocess.run(
                     [*prefix, *diag.fallback_help_args],
@@ -1235,9 +1241,19 @@ class DeclarativeEngineAdapter:
                     check=False,
                 )
                 flags = set(_FLAG_RE.findall(f"{proc2.stdout}\n{proc2.stderr}"))
-            return flags
-        except Exception:
-            return set()
+                if not flags:
+                    err_text2 = (proc2.stderr.strip() or proc2.stdout.strip()).splitlines()
+                    err_tail2 = err_text2[-1][:200] if err_text2 else ""
+                    if proc2.returncode != 0 or err_tail2:
+                        last_err = f"exit={proc2.returncode}" + (f": {err_tail2}" if err_tail2 else "")
+            return flags, last_err
+        except Exception as exc:
+            return set(), str(exc)
+
+    def list_supported_flags(self, binary_path: Path) -> set[str]:
+        flags, err = self._probe_cli_flags(binary_path)
+        self._last_help_probe_error = err
+        return flags
 
     async def doctor(self, binary_path: Path, hw: HardwareProfile) -> DoctorResult:
         checks: list[DoctorCheck] = []
@@ -1331,11 +1347,15 @@ class DeclarativeEngineAdapter:
         # CLI help probe (when required_help_flags is declared)
         diag = self.manifest.diagnostics
         if executable and diag.required_help_flags:
+            self._last_help_probe_error: str | None = None
             flags = await asyncio.to_thread(self.list_supported_flags, binary_path)
+            probe_err = self._last_help_probe_error
             missing_req = [f for f in diag.required_help_flags if f not in flags]
             has_req = not missing_req
             if not flags:
                 probe_msg = "Help probe produced no recognizable CLI flags"
+                if probe_err:
+                    probe_msg = f"{probe_msg} ({probe_err})"
                 probe_remed: str | None = "Verify shared CUDA / Python runtime dependencies."
             elif missing_req:
                 probe_msg = f"Help probe missing required CLI flag(s): {', '.join(missing_req)}"

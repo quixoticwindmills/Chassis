@@ -1,0 +1,69 @@
+schema_version: 1
+id: "llama.cpp:glimmer-turbo"
+extends: "llama.cpp:baseline"
+tier: "specialized"
+default_on_match: false
+priority: 75
+display_name: "glimmer-turbo"
+description: "RTX 3090 / Ampere+ patched llama.cpp for Muse Glimmer 1.5 30B (compact INT4 tensor-core kernels, DFlash-2 tree speculation, mask-free q8_0 attention)"
+
+hardware:
+  os: ["linux"]
+  allow_cpu_only: false
+  sm_min: "8.0"
+
+provisioning:
+  repo: "NevermindNilas/glimmer-turbo"
+  strategies:
+    - method: "git_script"
+      script: "install.sh"
+      script_args: ["--build-only"]
+      stage_dir: "llama.cpp/build/bin"
+
+launch:
+  override_map:
+    spec_type: { flag: "--spec-type" }
+    spec_draft_n_max: { flag: "--spec-draft-n-max", type: "int" }
+    spec_draft_p_min: { flag: "--spec-draft-p-min" }
+    ngld: { flag: "-ngld", type: "int" }
+    spec_tree:
+      env_true:
+        SPEC_TREE_N: "32"
+        SPEC_TREE_GROW: "0.01,0.5,0.8,0.1"
+      env_false:
+        SPEC_TREE_N: "0"
+    glimmer_attn_w8:
+      env_true: { GLIMMER_ATTN_W8: "1" }
+      env_false: { GLIMMER_ATTN_W8: "0" }
+    glimmer_mask_free:
+      env_true: { GLIMMER_MASK_FREE: "1" }
+      env_false: { GLIMMER_MASK_FREE: "0" }
+    glimmer_chat_cache:
+      env_true: { GLIMMER_CHAT_CACHE: "1" }
+      env_false: { GLIMMER_CHAT_CACHE: "0" }
+    u4_prompt_bits_8_12_12:
+      env_true: { GGML_CUDA_U4_PROMPT_BITS: "8,12,12" }
+    u4_bits_16:
+      env_true: { GGML_CUDA_U4_BITS: "16" }
+  env:
+    LLAMA_ARG_BATCH: "1536"
+  p2p_disabled:
+    args: ["--split-mode", "layer"]
+    conflict_flags: ["--split-mode", "-sm"]
+
+quality_shortcut_rules:
+  - id: "u4_prompt_bits"
+    when_override_truthy: ["u4_prompt_bits_8_12_12"]
+    tag: "u4_prompt_bits:8,12,12"
+
+tuning_knobs:
+  - name: "glimmer_attn_w8"
+    tier: "reasonable"
+    override_key: "glimmer_attn_w8"
+    values: [false, true]
+    default: false
+  - name: "spec_draft_n_max"
+    tier: "reasonable"
+    override_key: "spec_draft_n_max"
+    values: [7, 15]
+    default: 15

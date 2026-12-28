@@ -55,10 +55,18 @@ def test_slot_role_security_bench(tmp_path: Path) -> None:
 
 def test_scripts_posix() -> None:
     root = Path(__file__).parents[2]
-    for name in ("start.sh", "setup.sh"):
-        text = (root / name).read_text()
-        assert text.startswith("#!/bin/sh")
-        assert "pgrep" not in text
-        assert "mapfile" not in text
-    assert (root / "setup.ps1").exists() and (root / "start.ps1").exists()
-    assert "--chassis-home" in (root / "setup.sh").read_text()
+    setup_sh = (root / "setup.sh").read_text(encoding="utf-8")
+    assert setup_sh.startswith("#!/bin/sh")
+    assert "pgrep" not in setup_sh
+    assert "mapfile" not in setup_sh
+    assert "--chassis-home" in setup_sh
+    assert "start.sh" in setup_sh
+    # start.sh must only be written after `init` completes
+    assert setup_sh.index("init --") < setup_sh.index('cat > "$ROOT_DIR/start.sh"')
+
+    setup_ps1 = (root / "setup.ps1").read_text(encoding="utf-8")
+    assert "start.ps1" in setup_ps1
+    assert setup_ps1.index("init --") < setup_ps1.index('Join-Path $RootDir "start.ps1"')
+
+    gitignore = (root / ".gitignore").read_text(encoding="utf-8")
+    assert "/start.sh" in gitignore and "/start.ps1" in gitignore

@@ -24,6 +24,8 @@ web/.vite/
 .chassis-home
 /chassis
 /chassis.ps1
+/start.sh
+/start.ps1
 chassis-workspace/
 .chassis/
 *.sqlite

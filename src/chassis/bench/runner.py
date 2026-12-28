@@ -1151,6 +1151,8 @@ class BenchmarkRunner:
                 target_uuids = {g.gpu_uuid for g in slot.placement.gpus}
                 completed_count = 0
                 failed_count = 0
+                sanity_passed_count = 0
+                sanity_failed_count = 0
                 run_peak_by_pool: dict[str, int] = {}
                 prev_power_cap_w: int | None = None
                 is_mode_b = run.get("mode") == "speed_floor"
@@ -1466,6 +1468,22 @@ class BenchmarkRunner:
                             )
                             sanity_passed = 1 if sanity.passed else 0
                             sanity_details = json.dumps(sanity.details)
+                            if sanity.passed:
+                                sanity_passed_count += 1
+                            else:
+                                sanity_failed_count += 1
+
+                        speculative_meta: dict[str, Any] | None = None
+                        if trial_slot.runtime.enable_drafter:
+                            ov = trial_slot.runtime.engine_config_overrides
+                            speculative_meta = {
+                                "drafter": Path(trial_slot.runtime.drafter_path).name
+                                if trial_slot.runtime.drafter_path
+                                else (Path(artifact.drafter_path).name if artifact.drafter_path else None),
+                                "spec_type": ov.get("spec_type"),
+                                "spec_tree": ov.get("spec_tree"),
+                                "spec_draft_n_max": ov.get("spec_draft_n_max"),
+                            }
 
                         med_decode = round(statistics.median(decodes), 3)
                         total_power_w = sampler.total_active_power_w()
@@ -1490,6 +1508,7 @@ class BenchmarkRunner:
                             toks_per_watt=toks_per_watt,
                             sanity_passed=sanity_passed,
                             sanity_details_json=sanity_details,
+                            speculative_json=json.dumps(speculative_meta) if speculative_meta else None,
                             finished_at=utc_now_iso(),
                         )
                         await self.bench_repo.upsert_trial_gpu_metrics(
@@ -1545,6 +1564,7 @@ class BenchmarkRunner:
                     and (
                         run.get("mode") in {"calibrate", "recalibrate", "calibration"}
                         or slot.status in {"uncalibrated", "needs_recalibration"}
+                        or not slot.placement.observed_peak_mib
                     )
                 ):
                     exclusive_gpu_pool = bool(
@@ -1558,10 +1578,16 @@ class BenchmarkRunner:
                         exclusive_gpu_pool=exclusive_gpu_pool,
                     )
                 preflight_warnings = list(run_cfg.get("preflight_warnings") or [])
+                if sanity_failed_count > 0:
+                    preflight_warnings.append(
+                        f"Output sanity gate failed on {sanity_failed_count}/{sanity_passed_count + sanity_failed_count} trial(s); inspect with `chassis bench show {run_id}`"
+                    )
                 summary = {
                     "completed_trials": completed_count,
                     "failed_trials": failed_count,
                     "total_trials": len(trials),
+                    "sanity_passed_trials": sanity_passed_count,
+                    "sanity_failed_trials": sanity_failed_count,
                     **({"warnings": preflight_warnings} if preflight_warnings else {}),
                     **({"log_path": str(log_path)} if log_path is not None else {}),
                     **({"calibrated_capacities_mib": calibrated_caps} if calibrated_caps else {}),
