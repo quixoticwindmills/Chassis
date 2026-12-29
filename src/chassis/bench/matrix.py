@@ -13,9 +13,9 @@ from chassis.core.models import (
     KvQuant,
     ModelArtifact,
     OffloadStrategy,
-    SlotConfig,
-    SlotPlacement,
-    SlotRuntime,
+    RunConfig,
+    ConfigPlacement,
+    ConfigRuntime,
 )
 from chassis.db.engine import Database
 
@@ -182,7 +182,7 @@ async def query_local_matrix_rows(
     """Query completed local SQLite benchmark trials into privacy-scrubbed Matrix rows."""
     cur = await db.conn.execute(
         """
-        SELECT t.*, r.artifact_sha256, r.slot_id, r.os_platform, r.nvidia_driver_version, r.cuda_version, r.wddm_mode, r.hardware_snapshot_json
+        SELECT t.*, r.artifact_sha256, r.config_id, r.os_platform, r.nvidia_driver_version, r.cuda_version, r.wddm_mode, r.hardware_snapshot_json
         FROM benchmark_trials t
         JOIN benchmark_runs r ON t.run_id = r.run_id
         WHERE t.status = 'passed'
@@ -215,9 +215,9 @@ async def query_local_matrix_rows(
 
         sha = str(trial["artifact_sha256"])
         art_label, quant = (
-            artifact_names_by_sha.get(sha, (trial.get("slot_id") or "model", "unknown"))
+            artifact_names_by_sha.get(sha, (trial.get("config_id") or "model", "unknown"))
             if artifact_names_by_sha
-            else (trial.get("slot_id") or "model", "unknown")
+            else (trial.get("config_id") or "model", "unknown")
         )
         rows.append(
             build_matrix_row(
@@ -425,14 +425,14 @@ def export_row_as_recipe(row: dict[str, Any], *, extra_args: list[str] | None = 
     }
 
 
-def apply_recipe_to_slot(
+def apply_recipe_to_config(
     recipe: dict[str, Any],
     *,
-    slot_id: str,
+    config_id: str,
     artifact: ModelArtifact,
-    placement: SlotPlacement,
-) -> SlotConfig:
-    """Create a pre-filled local `SlotConfig` from a `.chassis-recipe.json` mapped onto a local artifact."""
+    placement: ConfigPlacement,
+) -> RunConfig:
+    """Create a pre-filled local `RunConfig` from a `.chassis-recipe.json` mapped onto a local artifact."""
     kv_dict = recipe.get("kv_quant") or {}
     offload_raw = str(recipe.get("offload_strategy", "vram_only"))
     offload: OffloadStrategy = (
@@ -442,13 +442,13 @@ def apply_recipe_to_slot(
     )
     placement_copy = placement.model_copy(deep=True)
     placement_copy.offload_strategy = offload
-    return SlotConfig(
-        slot_id=slot_id,
+    return RunConfig(
+        config_id=config_id,
         status="uncalibrated",
         artifact_id=artifact.artifact_id,
         engine_component=str(recipe.get("engine_component", "llama.cpp:baseline")),
         placement=placement_copy,
-        runtime=SlotRuntime(
+        runtime=ConfigRuntime(
             n_ctx=int(recipe.get("n_ctx", 8192)),
             parallel=int(recipe.get("parallel", 1)),
             kv_quant=KvQuant(k=str(kv_dict.get("k", "q8_0")), v=str(kv_dict.get("v", "q8_0"))),

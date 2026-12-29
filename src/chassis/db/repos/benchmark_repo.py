@@ -23,7 +23,7 @@ class BenchmarkRepository:
         profile_name: str,
         artifact_sha256: str,
         config: dict[str, Any],
-        slot_id: str | None = None,
+        config_id: str | None = None,
         status: str = "queued",
         os_platform: str | None = None,
         nvidia_driver_version: str | None = None,
@@ -36,12 +36,12 @@ class BenchmarkRepository:
         _cols = {r["name"] for r in await cur.fetchall()}
         await cur.close()
         _prov = ["os_platform", "nvidia_driver_version", "cuda_version", "wddm_mode", "hardware_snapshot_json"] if "os_platform" in _cols else []
-        _params: list[Any] = [run_id, now, now, status, mode, profile_name, slot_id, artifact_sha256, json.dumps(config), None]
+        _params: list[Any] = [run_id, now, now, status, mode, profile_name, config_id, artifact_sha256, json.dumps(config), None]
         if _prov:
             _params += [os_platform, nvidia_driver_version, cuda_version, None if wddm_mode is None else int(wddm_mode), json.dumps(hardware_snapshot) if hardware_snapshot is not None else None]
         async with self.db.transaction() as conn:
             await conn.execute(
-                f"INSERT INTO benchmark_runs (run_id, created_at, updated_at, status, mode, profile_name, slot_id, artifact_sha256, config_json, summary_json{''.join(', '+c for c in _prov)}) VALUES ({', '.join('?' * len(_params))})",
+                f"INSERT INTO benchmark_runs (run_id, created_at, updated_at, status, mode, profile_name, config_id, artifact_sha256, config_json, summary_json{''.join(', '+c for c in _prov)}) VALUES ({', '.join('?' * len(_params))})",
                 tuple(_params),
             )
         run = await self.get_run(run_id)

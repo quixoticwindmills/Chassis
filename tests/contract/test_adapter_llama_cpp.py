@@ -13,10 +13,10 @@ from chassis.core.models import (
     HostMemoryInfo,
     KvQuant,
     LoadedLora,
-    SlotConfig,
-    SlotGpuBinding,
-    SlotPlacement,
-    SlotRuntime,
+    RunConfig,
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
 )
 from chassis.engines.base import EngineAdapter
 from chassis.engines.registry import build_registry
@@ -131,17 +131,17 @@ async def test_llama_cpp_adapters_satisfy_contract(
         ],
         p2p_ready=False,
     )
-    slot = SlotConfig(
-        slot_id="test-slot",
+    slot = RunConfig(
+        config_id="test-slot",
         artifact_id=artifact.artifact_id,
         engine_component=adapter.component_id,
-        placement=SlotPlacement(
+        placement=ConfigPlacement(
             gpus=[
-                SlotGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid="GPU-0000"),
-                SlotGpuBinding(pool="gpu1", pci_bus_id="0000:0a:00.0", gpu_uuid="GPU-1111"),
+                ConfigGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid="GPU-0000"),
+                ConfigGpuBinding(pool="gpu1", pci_bus_id="0000:0a:00.0", gpu_uuid="GPU-1111"),
             ]
         ),
-        runtime=SlotRuntime(
+        runtime=ConfigRuntime(
             n_ctx=32768,
             parallel=2,
             kv_quant=KvQuant(k="q8_0", v="q8_0"),
@@ -151,7 +151,7 @@ async def test_llama_cpp_adapters_satisfy_contract(
     )
 
     spec = adapter.build_launch_spec(
-        slot=slot,
+        config=slot,
         artifact=artifact,
         binary_path=fake_bin,
         port=18080,
@@ -201,15 +201,15 @@ def test_llamampere_hardware_predicate_and_specific_flags(tmp_path: Path) -> Non
     gguf = write_synthetic_gguf(tmp_path / "qwen.gguf", {"general.architecture": "qwen2"})
     artifact = inspect_gguf_artifact(gguf)
 
-    slot = SlotConfig(
-        slot_id="qwen-ampere",
+    slot = RunConfig(
+        config_id="qwen-ampere",
         artifact_id=artifact.artifact_id,
         engine_component="llama.cpp:llamAmpere",
-        placement=SlotPlacement(
-            gpus=[SlotGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid="GPU-3090")],
+        placement=ConfigPlacement(
+            gpus=[ConfigGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid="GPU-3090")],
             offload_strategy="moe_ram_offload",
         ),
-        runtime=SlotRuntime(
+        runtime=ConfigRuntime(
             n_ctx=65536,
             parallel=1,
             kv_quant=KvQuant(k="sjkvarn3", v="sjkvarn2"),
@@ -223,7 +223,7 @@ def test_llamampere_hardware_predicate_and_specific_flags(tmp_path: Path) -> Non
     )
 
     spec = adapter.build_launch_spec(
-        slot=slot,
+        config=slot,
         artifact=artifact,
         binary_path=tmp_path / "llama-server",
         port=18081,
@@ -278,15 +278,15 @@ def test_llamampere_v0924_flags_and_nemochonk_muse_glimmer_families(tmp_path: Pa
     assert nemo_art.metadata["attention_layer_count"] == 20
     assert _infer_family_name(nemo_art) == "NemoChonk Nano 95B-A7B"
 
-    nemo_slot = SlotConfig(
-        slot_id="nemochonk-nano",
+    nemo_slot = RunConfig(
+        config_id="nemochonk-nano",
         artifact_id=nemo_art.artifact_id,
         engine_component="llama.cpp:llamAmpere",
-        placement=SlotPlacement(
-            gpus=[SlotGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid="GPU-3090")],
+        placement=ConfigPlacement(
+            gpus=[ConfigGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid="GPU-3090")],
             offload_strategy="moe_ram_offload",
         ),
-        runtime=SlotRuntime(
+        runtime=ConfigRuntime(
             n_ctx=131072,
             kv_quant=KvQuant(k="sjkvarn4", v="sjkvarn4"),
             engine_config_overrides={
@@ -301,7 +301,7 @@ def test_llamampere_v0924_flags_and_nemochonk_muse_glimmer_families(tmp_path: Pa
         ),
     )
     spec = adapter.build_launch_spec(
-        slot=nemo_slot,
+        config=nemo_slot,
         artifact=nemo_art,
         binary_path=tmp_path / "llama-server",
         port=18082,
@@ -366,15 +366,15 @@ def test_llamampere_v093_flags_and_quality_shortcuts(tmp_path: Path) -> None:
     gguf = write_synthetic_gguf(tmp_path / "glimmer.gguf", {"general.architecture": "muse-glimmer"})
     art = inspect_gguf_artifact(gguf, compute_sha256=False)
 
-    slot = SlotConfig(
-        slot_id="glimmer-v093",
+    slot = RunConfig(
+        config_id="glimmer-v093",
         artifact_id=art.artifact_id,
         engine_component="llama.cpp:llamAmpere",
-        placement=SlotPlacement(
-            gpus=[SlotGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid="GPU-3090")],
+        placement=ConfigPlacement(
+            gpus=[ConfigGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid="GPU-3090")],
             offload_strategy="moe_ram_offload",
         ),
-        runtime=SlotRuntime(
+        runtime=ConfigRuntime(
             n_ctx=98304,
             kv_quant=KvQuant(k="f16", v="f16"),
             engine_config_overrides={
@@ -393,7 +393,7 @@ def test_llamampere_v093_flags_and_quality_shortcuts(tmp_path: Path) -> None:
     )
 
     spec = adapter.build_launch_spec(
-        slot=slot,
+        config=slot,
         artifact=art,
         binary_path=tmp_path / "llama-server",
         port=18083,

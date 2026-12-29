@@ -34,7 +34,7 @@ Too many inference engines? Trying to optimize for your hardware? **Chassis** mi
  │  ┌──────────────────────────────────┐  config /  ┌──────────────────────────────────────────┐  │
  │  │ Control Plane (`chassis daemon`) │  Admin API │ Inference Router (`llama-swap`, sibling) │  │
  │  │ • Web SPA, CLI & Tab Plugins     │───────────►│ • GPU/RAM MiB capacity pools             │  │
- │  │ • 1 Hz GPU Telemetry & SQLite    │◄───────────│ • RoleAliases, Profiles & VirtualAliases │  │
+ │  │ • 1 Hz GPU Telemetry & SQLite    │◄───────────│ • API Roles (flat `roles.yaml`) & Config pins │  │
  │  │ • Benchmarks, Probes & Updates   │ /api/events└────────────────────┬─────────────────────┘  │
  │  └──────────────────────────────────┘                                 │ spawns & stops         │
  │                                                                       ▼                        │
@@ -110,7 +110,7 @@ Prefer to have an AI coding agent (Claude Code, Codex, Cursor, Gemini CLI, Pi, e
 
 > *"Follow `setup.md` step by step to set up Chassis on this machine."*
 
-`setup.md` enforces a strict inform → summarize → confirm → execute protocol using atomic `--json` CLI primitives, covering workspace bootstrap, hardware discovery, confined `llama-swap` + engine provisioning, safe `HF_TOKEN` entry, multi-GPU slot placement, calibration, and Quick Connect verification.
+`setup.md` enforces a strict inform → summarize → confirm → execute protocol using atomic `--json` CLI primitives, covering workspace bootstrap, hardware discovery, confined `llama-swap` + engine provisioning, safe `HF_TOKEN` entry, multi-GPU config placement, calibration, and Quick Connect verification.
 
 > **Workspace Resolution Order:** Chassis resolves `CHASSIS_HOME` in strict precedence order:
 > `--chassis-home` flag → `CHASSIS_HOME` env var → repo-local `.chassis-home` pointer → existing legacy `~/.chassis` → canonical default `~/.local/share/chassis`.
@@ -131,11 +131,11 @@ Prefer to have an AI coding agent (Claude Code, Codex, Cursor, Gemini CLI, Pi, e
 
 This starts the control-plane daemon at `http://127.0.0.1:8420` (and opens your browser unless `--no-open` is passed). The Web SPA provides six core tabs plus a dynamic plugin rail and `Ctrl/Cmd+K` Command Palette:
 
-1. **Launchpad** — Starred & role-grouped slot cards with live VRAM/RAM fit bars, RoleAlias pills, Quick Test drawer, and protocol-aware Quick Connect snippets.
+1. **Launchpad** — API-Role-first launch bays (pin/swap Configs by user-defined tags, Quick Test, Launch/Stop) plus an All Configs section filterable by tags/starred/search.
 2. **Models** — `ModelFamily` browser, family-level `mmproj`/drafter/template/LoRA attachment, zero-copy external roots, and in-app Hugging Face browser & resumable downloader.
 3. **Engines** — Hardware-matched engine catalog, `doctor` diagnostics, staged candidate update diffs, and 1-click promote/rollback.
 4. **Benchmarks** — Spreadsheet-style Performance Matrix (local SQLite runs + imported external CSV/TSV/JSONL sheets), sweep launcher, 1-click **Copy TSV**, and `.chassis-recipe.json` import/export.
-5. **Rig** — Live N-GPU instrument cards, PCIe/P2P topology, Host RAM/swap pressure, Named Rig Operating Modes (`PUT /api/profiles/active`), optional power profiles, and live log tailer.
+5. **Rig** — Live N-GPU instrument cards, PCIe/P2P topology, Host RAM/swap pressure, flat API Roles (`config/roles.yaml`), optional power profiles, and live log tailer.
 6. **Settings** — Roles, Networking (Local / LAN / Tailscale Serve), sandbox & `EgressWatchdog` audit viewer, hardware drift alerts, and themes (**Light**, **Dark**, **Catppuccin**, **Tokyo Night**, **Nord**).
 
 ### CLI Cheat Sheet
@@ -164,11 +164,11 @@ After running `setup.sh` / `setup.ps1`, use the generated confined launcher `./c
 ./chassis library scan --json
 ./chassis library starters --fit --json
 
-# Create slots (with optional multi-GPU pinning), bind roles, and calibrate
-./chassis slot create my-model --artifact <artifact_id> --engine llama.cpp:baseline --gpu gpu0 --n-ctx 8192 --validate --json
-./chassis slot placement my-model --gpu gpu1 --validate --json
+# Create configs (with optional multi-GPU pinning & tags), pin API Roles, and calibrate
+./chassis config create my-model --artifact <artifact_id> --engine llama.cpp:baseline --gpu gpu0 --n-ctx 8192 --tag coding-candidate --validate --json
+./chassis config placement my-model --gpu gpu1 --validate --json
 ./chassis role set chatting my-model --json
-./chassis bench quick --slot my-model --calibrate --json
+./chassis bench quick --config my-model --calibrate --json
 
 # Start/manage decoupled router and control-plane daemon
 ./chassis router start --json
@@ -216,7 +216,7 @@ curl -sS http://127.0.0.1:8080/v1/chat/completions \
 Chassis exposes versioned `/api/v1/*` APIs, scoped `plugin.json` tab manifests, `router_exclusive` / `ephemeral_worker` evaluation leases, and SHA-256 provenance snapshots (`GET /api/v1/provenance/{target_id}`) designed for companion tools:
 
 - **Chariot** — Exhaustive quality evaluation with exclusive GPU leases and immutable provenance snapshots.
-- **Canary** — Power-user chat frontend with live slot/role switching, thinking controls, and telemetry.
+- **Canary** — Power-user chat frontend with live config/role switching, thinking controls, and telemetry.
 - **ComfyUI** — Shared GPU capacity-pool scheduling alongside LLMs via `llama-swap`.
 
 ---

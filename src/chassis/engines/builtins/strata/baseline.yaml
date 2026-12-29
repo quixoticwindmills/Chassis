@@ -27,19 +27,19 @@ accepts:
     detect:
       extensions: [".strata"]
     companions:
-      lora: { formats: ["gguf"], capability: "static_slot_only" }
+      lora: { formats: ["gguf"], capability: "static_config_only" }
   - format: "gguf"
     detect:
       extensions: [".gguf"]
     companions:
-      lora: { formats: ["gguf"], capability: "static_slot_only" }
+      lora: { formats: ["gguf"], capability: "static_config_only" }
 
 serving:
   protocols: ["openai", "anthropic"]
   check_endpoint: "/health"
   startup_timeout_s: 45
-  upstream_model_name: "{{slot.slot_id}}"
-  lora_capability: "static_slot_only"
+  upstream_model_name: "{{config.config_id}}"
+  lora_capability: "static_config_only"
   lora_routing_mode: "static_config"
 
 launch:
@@ -53,10 +53,10 @@ launch:
       version: 2
       models:
         - model: "{{artifact.path}}"
-          alias: "{{slot.slot_id}}"
+          alias: "{{config.config_id}}"
           kv: "{{kv.k}}"
-          max-context: "{{slot.runtime.n_ctx | int}}"
-          parallel: "{{slot.runtime.parallel | int}}"
+          max-context: "{{config.runtime.n_ctx | int}}"
+          parallel: "{{config.runtime.parallel | int}}"
           chat-template-file: "{{template.path}}"
           vision: "{{'dynamic' if mmproj else null}}"
           mmproj: "{{mmproj}}"

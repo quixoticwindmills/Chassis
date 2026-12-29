@@ -18,10 +18,10 @@ from chassis.core.models import (
     GpuInfo,
     HardwareProfile,
     HostMemoryInfo,
-    SlotConfig,
-    SlotGpuBinding,
-    SlotPlacement,
-    SlotRuntime,
+    RunConfig,
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
 )
 from chassis.core.secrets import SecretsStore
 from chassis.core.workspace import Workspace
@@ -110,25 +110,25 @@ def test_worker_env_allowlist_blocks_secrets(tmp_path: Path, monkeypatch: pytest
     ws = Workspace(tmp_path / "ws")
     ws.ensure_layout()
     hw = _test_hw()
-    slot = SlotConfig(
-        slot_id="env-test",
+    config = RunConfig(
+        config_id="env-test",
         artifact_id="sha256:123",
         engine_component="llama.cpp:baseline",
-        placement=SlotPlacement(
+        placement=ConfigPlacement(
             gpus=[
-                SlotGpuBinding(
+                ConfigGpuBinding(
                     pool="gpu0",
                     pci_bus_id="0000:01:00.0",
                     gpu_uuid="GPU-11111111-2222-3333-4444-555555555555",
                 )
             ]
         ),
-        runtime=SlotRuntime(extra_env={"GGML_CUDA_GRAPHS": "1"}),
+        runtime=ConfigRuntime(extra_env={"GGML_CUDA_GRAPHS": "1"}),
     )
 
     from chassis.engines.base import LaunchSpec
 
-    env = build_worker_env(slot, hw, ws, LaunchSpec(argv=["true"]))
+    env = build_worker_env(config, hw, ws, LaunchSpec(argv=["true"]))
     assert env["CUDA_VISIBLE_DEVICES"] == "GPU-11111111-2222-3333-4444-555555555555"
     assert env["CUDA_DEVICE_ORDER"] == "PCI_BUS_ID"
     assert env["GGML_CUDA_GRAPHS"] == "1"
@@ -138,14 +138,14 @@ def test_worker_env_allowlist_blocks_secrets(tmp_path: Path, monkeypatch: pytest
 
     # Integer CUDA mask fallback resolves validated ordinal index
     env_int = build_worker_env(
-        slot, hw, ws, LaunchSpec(argv=["true"]), requires_integer_cuda_mask=True
+        config, hw, ws, LaunchSpec(argv=["true"]), requires_integer_cuda_mask=True
     )
     assert env_int["CUDA_VISIBLE_DEVICES"] == "0"
 
-    # Attempting to sneak a secret via slot.runtime.extra_env must fail
-    slot.runtime.extra_env["LD_PRELOAD"] = "/tmp/evil.so"
+    # Attempting to sneak a secret via config.runtime.extra_env must fail
+    config.runtime.extra_env["LD_PRELOAD"] = "/tmp/evil.so"
     with pytest.raises(ValueError, match="Disallowed worker environment variable"):
-        build_worker_env(slot, hw, ws, LaunchSpec(argv=["true"]))
+        build_worker_env(config, hw, ws, LaunchSpec(argv=["true"]))
 
 
 @pytest.mark.asyncio
@@ -165,14 +165,14 @@ async def test_direct_worker_lifecycle_sse_and_nvml_barrier(
     fake_bin = _make_executable_fake_binary(tmp_path)
     port = _free_port()
 
-    slot = SlotConfig(
-        slot_id="direct-slot",
+    config = RunConfig(
+        config_id="direct-config",
         artifact_id=artifact.artifact_id,
         engine_component="llama.cpp:baseline",
         sandbox_profile="direct",
-        placement=SlotPlacement(
+        placement=ConfigPlacement(
             gpus=[
-                SlotGpuBinding(
+                ConfigGpuBinding(
                     pool="gpu0",
                     pci_bus_id="0000:01:00.0",
                     gpu_uuid=hw.gpus[0].gpu_uuid,
@@ -192,7 +192,7 @@ async def test_direct_worker_lifecycle_sse_and_nvml_barrier(
     worker_task = asyncio.create_task(
         run_supervised_worker(
             workspace=ws,
-            slot=slot,
+            config=config,
             artifact=artifact,
             adapter=build_registry().get("llama.cpp:baseline"),
             binary_path=fake_bin,
@@ -273,14 +273,14 @@ async def test_linux_bwrap_unshare_net_isolation_and_uds_sse_bridge(
     fake_bin = _make_executable_fake_binary(tmp_path)
     port = _free_port()
 
-    slot = SlotConfig(
-        slot_id="bwrap-slot",
+    config = RunConfig(
+        config_id="bwrap-config",
         artifact_id=artifact.artifact_id,
         engine_component="llama.cpp:baseline",
         sandbox_profile="linux_bwrap_offline",
-        placement=SlotPlacement(
+        placement=ConfigPlacement(
             gpus=[
-                SlotGpuBinding(
+                ConfigGpuBinding(
                     pool="gpu0",
                     pci_bus_id="0000:01:00.0",
                     gpu_uuid=hw.gpus[0].gpu_uuid,
@@ -299,7 +299,7 @@ async def test_linux_bwrap_unshare_net_isolation_and_uds_sse_bridge(
     worker_task = asyncio.create_task(
         run_supervised_worker(
             workspace=ws,
-            slot=slot,
+            config=config,
             artifact=artifact,
             adapter=build_registry().get("llama.cpp:baseline"),
             binary_path=fake_bin,
@@ -439,14 +439,14 @@ async def test_windows_job_object_and_named_event_stop_contract(tmp_path: Path) 
     fake_bin = _make_executable_fake_binary(tmp_path)
     port = _free_port()
 
-    slot = SlotConfig(
-        slot_id="win-slot",
+    config = RunConfig(
+        config_id="win-config",
         artifact_id=artifact.artifact_id,
         engine_component="llama.cpp:baseline",
         sandbox_profile="direct",
-        placement=SlotPlacement(
+        placement=ConfigPlacement(
             gpus=[
-                SlotGpuBinding(
+                ConfigGpuBinding(
                     pool="gpu0",
                     pci_bus_id="0000:01:00.0",
                     gpu_uuid=hw.gpus[0].gpu_uuid,
@@ -458,7 +458,7 @@ async def test_windows_job_object_and_named_event_stop_contract(tmp_path: Path) 
     worker_task = asyncio.create_task(
         run_supervised_worker(
             workspace=ws,
-            slot=slot,
+            config=config,
             artifact=artifact,
             adapter=build_registry().get("llama.cpp:baseline"),
             binary_path=fake_bin,
@@ -470,10 +470,10 @@ async def test_windows_job_object_and_named_event_stop_contract(tmp_path: Path) 
     )
 
     await _wait_for_health(port)
-    assert stop_event_name("win-slot", port) in win32.events_by_name
+    assert stop_event_name("win-config", port) in win32.events_by_name
 
-    # Simulate `chassis _worker-stop --slot win-slot --port <port>`
-    assert signal_windows_worker_stop("win-slot", port, win32_backend=win32) is True
+    # Simulate `chassis _worker-stop --config win-config --port <port>`
+    assert signal_windows_worker_stop("win-config", port, win32_backend=win32) is True
 
     result = await worker_task
     assert result.exit_code == 0

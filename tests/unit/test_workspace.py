@@ -21,7 +21,7 @@ def test_workspace_ensure_layout_and_uv_confinement(tmp_path: Path, monkeypatch:
 
     for expected_dir in [
         ws.config_dir,
-        ws.slots_dir,
+        ws.configs_dir,
         ws.bench_profiles_dir,
         ws.plugins_dir,
         ws.bin_pkg_dir,

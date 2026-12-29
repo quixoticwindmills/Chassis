@@ -173,16 +173,16 @@ async def run_sanity_gate(
     headers: dict[str, str] | None = None,
     timeout_s: float = 15.0,
     reasoning_mode: str = "auto",
-    slot: Any | None = None,
+    config: Any | None = None,
 ) -> SanityGateResult:
     """Run the 1-second deterministic output-sanity gate against an OpenAI-compatible endpoint."""
     mode = reasoning_mode
-    if mode == "auto" and slot is not None:
-        slot_mode = getattr(slot, "reasoning_mode", None)
-        if isinstance(slot_mode, str) and slot_mode.strip():
-            mode = slot_mode.strip()
+    if mode == "auto" and config is not None:
+        config_mode = getattr(config, "reasoning_mode", None)
+        if isinstance(config_mode, str) and config_mode.strip():
+            mode = config_mode.strip()
         else:
-            runtime = getattr(slot, "runtime", None)
+            runtime = getattr(config, "runtime", None)
             if runtime is not None:
                 mode = str(getattr(runtime, "reasoning_mode", "auto") or "auto")
     is_thinking = mode != "off"

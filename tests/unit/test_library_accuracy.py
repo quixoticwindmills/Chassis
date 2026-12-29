@@ -17,9 +17,8 @@ from chassis.core.config_store import ConfigStore
 from chassis.core.models import (
     LoadedLora,
     ModelArtifact,
-    SlotConfig,
-    SlotRuntime,
-    VirtualAlias,
+    RunConfig,
+    ConfigRuntime,
 )
 from chassis.core.secrets import SecretsStore
 from chassis.core.workspace import Workspace
@@ -43,7 +42,7 @@ from chassis.library.loras import (
     LoraRegistry,
     inspect_lora,
     is_lora_compatible,
-    validate_slot_lora_binding,
+    validate_config_lora_binding,
 )
 from chassis.library.templates import (
     ChatTemplateRegistry,
@@ -409,43 +408,41 @@ def test_lora_binding_rejects_duplicate_and_stateful_exclusive() -> None:
 
     # Duplicate lora_id + slot index on per_request adapter
     per_req_adapter = build_registry().get("llama.cpp:baseline")
-    dup_slot = SlotConfig(
-        slot_id="s-dup",
+    dup_slot = RunConfig(
+        config_id="s-dup",
         artifact_id=art.artifact_id,
         engine_component="llama.cpp:baseline",
-        runtime=SlotRuntime(
+        runtime=ConfigRuntime(
             loaded_loras=[
                 LoadedLora(id=0, lora_id="l1", default_scale=1.0),
                 LoadedLora(id=0, lora_id="l1", default_scale=0.5),
             ]
         ),
     )
-    dup_errs = validate_slot_lora_binding(dup_slot, art, per_req_adapter, loras_by_id)
+    dup_errs = validate_config_lora_binding(dup_slot, art, per_req_adapter, loras_by_id)
     assert any("Duplicate LoRA ID" in e for e in dup_errs)
-    assert any("Duplicate LoRA slot index" in e for e in dup_errs)
+    assert any("Duplicate LoRA config index" in e for e in dup_errs)
 
-    # stateful_exclusive rejects >1 LoRA and VirtualAlias switching
+    # stateful_exclusive rejects >1 LoRA
     excl_adapter = SimpleNamespace(
         family="custom",
         variant="excl",
         lora_capability="stateful_exclusive",
         manifest=None,
     )
-    excl_slot = SlotConfig(
-        slot_id="s-excl",
+    excl_slot = RunConfig(
+        config_id="s-excl",
         artifact_id=art.artifact_id,
         engine_component="custom:excl",
-        runtime=SlotRuntime(
+        runtime=ConfigRuntime(
             loaded_loras=[
                 LoadedLora(id=0, lora_id="l1", default_scale=1.0),
                 LoadedLora(id=1, lora_id="l2", default_scale=1.0),
             ]
         ),
-        virtual_aliases=[VirtualAlias(alias_id="s-excl:a", set_params={"lora_id": "l2"})],
     )
-    excl_errs = validate_slot_lora_binding(excl_slot, art, excl_adapter, loras_by_id)
+    excl_errs = validate_config_lora_binding(excl_slot, art, excl_adapter, loras_by_id)
     assert any("stateful_exclusive" in e for e in excl_errs)
-    assert any("VirtualAlias" in e for e in excl_errs)
 
     # manifest.accepts matching format with empty lora rule must NOT fall back to unrelated format rule
     fake_adapter = SimpleNamespace(

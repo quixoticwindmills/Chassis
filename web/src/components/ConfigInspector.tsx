@@ -12,19 +12,19 @@ import type {
   ModelFamily,
   RolesConfig,
   SettingsConfig,
-  SlotConfig,
+  RunConfig,
 } from "../types/chassis";
 import {
   estimateClientMemory,
-  findRole,
+  findRoleByTag,
   fmtCtx,
   fmtGiB,
   kvOptionsForEngine,
 } from "../utils/format";
 import { MemoryBar } from "./MemoryBar";
 
-interface SlotInspectorProps {
-  slot: SlotConfig | null;
+interface ConfigInspectorProps {
+  config: RunConfig | null;
   initialTab: "overview" | "modify" | "test" | "connect";
   hardware: HardwareProfile | null;
   settings: SettingsConfig;
@@ -36,17 +36,19 @@ interface SlotInspectorProps {
   engines: EngineSummary[];
   isLoaded: boolean;
   onClose: () => void;
-  onSaveSlot: (updated: SlotConfig) => Promise<void>;
-  onDeleteSlot: (slotId: string) => Promise<void>;
-  onDuplicateSlot: (slot: SlotConfig) => void;
-  onPinToRole: (roleId: string, slotId: string) => Promise<void>;
-  onToggleLaunch: (slot: SlotConfig, currentlyLoaded: boolean) => void;
+  onSaveConfig: (updated: RunConfig) => Promise<void>;
+  onDeleteConfig: (configId: string) => Promise<void>;
+  onDuplicateConfig: (config: RunConfig) => void;
+  onPinToRole: (roleId: string, configId: string) => Promise<void>;
+  onUnpinRole?: (roleId: string) => Promise<void>;
+  allConfigs?: RunConfig[];
+  onToggleLaunch: (config: RunConfig, currentlyLoaded: boolean) => void;
   onOpenVariant: (familyId: string, artifactId: string) => void;
   onToast: (msg: string) => void;
 }
 
-export function SlotInspector({
-  slot,
+export function ConfigInspector({
+  config,
   initialTab,
   hardware,
   settings,
@@ -58,42 +60,46 @@ export function SlotInspector({
   engines,
   isLoaded,
   onClose,
-  onSaveSlot,
-  onDeleteSlot,
-  onDuplicateSlot,
+  onSaveConfig,
+  onDeleteConfig,
+  onDuplicateConfig,
   onPinToRole,
+  onUnpinRole,
+  allConfigs = [],
   onToggleLaunch,
   onOpenVariant,
   onToast,
-}: SlotInspectorProps) {
+}: ConfigInspectorProps) {
   const [tab, setTab] = useState<"overview" | "modify" | "test" | "connect">(initialTab);
-  const [draft, setDraft] = useState<SlotConfig | null>(slot);
+  const [draft, setDraft] = useState<RunConfig | null>(config);
   const [saving, setSaving] = useState(false);
   const [sim, setSim] = useState<MemorySimulation | null>(null);
   const [compatMap, setCompatMap] = useState<Record<string, CompatibilityResult>>({});
   const [compatibleLoras, setCompatibleLoras] = useState<LoraRecord[] | null>(null);
   const [stripParamsDraft, setStripParamsDraft] = useState<string>(
-    slot?.runtime.strip_params.join(", ") ?? "",
+    config?.runtime.strip_params.join(", ") ?? "",
   );
   const [extraArgsDraft, setExtraArgsDraft] = useState<string>(
-    slot?.runtime.extra_args.join(" ") ?? "",
+    config?.runtime.extra_args.join(" ") ?? "",
   );
   const [prompt, setPrompt] = useState("Return a JSON object with keys status and engine.");
   const [testOutput, setTestOutput] = useState<string>("");
   const [testing, setTesting] = useState(false);
+  const [tagInput, setTagInput] = useState("");
+  const [testTarget, setTestTarget] = useState<string>("");
 
   useEffect(() => {
     setTab(initialTab);
-  }, [initialTab, slot?.slot_id]);
+  }, [initialTab, config?.config_id]);
 
   useEffect(() => {
-    setDraft(slot ? structuredClone(slot) : null);
-    setStripParamsDraft(slot?.runtime.strip_params.join(", ") ?? "");
-    setExtraArgsDraft(slot?.runtime.extra_args.join(" ") ?? "");
+    setDraft(config ? structuredClone(config) : null);
+    setStripParamsDraft(config?.runtime.strip_params.join(", ") ?? "");
+    setExtraArgsDraft(config?.runtime.extra_args.join(" ") ?? "");
     setTestOutput("");
-  }, [slot]);
+  }, [config]);
 
-  // Fetch per-engine compatibility badges for the slot's artifact
+  // Fetch per-engine compatibility badges for the config's artifact
   useEffect(() => {
     if (!draft?.artifact_id || engines.length === 0) {
       setCompatMap({});
@@ -197,18 +203,24 @@ export function SlotInspector({
     targetRamMib,
   ]);
 
-  if (!slot || !draft) return null;
+  if (!config || !draft) return null;
 
-  const role = findRole(settings.role_definitions, draft.role_id);
-  const activeMode = roles?.active_mode ?? "daily_driver";
-  const isPinned = Boolean(
-    role.api_exposed && roles?.modes[activeMode]?.roles[role.id] === draft.slot_id,
-  );
+  const apiRoles = roles?.roles ?? [];
+  const pinnedRoles = apiRoles.filter((r) => r.config_id === draft.config_id);
+  const pinnedRoleIds = new Set(pinnedRoles.map((r) => r.id.toLowerCase()));
+  const primaryRole = pinnedRoles[0] ?? null;
+  const effectiveTarget = testTarget || primaryRole?.id || draft.config_id;
+  const roleTagIds = apiRoles.map((r) => r.id);
+  const roleTagSet = new Set(roleTagIds.map((t) => t.toLowerCase()));
+  const customTags = [...new Set(allConfigs.flatMap((c) => c.tags ?? []))]
+    .filter((t) => !roleTagSet.has(t.toLowerCase()))
+    .sort();
+  const suggestedTags = [...roleTagIds, ...customTags];
   const memorySim = sim ?? estimateClientMemory(artifact, draft, poolVramMib, targetRamMib, selectedEngine);
 
-  const updateSampler = <K extends keyof SlotConfig["sampler"]>(
+  const updateSampler = <K extends keyof RunConfig["sampler"]>(
     key: K,
-    val: SlotConfig["sampler"][K],
+    val: RunConfig["sampler"][K],
   ) => {
     setDraft((prev) => (prev ? { ...prev, sampler: { ...prev.sampler, [key]: val } } : prev));
   };
@@ -258,11 +270,21 @@ export function SlotInspector({
   const parseExtraArgs = (raw: string): string[] =>
     raw.trim() ? raw.trim().split(/\s+/) : [];
 
+  const commitTagInput = (current: RunConfig, raw: string): { draft: RunConfig; committed: boolean } => {
+    const tag = raw.trim();
+    if (!tag || (current.tags ?? []).includes(tag)) return { draft: current, committed: Boolean(tag) };
+    return { draft: { ...current, tags: [...(current.tags ?? []), tag] }, committed: true };
+  };
+
   const handleSave = async () => {
     setSaving(true);
     try {
-      const nextDraft: SlotConfig = {
+      const pendingTag = tagInput.trim();
+      const finalTags = pendingTag && !(draft.tags ?? []).includes(pendingTag) ? [...(draft.tags ?? []), pendingTag] : [...(draft.tags ?? [])];
+      if (pendingTag) setTagInput("");
+      const nextDraft: RunConfig = {
         ...draft,
+        tags: finalTags,
         runtime: {
           ...draft.runtime,
           strip_params: parseStripParams(stripParamsDraft),
@@ -270,8 +292,8 @@ export function SlotInspector({
         },
       };
       setDraft(nextDraft);
-      await onSaveSlot(nextDraft);
-      onToast(`Saved ${nextDraft.display_name || nextDraft.slot_id}`);
+      await onSaveConfig(nextDraft);
+      onToast(`Saved ${nextDraft.display_name || nextDraft.config_id}`);
     } catch (err) {
       onToast(`Save failed: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -282,7 +304,7 @@ export function SlotInspector({
   const handleQuickTest = async () => {
     setTesting(true);
     setTestOutput("");
-    const modelName = isPinned ? role.id : draft.slot_id;
+    const modelName = effectiveTarget;
     try {
       const t0 = performance.now();
       const data = await api.chatTest({
@@ -302,14 +324,14 @@ export function SlotInspector({
     }
   };
 
-  const apiModelName = isPinned ? role.id : draft.slot_id;
+  const apiModelName = effectiveTarget;
   const routerBase = `http://${settings.router_host}:${settings.router_port}`;
 
   return (
     <div
       role="dialog"
       aria-modal="true"
-      aria-label={`Slot Inspector: ${draft.display_name || draft.slot_id}`}
+      aria-label={`Config Inspector: ${draft.display_name || draft.config_id}`}
       className="fixed inset-0 z-50 flex justify-end"
       style={{ backgroundColor: "rgba(0,0,0,0.45)" }}
       onClick={(e) => {
@@ -325,25 +347,47 @@ export function SlotInspector({
           <div className="space-y-1 min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
               <h2 className="text-base font-semibold truncate">
-                {draft.display_name || draft.slot_id}
+                {draft.display_name || draft.config_id}
               </h2>
-              <span
-                className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium"
-                style={{
-                  backgroundColor: `color-mix(in srgb, ${role.color} 16%, transparent)`,
-                  color: role.color,
-                }}
-              >
-                <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: role.color }} />
-                {role.label}
-              </span>
+              {pinnedRoles.map((pr) => (
+                <span key={pr.id} className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-medium"
+                  style={{ backgroundColor: `color-mix(in srgb, ${pr.color} 16%, transparent)`, color: pr.color }}>
+                  <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: pr.color }} />
+                  {pr.label}
+                </span>
+              ))}
+              {(draft.tags ?? [])
+                .filter((t) => !pinnedRoleIds.has(t.toLowerCase()))
+                .map((tag) => {
+                  const matched = findRoleByTag(apiRoles, tag);
+                  return (
+                    <span
+                      key={tag}
+                      className="px-1.5 py-0.5 rounded-md text-[11px] font-mono border"
+                      style={
+                        matched
+                          ? {
+                              borderColor: `color-mix(in srgb, ${matched.color} 45%, transparent)`,
+                              backgroundColor: `color-mix(in srgb, ${matched.color} 7%, transparent)`,
+                              color: matched.color,
+                            }
+                          : {
+                              borderColor: "var(--ch-border)",
+                              color: "var(--ch-muted)",
+                            }
+                      }
+                    >
+                      #{tag}
+                    </span>
+                  );
+                })}
             </div>
-            <div className="text-xs font-mono text-[var(--ch-muted)]">{draft.slot_id}</div>
+            <div className="text-xs font-mono text-[var(--ch-muted)]">{draft.config_id}</div>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close slot inspector"
+            aria-label="Close config inspector"
             className="p-1.5 rounded-lg ch-btn"
           >
             <X className="w-4 h-4" />
@@ -465,7 +509,7 @@ export function SlotInspector({
                     <input
                       type="text"
                       value={draft.display_name ?? ""}
-                      placeholder={draft.slot_id}
+                      placeholder={draft.config_id}
                       onChange={(e) => setDraft({ ...draft, display_name: e.target.value || null })}
                       className="w-full px-2.5 py-1.5 rounded-lg ch-btn"
                     />
@@ -558,21 +602,92 @@ export function SlotInspector({
                       <option value="none">Not Applicable (—)</option>
                     </select>
                   </label>
+                  <div className="space-y-1.5 col-span-2">
+                    <span className="text-[var(--ch-muted)]">Tags (API Role tags &amp; custom tags)</span>
+                    <div className="flex flex-wrap gap-1.5 items-center">
+                      {(draft.tags ?? []).map((tag) => {
+                        const matched = findRoleByTag(apiRoles, tag);
+                        return (
+                          <span
+                            key={tag}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-mono border"
+                            style={
+                              matched
+                                ? {
+                                    borderColor: `color-mix(in srgb, ${matched.color} 45%, transparent)`,
+                                    backgroundColor: `color-mix(in srgb, ${matched.color} 8%, transparent)`,
+                                    color: matched.color,
+                                  }
+                                : {
+                                    borderColor: "var(--ch-border)",
+                                    color: "var(--ch-muted)",
+                                  }
+                            }
+                          >
+                            #{tag}
+                            <button type="button" aria-label={`Remove tag ${tag}`} onClick={() => setDraft({ ...draft, tags: draft.tags.filter((x) => x !== tag) })}>×</button>
+                          </span>
+                        );
+                      })}
+                      <input type="text" value={tagInput} placeholder="Type + Enter or comma"
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          if (v.endsWith(",") || v.endsWith(" ")) { const tag = v.replace(/[, ]+$/, "").trim(); if (tag && !(draft.tags ?? []).includes(tag)) setDraft({ ...draft, tags: [...(draft.tags ?? []), tag] }); setTagInput(""); }
+                          else setTagInput(v);
+                        }}
+                        onBlur={() => { if (tagInput.trim()) { setDraft((prev) => prev ? commitTagInput(prev, tagInput).draft : prev); setTagInput(""); } }}
+                        onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); const tag = tagInput.trim(); if (tag && !(draft.tags ?? []).includes(tag)) setDraft({ ...draft, tags: [...(draft.tags ?? []), tag] }); setTagInput(""); } }}
+                        className="px-2 py-1 rounded-lg ch-btn min-w-32" />
+                    </div>
+                    <div className="flex flex-wrap gap-1">
+                      {suggestedTags
+                        .filter((tag) => !(draft.tags ?? []).some((x) => x.toLowerCase() === tag.toLowerCase()))
+                        .map((tag) => {
+                          const matched = findRoleByTag(apiRoles, tag);
+                          return (
+                            <button
+                              key={tag}
+                              type="button"
+                              onClick={() => setDraft({ ...draft, tags: [...(draft.tags ?? []), tag] })}
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-mono border transition ch-btn-ghost"
+                              style={
+                                matched
+                                  ? { borderColor: `color-mix(in srgb, ${matched.color} 32%, transparent)` }
+                                  : { borderColor: "var(--ch-border)" }
+                              }
+                            >
+                              {matched && <span className="w-1.5 h-1.5 rounded-full shrink-0" style={{ backgroundColor: matched.color }} />}
+                              + #{tag}
+                            </button>
+                          );
+                        })}
+                    </div>
+                  </div>
+                  <label className="space-y-1 col-span-2 flex items-start gap-2">
+                    <input type="checkbox" checked={draft.expose_in_api} onChange={(e) => setDraft({ ...draft, expose_in_api: e.target.checked })} className="mt-0.5" />
+                    <span><span className="text-[var(--ch-fg)]">Expose directly in <code>/v1/models</code></span><br /><span className="text-[var(--ch-muted)]">API Roles are always listed. Raw Configs are unlisted by default and callable by ID.</span></span>
+                  </label>
                   <label className="space-y-1">
-                    <span className="text-[var(--ch-muted)]">Role</span>
-                    <select
-                      value={draft.role_id ?? ""}
-                      onChange={(e) => setDraft({ ...draft, role_id: e.target.value || null })}
-                      className="w-full px-2.5 py-1.5 rounded-lg ch-btn"
-                    >
-                      <option value="">Unassigned</option>
-                      {settings.role_definitions.map((r) => (
-                        <option key={r.id} value={r.id}>
-                          {r.label}
-                        </option>
-                      ))}
+                    <span className="text-[var(--ch-muted)]">Power Profile</span>
+                    <select value={draft.power_profile ?? ""} onChange={(e) => setDraft({ ...draft, power_profile: e.target.value || null })} className="w-full px-2.5 py-1.5 rounded-lg ch-btn">
+                      <option value="">Use rig default</option>
+                      {settings.power_profiles.map((pp) => (<option key={pp.id} value={pp.id}>{pp.label}</option>))}
                     </select>
                   </label>
+                  {gpus.length > 0 && (
+                    <div className="space-y-1.5 col-span-2">
+                      <span className="text-[var(--ch-muted)]">Per-GPU Power Limits (W)</span>
+                      <div className="grid grid-cols-2 gap-3">
+                        {gpus.map((gpu) => (
+                          <label key={gpu.pci_bus_id} className="space-y-1">
+                            <span className="text-[var(--ch-muted)]">{gpu.pool} · {gpu.name}</span>
+                            <input type="number" min={0} step={1} placeholder="Profile default" value={draft.power_limits_w?.[gpu.pci_bus_id] ?? ""} onChange={(e) => setDraft((prev) => { if (!prev) return prev; const next = { ...(prev.power_limits_w ?? {}) }; const v = Number(e.target.value); if (!e.target.value || v === 0) delete next[gpu.pci_bus_id]; else next[gpu.pci_bus_id] = v; return { ...prev, power_limits_w: next }; })} className="w-full px-2.5 py-1.5 rounded-lg ch-btn font-mono" />
+                          </label>
+                        ))}
+                      </div>
+                      <p className="text-[var(--ch-muted)]">Custom limits override the selected power profile when power control is enabled. Leave empty or 0 to clear.</p>
+                    </div>
+                  )}
                   <label className="space-y-1">
                     <span className="text-[var(--ch-muted)]">Concurrency (parallel)</span>
                     <input
@@ -652,7 +767,7 @@ export function SlotInspector({
                           ...draft,
                           placement: {
                             ...draft.placement,
-                            offload_strategy: e.target.value as SlotConfig["placement"]["offload_strategy"],
+                            offload_strategy: e.target.value as RunConfig["placement"]["offload_strategy"],
                           },
                         })
                       }
@@ -740,7 +855,7 @@ export function SlotInspector({
                       onChange={(e) =>
                         setDraft({
                           ...draft,
-                          sandbox_profile: e.target.value as SlotConfig["sandbox_profile"],
+                          sandbox_profile: e.target.value as RunConfig["sandbox_profile"],
                         })
                       }
                       className="w-full px-2.5 py-1.5 rounded-lg ch-btn"
@@ -975,24 +1090,19 @@ export function SlotInspector({
                   );
                 })()}
 
-                {role.api_exposed && (
-                  <div className="pt-2 border-t ch-divider flex items-center justify-between gap-2">
-                    <span className="text-[var(--ch-muted)]">
-                      Active config for <strong>{role.label}</strong> in{" "}
-                      <code>{activeMode}</code>
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => onPinToRole(role.id, draft.slot_id)}
-                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg ${
-                        isPinned ? "ch-pill-ok font-semibold" : "ch-btn"
-                      }`}
-                    >
-                      {isPinned && <Check className="w-3.5 h-3.5" />}
-                      {isPinned ? "Active" : `Set as Active ${role.label}`}
-                    </button>
-                  </div>
-                )}
+                <div className="pt-2 border-t ch-divider space-y-2">
+                  <div className="text-[var(--ch-muted)]">API Roles using this Config</div>
+                  {apiRoles.length === 0 && <div className="text-[var(--ch-muted)]">No API Roles defined yet.</div>}
+                  {apiRoles.map((r) => {
+                    const pinned = r.config_id === draft.config_id;
+                    return (
+                      <div key={r.id} className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5"><span className="w-2 h-2 rounded-full" style={{ backgroundColor: r.color }} />{r.label} <code className="text-[var(--ch-muted)]">{r.id}</code></span>
+                        <button type="button" onClick={async () => { try { await (pinned && onUnpinRole ? onUnpinRole(r.id) : onPinToRole(r.id, draft.config_id)); } catch (err) { onToast(`${pinned ? "Unpin" : "Pin"} failed: ${err instanceof Error ? err.message : String(err)}`); } }} className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg ${pinned ? "ch-pill-ok font-semibold" : "ch-btn"}`}>{pinned && <Check className="w-3.5 h-3.5" />}{pinned ? "Pinned" : "Pin"}</button>
+                      </div>
+                    );
+                  })}
+                </div>
               </div>
 
               {/* Section 2: Full Sampler & Output Settings */}
@@ -1196,6 +1306,12 @@ export function SlotInspector({
           {tab === "test" && (
             <div className="ch-card rounded-xl p-4 space-y-3">
               <div className="font-semibold text-sm">Inline Quick Test</div>
+              <label className="space-y-1"><span className="text-[var(--ch-muted)]">Target</span>
+                <select value={effectiveTarget} onChange={(e) => setTestTarget(e.target.value)} className="w-full px-2.5 py-1.5 rounded-lg ch-btn font-mono">
+                  {pinnedRoles.map((r) => (<option key={r.id} value={r.id}>{r.label} (API Role: {r.id})</option>))}
+                  <option value={draft.config_id}>Direct Config: {draft.config_id}</option>
+                </select>
+              </label>
               <textarea
                 rows={3}
                 value={prompt}
@@ -1280,7 +1396,7 @@ export function SlotInspector({
           <div className="flex items-center gap-1.5">
             <button
               type="button"
-              onClick={() => onDuplicateSlot(draft)}
+              onClick={() => onDuplicateConfig(draft)}
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg ch-btn"
             >
               <Copy className="w-3.5 h-3.5" />
@@ -1288,9 +1404,9 @@ export function SlotInspector({
             </button>
             <button
               type="button"
-              onClick={() => onDeleteSlot(draft.slot_id)}
+              onClick={() => onDeleteConfig(draft.config_id)}
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg ch-btn text-[var(--ch-err)]"
-              title="Delete Launch Config"
+              title="Delete Config"
             >
               <Trash2 className="w-3.5 h-3.5" />
             </button>

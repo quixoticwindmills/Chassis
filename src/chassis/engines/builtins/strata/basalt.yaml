@@ -36,7 +36,7 @@ serving:
   protocols: ["openai", "anthropic"]
   check_endpoint: "/health"
   startup_timeout_s: 45
-  upstream_model_name: "{{slot.slot_id}}"
+  upstream_model_name: "{{config.config_id}}"
   lora_capability: "none"
   lora_routing_mode: "none"
 
@@ -51,13 +51,13 @@ launch:
       version: 2
       models:
         - model: "{{artifact.path}}"
-          alias: "{{slot.slot_id}}"
+          alias: "{{config.config_id}}"
           kv: "{{kv.k}}"
-          max-context: "{{slot.runtime.n_ctx | int}}"
-          max-running: "{{slot.runtime.parallel | int}}"
+          max-context: "{{config.runtime.n_ctx | int}}"
+          max-running: "{{config.runtime.parallel | int}}"
           gpu: "{{overrides.gpu | default(gpu_ordinals_csv if placement.gpu_count > 1 else null)}}"
           gpu-mode: "{{overrides.gpu_mode}}"
-          vision: "{{overrides.vision | default('dynamic' if (slot.runtime.enable_vision and artifact.mmproj_path) else null)}}"
+          vision: "{{overrides.vision | default('dynamic' if (config.runtime.enable_vision and artifact.mmproj_path) else null)}}"
           drafter: "{{overrides.drafter | in_set(['mtp', 'dflash2', 'dmtp'])}}"
           spec: "{{overrides.spec | opt_int}}"
           relaxed-drafting: "{{overrides.relaxed_drafting | opt_float}}"

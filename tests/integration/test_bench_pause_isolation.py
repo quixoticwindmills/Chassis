@@ -21,10 +21,10 @@ from chassis.core.models import (
     KvQuant,
     RolesConfig,
     SettingsConfig,
-    SlotConfig,
-    SlotGpuBinding,
-    SlotPlacement,
-    SlotRuntime,
+    RunConfig,
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
 )
 from chassis.core.recovery import RecoveryJournalManager
 from chassis.core.workspace import Workspace
@@ -126,14 +126,14 @@ async def test_pause_isolated_benchmark_checkpoint_resume_and_crash_replay(tmp_p
     gguf = write_synthetic_gguf(tmp_path / "model.gguf", {"general.architecture": "llama"})
     artifact = inspect_gguf_artifact(gguf)
 
-    slot = SlotConfig(
-        slot_id="bench-slot",
+    config = RunConfig(
+        config_id="bench-config",
         status="ready",
         artifact_id=artifact.artifact_id,
         engine_component="llama.cpp:baseline",
-        placement=SlotPlacement(
+        placement=ConfigPlacement(
             gpus=[
-                SlotGpuBinding(
+                ConfigGpuBinding(
                     pool="gpu0",
                     pci_bus_id=hw.gpus[0].pci_bus_id,
                     gpu_uuid=hw.gpus[0].gpu_uuid,
@@ -141,14 +141,14 @@ async def test_pause_isolated_benchmark_checkpoint_resume_and_crash_replay(tmp_p
             ],
             calibrated_capacities_mib={"gpu0": 16000},
         ),
-        runtime=SlotRuntime(n_ctx=4096, parallel=1, kv_quant=KvQuant(k="q8_0", v="q8_0")),
+        runtime=ConfigRuntime(n_ctx=4096, parallel=1, kv_quant=KvQuant(k="q8_0", v="q8_0")),
     )
-    store.save_slot(slot)
+    store.save_config(config)
 
     fake_engine_bin = _make_wrapper(tmp_path, "llama-server", FAKE_ENGINE_SCRIPT)
     fake_swap_bin = _make_wrapper(tmp_path, "llama-swap", FAKE_SWAP_SCRIPT)
 
-    compiled = compile_llama_swap_config(workspace=ws, hw=hw, slots=[slot], roles=RolesConfig())
+    compiled = compile_llama_swap_config(workspace=ws, hw=hw, configs=[config], roles=RolesConfig())
     ws.llama_swap_yaml.write_text(compiled.yaml_text, encoding="utf-8")
 
     lifecycle = RouterLifecycleManager(ws, store.load_settings())
@@ -174,7 +174,7 @@ async def test_pause_isolated_benchmark_checkpoint_resume_and_crash_replay(tmp_p
 
             # 1. Create a quick sweep with a power cap -> 2 trials (fill 0.10 & 0.50)
             run_id = await runner.create_sweep_run(
-                slot=slot,
+                config=config,
                 artifact=artifact,
                 engine_version="b5000",
                 mode="target_ctx",
@@ -197,7 +197,7 @@ async def test_pause_isolated_benchmark_checkpoint_resume_and_crash_replay(tmp_p
 
             summary = await runner.execute_run(
                 run_id=run_id,
-                slot=slot,
+                config=config,
                 artifact=artifact,
                 adapter=build_registry().get("llama.cpp:baseline"),
                 binary_path=fake_engine_bin,
@@ -224,7 +224,7 @@ async def test_pause_isolated_benchmark_checkpoint_resume_and_crash_replay(tmp_p
             async with httpx.AsyncClient(timeout=5.0) as http:
                 r = await http.post(
                     f"http://127.0.0.1:{router_port}/v1/chat/completions",
-                    json={"model": "bench-slot", "messages": [{"role": "user", "content": "hi"}]},
+                    json={"model": "bench-config", "messages": [{"role": "user", "content": "hi"}]},
                 )
                 assert r.status_code == 200
 
@@ -234,7 +234,7 @@ async def test_pause_isolated_benchmark_checkpoint_resume_and_crash_replay(tmp_p
 
             # 3. Simulate SIGKILL mid-sweep: router paused + power lowered in recovery_journal.json
             await router_client.pause_all()
-            recovery.record_paused_slots(["*"])
+            recovery.record_paused_configs(["*"])
             recovery.record_power_baseline(hw.gpus[0].pci_bus_id, 350)
             power_ctrl.applied_history.clear()
 
@@ -242,11 +242,11 @@ async def test_pause_isolated_benchmark_checkpoint_resume_and_crash_replay(tmp_p
             async with httpx.AsyncClient(timeout=5.0) as http:
                 paused_resp = await http.post(
                     f"http://127.0.0.1:{router_port}/v1/chat/completions",
-                    json={"model": "bench-slot", "messages": [{"role": "user", "content": "hi"}]},
+                    json={"model": "bench-config", "messages": [{"role": "user", "content": "hi"}]},
                 )
                 assert paused_resp.status_code == 503
 
-            # Boot replay restores GPU wattage and resumes paused router slots!
+            # Boot replay restores GPU wattage and resumes paused router configs!
             replay_report = await recovery.replay(
                 power_restorer=lambda pci, w: power_ctrl.set_power_limit(hw, pci, w),
                 router_resumer=lambda _slots: router_client.resume_all(),
@@ -258,7 +258,7 @@ async def test_pause_isolated_benchmark_checkpoint_resume_and_crash_replay(tmp_p
             async with httpx.AsyncClient(timeout=5.0) as http:
                 resumed_resp = await http.post(
                     f"http://127.0.0.1:{router_port}/v1/chat/completions",
-                    json={"model": "bench-slot", "messages": [{"role": "user", "content": "hi"}]},
+                    json={"model": "bench-config", "messages": [{"role": "user", "content": "hi"}]},
                 )
                 assert resumed_resp.status_code == 200
     finally:

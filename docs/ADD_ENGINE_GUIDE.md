@@ -83,18 +83,20 @@ Common null-safe filters:
 
 Inside `config_file.template` mappings, use `$merge: "{{overrides.engine}}"` to merge user-supplied dictionaries into the rendered config before JSON/TOML/YAML serialization.
 
+`static_config_only` marks launch specs that must be rendered once per Config (not per request). Use `{{config.config_id}}` (not `{{slot.slot_id}}`) in templates.
+
 Exact top-level context roots allowed by `validate_manifest_expressions` and populated by `DeclarativeEngineAdapter` in `src/chassis/engines/declarative.py`:
 
 | Context Root | Type / Contents |
 | --- | --- |
-| `slot` | Serialized `SlotConfig` dict (`slot.slot_id`, `slot.runtime`, `slot.placement`, etc.) |
+| `config` | Serialized `RunConfig` dict (`config.config_id`, `config.runtime`, `config.placement`, etc.) |
 | `artifact` | Resolved `ModelArtifact` metadata dict (`artifact.path`, `artifact.format`, `artifact.quant`, etc.) |
 | `placement` | Resolved placement dict (`gpu_count`, `safe_gpu_mem_util`, bindings, etc.) |
 | `sampler` | Sampler settings dict plus `sampler.non_null` (only explicitly set keys) |
-| `overrides` | Copy of `slot.runtime.engine_config_overrides` |
+| `overrides` | Copy of `config.runtime.engine_config_overrides` |
 | `kv` | Normalized KV cache dict (`kv.k`, `kv.v`) |
-| `offload` | `slot.placement.offload_strategy` string |
-| `reasoning` | Lowercased, stripped `slot.reasoning_mode` string |
+| `offload` | `config.placement.offload_strategy` string |
+| `reasoning` | Lowercased, stripped `config.reasoning_mode` string |
 | `port` | Assigned loopback TCP port (`int`) |
 | `hw` | Serialized `HardwareProfile` dict |
 | `config_file` | `{"path": "<resolved_abs_path>", "filename": "<rel_filename>"}` when `launch.config_file` is set, else `None` |
@@ -174,10 +176,10 @@ tuning_knobs:
     default: true
 ```
 
-Run a profile-tiered sweep against a slot:
+Run a profile-tiered sweep against a config:
 
 ```bash
-chassis bench run --slot <slot_id> --sweep
+chassis bench run --config <config_id> --sweep
 ```
 
-Quick checks target `tier: "quick"` knobs; broader profiles explore `reasonable` / `exhaustive` tiers, record metrics in SQLite, and write calibrated memory budgets back to `slots.d/<slot>.yaml`.
+Quick checks target `tier: "quick"` knobs; broader profiles explore `reasonable` / `exhaustive` tiers, record metrics in SQLite, and write calibrated memory budgets back to `configs.d/<config_id>.yaml`.

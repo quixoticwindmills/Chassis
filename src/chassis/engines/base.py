@@ -7,7 +7,7 @@ from typing import Any, Literal, Protocol, runtime_checkable
 
 from pydantic import BaseModel, Field
 
-from chassis.core.models import ArtifactFormat, HardwareProfile, ModelArtifact, SlotConfig
+from chassis.core.models import ArtifactFormat, HardwareProfile, ModelArtifact, RunConfig
 
 
 class LaunchSpec(BaseModel):
@@ -45,20 +45,20 @@ class EngineAdapter(Protocol):
     variant: str  # "baseline" | "llamAmpere" | "basalt" | ...
     supported_formats: tuple[ArtifactFormat, ...]
     protocols: tuple[Literal["openai", "anthropic"], ...]
-    lora_capability: Literal["none", "per_request", "stateful_exclusive", "static_slot_only"]
+    lora_capability: Literal["none", "per_request", "stateful_exclusive", "static_config_only"]
     requires_integer_cuda_mask: bool  # False -> CUDA_VISIBLE_DEVICES=GPU-<uuid>
     check_endpoint: str  # e.g. "/health" or "/v1/models"
     dynamic_kv_allocation: bool = False
 
     def matches_hardware(self, hw: HardwareProfile) -> bool: ...
 
-    def upstream_model_name(self, slot: SlotConfig, artifact: ModelArtifact) -> str | None: ...
+    def upstream_model_name(self, config: RunConfig, artifact: ModelArtifact) -> str | None: ...
 
-    def active_quality_shortcuts(self, slot: SlotConfig) -> list[str]: ...
+    def active_quality_shortcuts(self, config: RunConfig) -> list[str]: ...
 
     def build_launch_spec(
         self,
-        slot: SlotConfig,
+        config: RunConfig,
         artifact: ModelArtifact,
         binary_path: Path,
         port: int,

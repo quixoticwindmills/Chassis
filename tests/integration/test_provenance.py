@@ -1,4 +1,4 @@
-"""Integration tests for immutable SHA-256 Provenance Snapshot resolution (`RoleAlias -> VirtualAlias -> Slot -> Artifact`)."""
+"""Integration tests for immutable SHA-256 Provenance Snapshot resolution (`ApiRole -> RunConfig -> Artifact`)."""
 
 from __future__ import annotations
 
@@ -12,14 +12,13 @@ from chassis.core.models import (
     ComponentVersion,
     KvQuant,
     LoadedLora,
-    RigMode,
+    ApiRole,
     RolesConfig,
-    SlotConfig,
-    SlotGpuBinding,
-    SlotPlacement,
-    SlotRuntime,
+    RunConfig,
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
     UpstreamLock,
-    VirtualAlias,
 )
 from chassis.core.workspace import Workspace
 from chassis.daemon.app import create_app
@@ -88,15 +87,15 @@ def test_provenance_resolves_full_four_tier_chain_with_sha256_digests(tmp_path: 
         )
     )
 
-    # 5. Slot + VirtualAlias + RoleAlias
-    slot = SlotConfig(
-        slot_id="qwen4-35b-gpu0",
+    # 5. Config + VirtualAlias + RoleAlias
+    config = RunConfig(
+        config_id="qwen4-35b-gpu0",
         status="ready",
         artifact_id=art.artifact_id,
         engine_component="llama.cpp:llamAmpere",
-        placement=SlotPlacement(
+        placement=ConfigPlacement(
             gpus=[
-                SlotGpuBinding(
+                ConfigGpuBinding(
                     pool="gpu0",
                     pci_bus_id=nvml.gpus[0].pci_bus_id,
                     gpu_uuid=nvml.gpus[0].uuid,
@@ -104,34 +103,18 @@ def test_provenance_resolves_full_four_tier_chain_with_sha256_digests(tmp_path: 
             ],
             offload_strategy="moe_ram_offload",
         ),
-        runtime=SlotRuntime(
+        runtime=ConfigRuntime(
             n_ctx=65536,
             parallel=1,
             kv_quant=KvQuant(k="sjkvarn3", v="sjkvarn2"),
             chat_template_id=tpl.template_id,
             loaded_loras=[LoadedLora(id=0, lora_id=lora.lora_id, default_scale=0.0)],
             extra_args=["--flash-attn", "on"],
+            strip_params=["top_p"],
         ),
-        virtual_aliases=[
-            VirtualAlias(
-                alias_id="qwen4-35b:coding",
-                strip_params=["top_p"],
-                set_params={"chat_template_kwargs": {"enable_thinking": True}, "lora": [{"id": 0, "scale": 0.85}]},
-            )
-        ],
     )
-    store.save_slot(slot)
-    store.save_roles(
-        RolesConfig(
-            active_mode="daily_driver",
-            modes={
-                "daily_driver": RigMode(
-                    label="Daily Driver",
-                    roles={"coder": "qwen4-35b:coding"},
-                )
-            },
-        )
-    )
+    store.save_config(config)
+    store.save_roles(RolesConfig(roles=[ApiRole(id="coder", label="Coder", config_id="qwen4-35b-gpu0")]))
 
     app = create_app(
         workspace=ws,
@@ -147,10 +130,9 @@ def test_provenance_resolves_full_four_tier_chain_with_sha256_digests(tmp_path: 
         snap = resp.json()
 
         assert snap["resolution_chain"] == {
-            "active_mode": "daily_driver",
             "role_alias": "coder",
-            "virtual_alias": "qwen4-35b:coding",
-            "slot_id": "qwen4-35b-gpu0",
+            "config_id": "qwen4-35b-gpu0",
+            "config": "qwen4-35b-gpu0",
         }
         assert snap["artifact"]["sha256"] == art.sha256
         assert snap["template"]["sha256"] == tpl.sha256
@@ -158,7 +140,7 @@ def test_provenance_resolves_full_four_tier_chain_with_sha256_digests(tmp_path: 
         assert snap["engine"]["version"] == "v0.9.5"
         assert snap["engine"]["binary_sha256"] == "f" * 64
         assert "kv_quant:sjkvarn3/sjkvarn2" in snap["runtime"]["quality_shortcuts"]
-        assert snap["runtime"]["virtual_alias_set_params"]["lora"] == [{"id": 0, "scale": 0.85}]
+        assert snap["runtime"]["strip_params"] == ["top_p"]
         assert snap["hardware"]["driver_version"] == nvml.driver_version
         assert len(snap["snapshot_sha256"]) == 64
 

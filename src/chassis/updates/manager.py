@@ -14,7 +14,7 @@ from chassis.core.models import (
     ComponentVersion,
     HardwareProfile,
     ModelArtifact,
-    SlotConfig,
+    RunConfig,
     utc_now_iso,
 )
 from chassis.core.paths import safe_resolve_under
@@ -41,7 +41,7 @@ from chassis.updates.fetcher import (
     sanitize_pkg_segment,
     stage_candidate_binary,
 )
-from chassis.worker.supervisor import resolve_slot_launch_assets
+from chassis.worker.supervisor import resolve_config_launch_assets
 
 
 @dataclass
@@ -229,7 +229,7 @@ class UpdateManager:
         hw: HardwareProfile,
         expected_sha256: str | None = None,
         platform_label: str = "linux-amd64",
-        canary_slot: SlotConfig | None = None,
+        canary_config: RunConfig | None = None,
         canary_artifact: ModelArtifact | None = None,
         baseline_decode_tps: float | None = None,
         required_flags: set[str] | None = None,
@@ -294,9 +294,9 @@ class UpdateManager:
                     f"Non-required CLI flags removed: {', '.join(diff_res.removed_flags[:10])}"
                 )
 
-            if canary_slot is not None and canary_artifact is not None:
-                template_path, lora_paths, mmproj_path = resolve_slot_launch_assets(
-                    canary_slot,
+            if canary_config is not None and canary_artifact is not None:
+                template_path, lora_paths, mmproj_path = resolve_config_launch_assets(
+                    canary_config,
                     canary_artifact,
                     config_store=self.config_store,
                     template_registry=ChatTemplateRegistry(self.workspace),
@@ -316,7 +316,7 @@ class UpdateManager:
                             SELECT t.client_decode_tps
                             FROM benchmark_trials t
                             JOIN benchmark_runs r ON r.run_id = t.run_id
-                            WHERE r.slot_id = ?
+                            WHERE r.config_id = ?
                               AND t.engine_component = ?
                               AND t.status = 'passed'
                               AND t.client_decode_tps IS NOT NULL
@@ -324,7 +324,7 @@ class UpdateManager:
                             ORDER BY t.finished_at DESC, t.rowid DESC
                             LIMIT 1
                             """,
-                            (canary_slot.slot_id, component),
+                            (canary_config.config_id, component),
                         )
                         row = await cur.fetchone()
                         await cur.close()
@@ -335,7 +335,7 @@ class UpdateManager:
 
                 canary_report = await run_engine_canary(
                     workspace=self.workspace,
-                    slot=canary_slot,
+                    config=canary_config,
                     artifact=eff_artifact,
                     adapter=adapter,
                     candidate_binary=staged.binary_path,
@@ -457,8 +457,8 @@ class UpdateManager:
 
         # Validate & compile llama-swap.yaml BEFORE mutating upstream.lock.json!
         recompiled = False
-        slots = self.config_store.list_slots()
-        if slots:
+        configs = self.config_store.list_configs()
+        if configs:
             eff_validator = config_validator
             if (
                 eff_validator is None
@@ -481,7 +481,7 @@ class UpdateManager:
                 compiled = compile_llama_swap_config(
                     workspace=self.workspace,
                     hw=hw,
-                    slots=slots,
+                    configs=configs,
                     roles=roles,
                     settings=settings,
                     registry=self.registry,

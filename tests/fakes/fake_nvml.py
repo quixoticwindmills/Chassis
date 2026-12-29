@@ -44,6 +44,8 @@ class FakeGpuState:
     memory_bus_width_bits: int = 384
     persistence_mode: int = 1
     throttle_mask: int = 0
+    gpu_util_pct: int = 0
+    mem_util_pct: int = 0
     compute_procs: list[FakeRunningProcess] = field(default_factory=list)
     graphics_procs: list[FakeRunningProcess] = field(default_factory=list)
 
@@ -195,6 +197,10 @@ class FakeNVML:
 
     def nvmlDeviceGetCurrentClocksThrottleReasons(self, handle: int) -> int:
         return self.gpus[handle].throttle_mask
+
+    def nvmlDeviceGetUtilizationRates(self, handle: int) -> SimpleNamespace:
+        g = self.gpus[handle]
+        return SimpleNamespace(gpu=g.gpu_util_pct, memory=g.mem_util_pct)
 
     def nvmlDeviceGetP2PStatus(self, handle1: int, handle2: int, caps_index: int) -> int:
         if caps_index == self.NVML_P2P_CAPS_INDEX_NVLINK:

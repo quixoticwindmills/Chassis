@@ -168,9 +168,8 @@ async def test_textual_wizard_pilot_all_steps_end_to_end(tmp_path: Path) -> None
 
         # Deselect a default role, advance, go back, and verify it remains in the SelectionList
         roles_list = wizard.screen.query_one("#roles-list", SelectionList)
-        roles_list.deselect("fast")
-        wizard.screen.query_one("#input-custom-api-roles", Input).value = "vision"
-        wizard.screen.query_one("#input-custom-org-roles", Input).value = "archive"
+        roles_list.deselect("coding")
+        wizard.screen.query_one("#input-custom-roles", Input).value = "vision"
 
         # Step 5 -> Step 6 (Power Tuning & Linux bwrap Sandboxing)
         await pilot.click("#btn-next")
@@ -180,9 +179,8 @@ async def test_textual_wizard_pilot_all_steps_end_to_end(tmp_path: Path) -> None
         await pilot.pause(0.05)
         assert wizard.screen.__class__.__name__ == "RolesScreen"
         reloaded_roles = wizard.screen.query_one("#roles-list", SelectionList)
-        assert "fast" not in reloaded_roles.selected
-        # Re-select "fast" to prove deselected default roles are preserved on Back
-        reloaded_roles.select("fast")
+        assert "coding" not in reloaded_roles.selected
+        reloaded_roles.select("coding")
         await pilot.click("#btn-next")
         await pilot.pause(0.05)
         assert wizard.screen.__class__.__name__ == "PowerSandboxScreen"
@@ -251,8 +249,7 @@ async def test_textual_wizard_pilot_all_steps_end_to_end(tmp_path: Path) -> None
     assert summary.scanned_media_companions == 1
     assert summary.hf_token_saved is True
     assert "vision" in summary.api_role_ids
-    assert "fast" in summary.api_role_ids
-    assert "archive" in summary.role_ids and "archive" not in summary.api_role_ids
+    assert "coding" in summary.api_role_ids
     assert summary.power_enabled is True
     assert summary.power_profile_names == ["Silent", "Balanced", "Max Perf"]
     assert summary.daemon_port == 8421
@@ -370,7 +367,7 @@ def test_plain_mode_and_no_color_auto_detection(
     assert summary.gpu_count == 2
     assert "Chassis Setup (Plain Mode)" in text
     assert "AUTO-GATED FALLBACK" in text
-    assert "API Roles: chatting, coding, research, creative, planning, fast" in text
+    assert "API Roles: chatting, coding" in text
     assert "Power tuning: enabled" in text
     assert "\x1b[" not in text  # Zero ANSI escapes in plain mode
 

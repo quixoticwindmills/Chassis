@@ -30,16 +30,16 @@ if str(SRC_DIR) not in sys.path:
     sys.path.insert(0, str(SRC_DIR))
 
 from chassis.core.models import (  # noqa: E402
+    ApiRole,
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
     GpuInfo,
     HardwareProfile,
     HostMemoryInfo,
     RolesConfig,
+    RunConfig,
     SettingsConfig,
-    SlotConfig,
-    SlotGpuBinding,
-    SlotPlacement,
-    SlotRuntime,
-    VirtualAlias,
 )
 from chassis.core.workspace import Workspace  # noqa: E402
 from chassis.engines.manifest import ComponentManifest, EngineManifest  # noqa: E402
@@ -309,23 +309,22 @@ async def _probe_live_binary(
                 sec = SecretsStore(ws)
                 sec.ensure_router_admin_token()
                 sec.write_auth_keys([])
-                slot = SlotConfig(
-                    slot_id="probe-slot",
+                cfg = RunConfig(
+                    config_id="probe-slot",
                     status="ready",
                     artifact_id="sha256:probe",
                     engine_component="llama.cpp:baseline",
-                    placement=SlotPlacement(
-                        gpus=[SlotGpuBinding(pool="gpu0", pci_bus_id="0000:01:00.0", gpu_uuid="GPU-0")],
+                    placement=ConfigPlacement(
+                        gpus=[ConfigGpuBinding(pool="gpu0", pci_bus_id="0000:01:00.0", gpu_uuid="GPU-0")],
                         calibrated_capacities_mib={"gpu0": 8192},
                     ),
-                    runtime=SlotRuntime(n_ctx=8192, parallel=1),
-                    virtual_aliases=[VirtualAlias(alias_id="probe-creative", set_params={"temperature": 0.8})],
+                    runtime=ConfigRuntime(n_ctx=8192, parallel=1),
                 )
                 compiled = compile_llama_swap_config(
                     workspace=ws,
                     hw=hw,
-                    slots=[slot],
-                    roles=RolesConfig(),
+                    configs=[cfg],
+                    roles=RolesConfig(roles=[ApiRole(id="probe-creative", label="Probe Creative", config_id="probe-slot")]),
                     settings=SettingsConfig(),
                     auth_enabled=True,
                 )

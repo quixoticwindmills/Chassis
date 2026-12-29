@@ -91,7 +91,7 @@ def test_engines_api_crud_compatibility_fork_and_plugin_token_rejection(tmp_path
         assert "llama.cpp:ik_test" in r_reload.json()["engines"]
 
         # 5. Plugin token MUST be rejected (403) on ALL mutating /api/v1/engines/* routes
-        state.plugin_tokens["plug_test_tok"] = {"router:read", "slots:write"}
+        state.plugin_tokens["plug_test_tok"] = {"router:read", "configs:write"}
         plug_headers = {"Authorization": "Bearer plug_test_tok"}
 
         for method_path, payload in [

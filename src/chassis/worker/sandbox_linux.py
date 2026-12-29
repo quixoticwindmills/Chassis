@@ -301,7 +301,7 @@ def build_bwrap_argv(
                     args.extend(["--tmpfs", str(fp)])
                     break
 
-    # Mount short-path per-slot socket directory read-write for the UDS bridge
+    # Mount short-path per-config socket directory read-write for the UDS bridge
     args.extend(["--bind", str(sock_dir.resolve()), SANDBOX_SOCK_DIR])
 
     # Invoke in-sandbox PID-1 stub directly by absolute script path (zero PYTHONPATH needed)

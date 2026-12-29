@@ -21,10 +21,10 @@ from chassis.core.config_store import ConfigStore
 from chassis.core.models import (
     KvQuant,
     SettingsConfig,
-    SlotConfig,
-    SlotGpuBinding,
-    SlotPlacement,
-    SlotRuntime,
+    RunConfig,
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
 )
 from chassis.core.recovery import RecoveryJournalManager
 from chassis.core.workspace import Workspace
@@ -56,7 +56,7 @@ def _make_fake_engine_wrapper(tmp_path: Path) -> Path:
     return wrapper
 
 
-def _setup_bench_env(tmp_path: Path) -> tuple[Workspace, ConfigStore, Any, Any, SlotConfig]:
+def _setup_bench_env(tmp_path: Path) -> tuple[Workspace, ConfigStore, Any, Any, RunConfig]:
     ws = Workspace(tmp_path / "ws")
     ws.ensure_layout()
     store = ConfigStore(ws)
@@ -66,14 +66,14 @@ def _setup_bench_env(tmp_path: Path) -> tuple[Workspace, ConfigStore, Any, Any, 
     store.save_hardware(hw)
     gguf = write_synthetic_gguf(tmp_path / "model.gguf", {"general.architecture": "llama"})
     artifact = inspect_gguf_artifact(gguf)
-    slot = SlotConfig(
-        slot_id="bench-p4",
+    slot = RunConfig(
+        config_id="bench-p4",
         status="ready",
         artifact_id=artifact.artifact_id,
         engine_component="llama.cpp:baseline",
-        placement=SlotPlacement(
+        placement=ConfigPlacement(
             gpus=[
-                SlotGpuBinding(
+                ConfigGpuBinding(
                     pool="gpu0",
                     pci_bus_id=hw.gpus[0].pci_bus_id,
                     gpu_uuid=hw.gpus[0].gpu_uuid,
@@ -81,9 +81,9 @@ def _setup_bench_env(tmp_path: Path) -> tuple[Workspace, ConfigStore, Any, Any, 
             ],
             calibrated_capacities_mib={"gpu0": 16000},
         ),
-        runtime=SlotRuntime(n_ctx=8192, parallel=1, kv_quant=KvQuant(k="q8_0", v="q8_0")),
+        runtime=ConfigRuntime(n_ctx=8192, parallel=1, kv_quant=KvQuant(k="q8_0", v="q8_0")),
     )
-    store.save_slot(slot)
+    store.save_config(slot)
     return ws, store, hw, artifact, slot
 
 
@@ -168,7 +168,7 @@ async def test_mode_b_speed_floor_early_stopping_and_sweet_spot(
             lease_manager=fake_lease_mgr,
         )
         run_id = await runner.create_sweep_run(
-            slot=slot,
+            config=slot,
             artifact=artifact,
             engine_version="b5000",
             mode="speed_floor",
@@ -177,7 +177,7 @@ async def test_mode_b_speed_floor_early_stopping_and_sweet_spot(
         )
         summary = await runner.execute_run(
             run_id=run_id,
-            slot=slot,
+            config=slot,
             artifact=artifact,
             adapter=build_registry().get("llama.cpp:baseline"),
             binary_path=fake_engine_bin,
@@ -258,7 +258,7 @@ async def test_warmup_tokens_and_concurrency_gt_1(
             nvml_backend=make_single_3090_nvml(),
         )
         run_id = await runner.create_sweep_run(
-            slot=slot,
+            config=slot,
             artifact=artifact,
             engine_version="b5000",
             mode="target_ctx",
@@ -266,7 +266,7 @@ async def test_warmup_tokens_and_concurrency_gt_1(
         )
         summary = await runner.execute_run(
             run_id=run_id,
-            slot=slot,
+            config=slot,
             artifact=artifact,
             adapter=build_registry().get("llama.cpp:baseline"),
             binary_path=fake_engine_bin,

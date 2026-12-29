@@ -22,14 +22,14 @@ from typing import Any
 from pydantic import BaseModel
 
 from chassis.core.config_store import ConfigStore, read_json
-from chassis.core.models import HardwareProfile, HostMemoryInfo, ModelArtifact, SlotConfig
+from chassis.core.models import HardwareProfile, HostMemoryInfo, ModelArtifact, RunConfig
 from chassis.core.proc import ProcessIdentity, capture_process_identity, is_pid_alive
 from chassis.core.workspace import Workspace
 from chassis.engines.base import EngineAdapter, LaunchSpec
 from chassis.engines.registry import build_registry
 from chassis.hardware.probe import probe_hardware
 from chassis.library.artifacts import ArtifactRegistry, inspect_gguf_artifact
-from chassis.library.loras import LoraRegistry
+from chassis.library.loras import LoraRegistry, validate_config_lora_binding
 from chassis.library.templates import ChatTemplateRegistry
 from chassis.worker.containment_linux import LinuxContainmentHandle, spawn_linux_contained
 from chassis.worker.containment_windows import WindowsContainmentHandle, spawn_windows_contained
@@ -90,7 +90,7 @@ _WINDOWS_SYSTEM_ENV_ALLOWLIST = (
 class WorkerSpecFile(BaseModel):
     """Serialized launch payload for ephemeral benchmark/canary/lease workers."""
 
-    slot: SlotConfig
+    config: RunConfig
     artifact: ModelArtifact
     binary_path: str
     template_path: str | None = None
@@ -116,23 +116,23 @@ def _is_allowed_extra_env_key(key: str) -> bool:
     return _SECRET_ENV_KEY_RE.search(upper) is None
 
 
-def resolve_slot_launch_assets(
-    slot: SlotConfig,
+def resolve_config_launch_assets(
+    config: RunConfig,
     artifact: ModelArtifact,
     *,
     config_store: ConfigStore,
     template_registry: ChatTemplateRegistry | None = None,
     lora_registry: LoraRegistry | None = None,
 ) -> tuple[Path | None, dict[int, Path], Path | None]:
-    """Resolve `(template_path, lora_paths, mmproj_path)` for a slot; fail loudly on missing LoRAs."""
+    """Resolve `(template_path, lora_paths, mmproj_path)` for a config; fail loudly on missing LoRAs."""
     workspace = config_store.workspace
 
     mmproj_path: Path | None = None
-    if slot.runtime.mmproj_path:
-        mmproj_path = Path(slot.runtime.mmproj_path)
+    if config.runtime.mmproj_path:
+        mmproj_path = Path(config.runtime.mmproj_path)
     elif artifact.mmproj_path:
         mmproj_path = Path(artifact.mmproj_path)
-    elif slot.runtime.enable_vision:
+    elif config.runtime.enable_vision:
         families_cfg = config_store.load_model_families()
         for fam in families_cfg.families:
             if artifact.artifact_id in fam.artifact_ids:
@@ -149,18 +149,18 @@ def resolve_slot_launch_assets(
                 break
 
     template_path: Path | None = None
-    if slot.runtime.chat_template_id:
+    if config.runtime.chat_template_id:
         if template_registry is not None:
-            tpl_rec = template_registry.get_template(slot.runtime.chat_template_id)
+            tpl_rec = template_registry.get_template(config.runtime.chat_template_id)
             if tpl_rec is not None and Path(tpl_rec.path).is_file():
                 template_path = Path(tpl_rec.path)
         if template_path is None:
-            tpl_candidate = workspace.templates_dir / f"{slot.runtime.chat_template_id}.jinja"
+            tpl_candidate = workspace.templates_dir / f"{config.runtime.chat_template_id}.jinja"
             if tpl_candidate.is_file():
                 template_path = tpl_candidate
 
     lora_paths: dict[int, Path] = {}
-    for loaded_lora in slot.runtime.loaded_loras:
+    for loaded_lora in config.runtime.loaded_loras:
         resolved_lora: Path | None = None
         if lora_registry is not None:
             rec = lora_registry.get_lora(loaded_lora.lora_id)
@@ -172,7 +172,7 @@ def resolve_slot_launch_assets(
                 resolved_lora = lora_candidate
         if resolved_lora is None:
             raise FileNotFoundError(
-                f"LoRA {loaded_lora.lora_id!r} (slot {slot.slot_id!r}, id={loaded_lora.id}) not found on disk"
+                f"LoRA {loaded_lora.lora_id!r} (config {config.config_id!r}, id={loaded_lora.id}) not found on disk"
             )
         lora_paths[loaded_lora.id] = resolved_lora
 
@@ -180,22 +180,22 @@ def resolve_slot_launch_assets(
 
 
 def resolve_cuda_visible_devices(
-    slot: SlotConfig,
+    config: RunConfig,
     hw: HardwareProfile,
     *,
     requires_integer_cuda_mask: bool = False,
 ) -> str | None:
     """Resolve `CUDA_VISIBLE_DEVICES` as `GPU-<uuid>` list or validated integer ordinals."""
-    if not slot.placement.gpus:
+    if not config.placement.gpus:
         return None
     if not requires_integer_cuda_mask:
-        return ",".join(binding.gpu_uuid for binding in slot.placement.gpus)
+        return ",".join(binding.gpu_uuid for binding in config.placement.gpus)
 
     # Map GPU UUIDs to validated PCI_BUS_ID-ordered ordinal indices
     pci_sorted = sorted(hw.gpus, key=lambda g: g.pci_bus_id)
     ordinal_by_uuid = {g.gpu_uuid: idx for idx, g in enumerate(pci_sorted)}
     indices: list[str] = []
-    for binding in slot.placement.gpus:
+    for binding in config.placement.gpus:
         if binding.gpu_uuid not in ordinal_by_uuid:
             raise RuntimeError(
                 f"Cannot resolve integer CUDA ordinal for missing GPU UUID {binding.gpu_uuid}"
@@ -205,7 +205,7 @@ def resolve_cuda_visible_devices(
 
 
 def build_worker_env(
-    slot: SlotConfig,
+    config: RunConfig,
     hw: HardwareProfile,
     workspace: Workspace,
     launch_spec: LaunchSpec,
@@ -219,7 +219,7 @@ def build_worker_env(
     env: dict[str, str] = {
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
         "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
-        "CHASSIS_SLOT_ID": slot.slot_id,
+        "CHASSIS_CONFIG_ID": config.config_id,
     }
 
     if os.name == "posix":
@@ -242,7 +242,7 @@ def build_worker_env(
         env["TMP"] = tmp_val
 
     cuda_devices = resolve_cuda_visible_devices(
-        slot,
+        config,
         hw,
         requires_integer_cuda_mask=requires_integer_cuda_mask,
     )
@@ -264,14 +264,14 @@ def build_worker_env(
             if _is_allowed_extra_env_key(key):
                 env.setdefault(key, str(value))
 
-    for key, value in slot.runtime.extra_env.items():
+    for key, value in config.runtime.extra_env.items():
         upper = key.upper().strip()
         if upper in _PROTECTED_ENV_KEYS:
             raise ValueError(
-                f"Protected worker environment variable cannot be overridden in slot.runtime.extra_env: {key!r}"
+                f"Protected worker environment variable cannot be overridden in config.runtime.extra_env: {key!r}"
             )
         if not _is_allowed_extra_env_key(key):
-            raise ValueError(f"Disallowed worker environment variable in slot.runtime.extra_env: {key!r}")
+            raise ValueError(f"Disallowed worker environment variable in config.runtime.extra_env: {key!r}")
         env[key] = str(value)
 
     return env
@@ -295,9 +295,9 @@ def _synthesize_files(synth_dir: Path, files: dict[str, str]) -> list[Path]:
     return written
 
 
-def _make_short_run_dir(workspace: Workspace, slot_id: str, port: int) -> Path:
+def _make_short_run_dir(workspace: Workspace, config_id: str, port: int) -> Path:
     """Create a short path under `data/r/<8hex>` to stay well under AF_UNIX 108-byte limit."""
-    digest = hashlib.sha256(f"{slot_id}:{port}:{uuid.uuid4().hex}".encode()).hexdigest()[:8]
+    digest = hashlib.sha256(f"{config_id}:{port}:{uuid.uuid4().hex}".encode()).hexdigest()[:8]
     run_dir = workspace.runtime_dir / digest
     run_dir.mkdir(parents=True, exist_ok=True)
     return run_dir
@@ -306,7 +306,7 @@ def _make_short_run_dir(workspace: Workspace, slot_id: str, port: int) -> Path:
 async def run_supervised_worker(
     *,
     workspace: Workspace,
-    slot: SlotConfig,
+    config: RunConfig,
     artifact: ModelArtifact,
     adapter: EngineAdapter,
     binary_path: Path,
@@ -339,17 +339,17 @@ async def run_supervised_worker(
 
     try:
         workspace.ensure_layout()
-        run_dir = _make_short_run_dir(workspace, slot.slot_id, port)
+        run_dir = _make_short_run_dir(workspace, config.config_id, port)
         synth_dir = run_dir / "synth"
         sock_dir = run_dir / "sock"
         (run_dir / "tmp").mkdir(parents=True, exist_ok=True)
         (run_dir / "home").mkdir(parents=True, exist_ok=True)
 
-        use_bwrap = slot.sandbox_profile == "linux_bwrap_offline" and os.name == "posix"
+        use_bwrap = config.sandbox_profile == "linux_bwrap_offline" and os.name == "posix"
         engine_listen_port = INNER_SANDBOX_PORT if use_bwrap else int(port)
 
         launch_spec = adapter.build_launch_spec(
-            slot=slot,
+            config=config,
             artifact=artifact,
             binary_path=binary_path,
             port=engine_listen_port,
@@ -362,7 +362,7 @@ async def run_supervised_worker(
 
         adapter_sandbox_env = getattr(adapter, "sandbox_env", None)
         worker_env = build_worker_env(
-            slot,
+            config,
             hw,
             workspace,
             launch_spec,
@@ -415,7 +415,7 @@ async def run_supervised_worker(
             handle = spawn_windows_contained(
                 spawn_argv,
                 env=worker_env,
-                slot_id=slot.slot_id,
+                config_id=config.config_id,
                 port=port,
                 cwd=launch_spec.working_dir,
                 win32_backend=win32_backend,
@@ -430,7 +430,7 @@ async def run_supervised_worker(
             handle = spawn_linux_contained(
                 spawn_argv,
                 env=worker_env,
-                slot_id=slot.slot_id,
+                config_id=config.config_id,
                 port=port,
                 cwd=launch_spec.working_dir,
                 prefer_systemd=prefer_systemd,
@@ -505,7 +505,7 @@ async def run_supervised_worker(
         if not snapshotted_pids:
             snapshotted_pids = {handle.pid}
 
-        target_gpu_uuids = [g.gpu_uuid for g in slot.placement.gpus]
+        target_gpu_uuids = [g.gpu_uuid for g in config.placement.gpus]
         nvml_result = await asyncio.to_thread(
             wait_for_nvml_vram_release,
             snapshotted_pids,
@@ -582,8 +582,8 @@ async def spawn_ephemeral_worker(
             "-m",
             "chassis.cli.main",
             "_worker",
-            "--slot",
-            spec.slot.slot_id,
+            "--config",
+            spec.config.config_id,
             "--port",
             str(int(port)),
             "--spec-file",
@@ -615,8 +615,8 @@ async def spawn_ephemeral_worker(
                     "-m",
                     "chassis.cli.main",
                     "_worker-stop",
-                    "--slot",
-                    spec.slot.slot_id,
+                    "--config",
+                    spec.config.config_id,
                     "--port",
                     str(int(port)),
                 ]
@@ -659,14 +659,14 @@ def _fallback_hardware_profile() -> HardwareProfile:
 
 async def run_worker_from_cli(
     *,
-    slot_id: str,
+    config_id: str,
     port: int,
     chassis_home: Path | None = None,
     spec_file: Path | None = None,
     prefer_systemd: bool = True,
     nonce: str | None = None,
 ) -> int:
-    """Entrypoint executed by `chassis _worker --slot <id> --port <port>`."""
+    """Entrypoint executed by `chassis _worker --config <id> --port <port>`."""
     workspace = Workspace(chassis_home)
     store = ConfigStore(workspace)
     settings = store.load_settings()
@@ -674,7 +674,7 @@ async def run_worker_from_cli(
 
     if spec_file is not None:
         spec = WorkerSpecFile.model_validate(read_json(spec_file))
-        adapter = registry.get(spec.slot.engine_component)
+        adapter = registry.get(spec.config.engine_component)
         hw: HardwareProfile | None = None
         if adapter.requires_integer_cuda_mask:
             hw = probe_hardware(settings)
@@ -682,7 +682,7 @@ async def run_worker_from_cli(
             hw = store.load_hardware() or hw or _fallback_hardware_profile()
         result = await run_supervised_worker(
             workspace=workspace,
-            slot=spec.slot,
+            config=spec.config,
             artifact=spec.artifact,
             adapter=adapter,
             binary_path=Path(spec.binary_path),
@@ -695,14 +695,14 @@ async def run_worker_from_cli(
         )
         return result.exit_code
 
-    slot = store.load_slot(slot_id)
-    if slot is None:
-        raise FileNotFoundError(f"Slot {slot_id!r} not found in {workspace.slots_dir}")
+    config = store.load_config(config_id)
+    if config is None:
+        raise FileNotFoundError(f"Config {config_id!r} not found in {workspace.configs_dir}")
 
     lock = store.load_upstream_lock()
-    binary_path = workspace.resolve_component_binary(lock, slot.engine_component)
-    artifact = _find_artifact_by_id(workspace, store, slot.artifact_id)
-    adapter = registry.get(slot.engine_component)
+    binary_path = workspace.resolve_component_binary(lock, config.engine_component)
+    artifact = _find_artifact_by_id(workspace, store, config.artifact_id)
+    adapter = registry.get(config.engine_component)
 
     # Skip eager probe_hardware() unless the adapter requires integer CUDA ordinals,
     # keeping pynvml lazy-imported only during teardown.
@@ -712,8 +712,8 @@ async def run_worker_from_cli(
     if hw is None or not hw.gpus:
         hw = store.load_hardware() or hw or _fallback_hardware_profile()
 
-    template_path, lora_paths, mmproj_path = resolve_slot_launch_assets(
-        slot,
+    template_path, lora_paths, mmproj_path = resolve_config_launch_assets(
+        config,
         artifact,
         config_store=store,
         template_registry=ChatTemplateRegistry(workspace),
@@ -721,10 +721,18 @@ async def run_worker_from_cli(
     )
     if mmproj_path is not None and not artifact.mmproj_path:
         artifact = artifact.model_copy(update={"mmproj_path": str(mmproj_path)})
+    _lora_errors = validate_config_lora_binding(
+        config,
+        artifact,
+        adapter,
+        {rec.lora_id: rec for rec in LoraRegistry(workspace).list_loras()},
+    )
+    if _lora_errors:
+        raise ValueError(f"LoRA binding errors for config {config.config_id!r}: " + "; ".join(_lora_errors))
 
     result = await run_supervised_worker(
         workspace=workspace,
-        slot=slot,
+        config=config,
         artifact=artifact,
         adapter=adapter,
         binary_path=binary_path,

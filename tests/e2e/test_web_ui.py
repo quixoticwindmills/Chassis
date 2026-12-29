@@ -16,10 +16,12 @@ import uvicorn
 
 from chassis.core.config_store import ConfigStore
 from chassis.core.models import (
+    ApiRole,
+    RolesConfig,
     SamplerSettings,
-    SlotConfig,
-    SlotGpuBinding,
-    SlotPlacement,
+    RunConfig,
+    ConfigGpuBinding,
+    ConfigPlacement,
 )
 from chassis.core.workspace import Workspace
 from chassis.daemon.app import create_app
@@ -64,24 +66,24 @@ def test_web_spa_tabs_theme_cmdk_matrix_import_and_drift_banner(tmp_path: Path) 
             time.sleep(0.1)
         assert server.started, "Uvicorn test server did not start"
 
-        # Seed a slot and a simulated hardware drift report so SettingsPage renders the drift alert
+        # Seed a config and a simulated hardware drift report so SettingsPage renders the drift alert
         state = app.state.chassis
         artifacts = state.artifact_registry.scan()
         gpu0 = state.hardware.gpus[0]
         store = ConfigStore(ws)
-        store.save_slot(
-            SlotConfig(
-                slot_id="qwen3-coding",
+        store.save_config(
+            RunConfig(
+                config_id="qwen3-coding",
                 display_name="Qwen3 27B · Coding",
                 starred=True,
-                role_id="coding",
+                tags=["coding"],
                 reasoning_mode="high",
                 sampler=SamplerSettings(temperature=0.2, top_p=0.95),
                 artifact_id=artifacts[0].artifact_id,
                 engine_component="llama.cpp:baseline",
-                placement=SlotPlacement(
+                placement=ConfigPlacement(
                     gpus=[
-                        SlotGpuBinding(
+                        ConfigGpuBinding(
                             pool=gpu0.pool,
                             pci_bus_id=gpu0.pci_bus_id,
                             gpu_uuid=gpu0.gpu_uuid,
@@ -90,10 +92,11 @@ def test_web_spa_tabs_theme_cmdk_matrix_import_and_drift_banner(tmp_path: Path) 
                 ),
             )
         )
+        store.save_roles(RolesConfig(roles=[ApiRole(id="coding", label="Coding", config_id="qwen3-coding")]))
         state.boot_drift_report = HardwareDriftReport(
             drifted=True,
             driver_changed=("575.51.02", "595.112.07"),
-            affected_slots={"qwen3-coding": ["driver_version_changed:575.51.02->595.112.07"]},
+            affected_configs={"qwen3-coding": ["driver_version_changed:575.51.02->595.112.07"]},
         )
 
         page_errors: list[str] = []
@@ -113,7 +116,7 @@ def test_web_spa_tabs_theme_cmdk_matrix_import_and_drift_banner(tmp_path: Path) 
 
             assert page_errors == [], f"Uncaught page errors: {page_errors}"
 
-            # 2. Settings tab must render Hardware Drift banner cleanly (no affected_slots.join crash)
+            # 2. Settings tab must render Hardware Drift banner cleanly (no affected_configs.join crash)
             page.get_by_text("Hardware Drift Detected").wait_for(state="visible", timeout=5000)
             assert page.get_by_text("qwen3-coding").first.is_visible()
 

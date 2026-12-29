@@ -36,7 +36,7 @@ exception:
    decision or state-changing step: `CHASSIS_HOME` path, gitignore handling,
    `setup.sh`/`setup.ps1`, `chassis init`, `chassis engine install` (including
    `llama-swap`), `HF_TOKEN` setup, `chassis library roots add` / `download`
-   (including exact repo, file, quant, and size), `chassis slot create` (slot ID,
+   (including exact repo, file, quant, and size), `chassis config create` (config ID,
    `n_ctx`, `parallel`, GPU binding), `chassis role set`,
    `chassis security configure`, `chassis power verify` remediation, and service
    start. Present concrete options with a recommended default and trade-offs.
@@ -269,37 +269,37 @@ chassis library download <repo> --file <glob> --chassis-home <path> --json
 Then run `chassis library scan --chassis-home <path> --json` if needed to obtain
 the new `artifact_id`.
 
-## 7. Phase 4 — Initial Slot, VirtualAlias & RoleAlias Design
+## 7. Phase 4 — Initial Config & API Role Design
 
-Propose hardware-tailored slots (one per model/engine/GPU binding) and
-RoleAliases (`chatting`, `coder`, …). On multi-GPU rigs, confirm which GPU(s) to
+Propose hardware-tailored configs (one per model/engine/GPU binding, with user-defined `tags`) and
+API Roles (`chatting`, `coding`, …) in flat `config/roles.yaml`. On multi-GPU rigs, confirm which GPU(s) to
 bind (for example, preferring a headless GPU like `gpu1` over a display-attached
 `gpu0`) and pass `--gpu` (repeatable; accepts pool name `gpu1`, PCI Bus ID
 `0000:0a:00.0`, or GPU UUID):
 
 ```sh
 # Single-GPU default (binds first GPU)
-chassis slot create <slot_id> --artifact <artifact_id> --engine llama.cpp:baseline --n-ctx 8192 --parallel 1 --validate --chassis-home <path> --json
+chassis config create <config_id> --artifact <artifact_id> --engine llama.cpp:baseline --n-ctx 8192 --parallel 1 --validate --chassis-home <path> --json
 
 # Explicit GPU placement, KV cache quant, DFlash/speculative drafter, and engine overrides
-chassis slot create <slot_id> --artifact <artifact_id> --engine llama.cpp:llamAmpere --gpu gpu1 --n-ctx 131072 --parallel 1 --kv-quant sjkvarn4 --drafter /path/to/dflash.gguf --engine-override spec_type=draft-dflash --validate --chassis-home <path> --json
+chassis config create <config_id> --artifact <artifact_id> --engine llama.cpp:llamAmpere --gpu gpu1 --n-ctx 131072 --parallel 1 --kv-quant sjkvarn4 --drafter /path/to/dflash.gguf --engine-override spec_type=draft-dflash --validate --chassis-home <path> --json
 
-# Update runtime settings (n_ctx, kv_quant, drafter, overrides) on an existing slot without hand-editing YAML
-chassis slot configure <slot_id> --kv-quant q8_0:q4_0 --drafter /path/to/dflash.gguf --engine-override spec_type=draft-dflash --validate --chassis-home <path> --json
+# Update runtime settings (n_ctx, kv_quant, drafter, overrides, tags) on an existing config without hand-editing YAML
+chassis config configure <config_id> --kv-quant q8_0:q4_0 --drafter /path/to/dflash.gguf --engine-override spec_type=draft-dflash --validate --chassis-home <path> --json
 
-# Update GPU placement on an existing slot without hand-editing YAML
-chassis slot placement <slot_id> --gpu gpu1 --validate --chassis-home <path> --json
+# Update GPU placement on an existing config without hand-editing YAML
+chassis config placement <config_id> --gpu gpu1 --validate --chassis-home <path> --json
 ```
 
 `--validate` runs the `llama-swap -validate` gate on the compiled
-`llama-swap.yaml`. Next, confirm and bind a RoleAlias:
+`llama-swap.yaml`. Next, confirm and pin an API Role:
 
 ```sh
-chassis role set chatting <slot_id> --chassis-home <path> --json
+chassis role set chatting <config_id> --chassis-home <path> --json
 ```
 
-Repeat `slot create` / `role set` one step at a time for any additional slots
-and roles. Never hand-edit `slots.d/*.yaml` or `roles.yaml` when a CLI command
+Repeat `config create` / `role set` one step at a time for any additional configs
+and roles. Never hand-edit `configs.d/*.yaml` or `roles.yaml` when a CLI command
 exists.
 
 ## 8. Phase 5 — Security, Sandboxing & Networking
@@ -348,7 +348,7 @@ Run each step individually and report its result before proceeding:
 
 1. **Calibration smoke test (1–2 min):**
    ```sh
-   chassis bench quick --slot <slot_id> --calibrate --chassis-home <path> --json
+   chassis bench quick --config <config_id> --calibrate --chassis-home <path> --json
    ```
    In `--json` mode, worker stdout/stderr is redirected to `$CHASSIS_HOME/data/logs/`
    (reported as `log_path` in the JSON payload) so stdout stays strictly valid
@@ -422,9 +422,9 @@ Re-run the failed phase (all commands are idempotent) after fixing the cause:
 - **`HF_TOKEN` missing or gated repo 401/403:** Store it via
   `chassis secrets set HF_TOKEN --stdin` or `--from-file <path>` (never in a
   file inside the repo), and confirm with `chassis secrets status --json`.
-- **Multi-GPU slot bound to wrong GPU:** Use
-  `chassis slot placement <slot_id> --gpu <pool|pci_bus_id|gpu_uuid> --validate --chassis-home <path> --json`
-  instead of hand-editing `config/slots.d/<slot_id>.yaml`.
+- **Multi-GPU config bound to wrong GPU:** Use
+  `chassis config placement <config_id> --gpu <pool|pci_bus_id|gpu_uuid> --validate --chassis-home <path> --json`
+  instead of hand-editing `config/configs.d/<config_id>.yaml`.
 - **`bench quick --json` worker logs:** Worker output is written to the
   `log_path` reported in the JSON response (`$CHASSIS_HOME/data/logs/bench_*.log`)
   so stdout remains valid JSON. Inspect that file if a trial fails.
@@ -440,15 +440,15 @@ Re-run the failed phase (all commands are idempotent) after fixing the cause:
   or the distro AppArmor profile), then re-run Phase 5 with `--sandbox on`.
 - **Windows WDDM spillover:** display-attached GPUs lose VRAM headroom under
   WDDM; prefer headless GPUs (`--gpu gpu1`) or reduce `--n-ctx` / `--parallel`,
-  then re-run `chassis bench quick --slot <slot_id> --calibrate --chassis-home <path> --json`.
+  then re-run `chassis bench quick --config <config_id> --calibrate --chassis-home <path> --json`.
 - **`llama-swap -validate` failures:** re-run
-  `chassis slot create <slot_id> --artifact <artifact_id> --engine llama.cpp:baseline --validate --chassis-home <path> --json`
+  `chassis config create <config_id> --artifact <artifact_id> --engine llama.cpp:baseline --validate --chassis-home <path> --json`
   and fix the reported duplicate alias / missing `cmd` before
   `chassis router start --chassis-home <path> --json`.
 - **`recovery_journal.json`:** inspect `config/recovery_journal.json` under
   `CHASSIS_HOME` after a crash; daemon boot replays it (reaps
   `ephemeral_workers`, restores power limits and `auth.yaml`, resumes paused
-  slots, expires stale leases). Clear it only after confirming the daemon is
+  configs, expires stale leases). Clear it only after confirming the daemon is
   stopped.
 - **Stale daemon/router:** `chassis daemon stop --chassis-home <path> --json`
   and `chassis router stop --chassis-home <path> --json`, then resume from

@@ -11,7 +11,7 @@ from typing import Literal
 from pydantic import BaseModel, Field
 
 from chassis.core.config_store import atomic_write_json, read_json
-from chassis.core.models import ModelArtifact, SlotConfig, utc_now_iso
+from chassis.core.models import ModelArtifact, RunConfig, utc_now_iso
 from chassis.core.paths import safe_resolve_under, validate_safe_segment
 from chassis.core.workspace import Workspace
 from chassis.engines.base import EngineAdapter
@@ -137,31 +137,31 @@ def is_lora_compatible(
     return True, None
 
 
-def validate_slot_lora_binding(
-    slot: SlotConfig,
+def validate_config_lora_binding(
+    config: RunConfig,
     artifact: ModelArtifact,
     adapter: EngineAdapter,
     loras_by_id: dict[str, LoraRecord],
 ) -> list[str]:
-    """Validate all LoRAs bound to a slot (and its VirtualAliases) against engine capabilities."""
+    """Validate all LoRAs bound to a config against engine capabilities."""
     errors: list[str] = []
-    if not slot.runtime.loaded_loras:
+    if not config.runtime.loaded_loras:
         return errors
 
     if adapter.lora_capability == "none":
         return [f"Engine {adapter.family}:{adapter.variant} does not support LoRAs."]
 
     seen_lora_ids: set[str] = set()
-    seen_slot_indices: set[int] = set()
-    for loaded in slot.runtime.loaded_loras:
+    seen_config_indices: set[int] = set()
+    for loaded in config.runtime.loaded_loras:
         if loaded.lora_id in seen_lora_ids:
-            errors.append(f"Duplicate LoRA ID {loaded.lora_id!r} bound to slot {slot.slot_id!r}.")
+            errors.append(f"Duplicate LoRA ID {loaded.lora_id!r} bound to config {config.config_id!r}.")
         else:
             seen_lora_ids.add(loaded.lora_id)
-        if loaded.id in seen_slot_indices:
-            errors.append(f"Duplicate LoRA slot index {loaded.id} bound to slot {slot.slot_id!r}.")
+        if loaded.id in seen_config_indices:
+            errors.append(f"Duplicate LoRA config index {loaded.id} bound to config {config.config_id!r}.")
         else:
-            seen_slot_indices.add(loaded.id)
+            seen_config_indices.add(loaded.id)
         rec = loras_by_id.get(loaded.lora_id)
         if rec is None:
             errors.append(f"LoRA {loaded.lora_id!r} not found in registry.")
@@ -170,20 +170,11 @@ def validate_slot_lora_binding(
         if not ok:
             errors.append(f"LoRA {loaded.lora_id!r} incompatible: {reason}")
 
-    if adapter.lora_capability == "stateful_exclusive" and len(slot.runtime.loaded_loras) > 1:
+    if adapter.lora_capability == "stateful_exclusive" and len(config.runtime.loaded_loras) > 1:
         errors.append(
             f"Engine {adapter.family}:{adapter.variant} has lora_capability='stateful_exclusive' "
-            f"and supports at most 1 LoRA per slot (got {len(slot.runtime.loaded_loras)})."
+            f"and supports at most 1 LoRA per config (got {len(config.runtime.loaded_loras)})."
         )
-
-    # Enforce per-request LoRA VirtualAlias restriction for static_slot_only / stateful_exclusive engines
-    if adapter.lora_capability != "per_request":
-        for va in slot.virtual_aliases:
-            if "lora" in va.set_params or "lora_id" in va.set_params:
-                errors.append(
-                    f"VirtualAlias {va.alias_id!r} requests per-request LoRA switching, "
-                    f"but {adapter.family}:{adapter.variant} only supports {adapter.lora_capability}."
-                )
 
     return errors
 

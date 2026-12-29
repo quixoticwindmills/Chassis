@@ -19,10 +19,10 @@ from chassis.core.models import (
     HostMemoryInfo,
     KvQuant,
     ModelArtifact,
-    SlotConfig,
-    SlotGpuBinding,
-    SlotPlacement,
-    SlotRuntime,
+    RunConfig,
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
 )
 from chassis.core.workspace import Workspace
 
@@ -116,19 +116,19 @@ async def test_max_context_probe_wddm_spillover_and_capacity_writeback(tmp_path:
     hw = _hw()
     art = _sample_artifact()
 
-    slot = SlotConfig(
-        slot_id="qwen-probe",
+    slot = RunConfig(
+        config_id="qwen-probe",
         status="uncalibrated",
         artifact_id=art.artifact_id,
         engine_component="llama.cpp:llamAmpere",
-        placement=SlotPlacement(
-            gpus=[SlotGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid="GPU-0000")],
+        placement=ConfigPlacement(
+            gpus=[ConfigGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid="GPU-0000")],
             offload_strategy="vram_only",
             calibration_margin_pct=12,
         ),
-        runtime=SlotRuntime(n_ctx=8192, parallel=1, kv_quant=KvQuant(k="q8_0", v="q8_0")),
+        runtime=ConfigRuntime(n_ctx=8192, parallel=1, kv_quant=KvQuant(k="q8_0", v="q8_0")),
     )
-    store.save_slot(slot)
+    store.save_config(slot)
 
     seed = estimate_max_n_ctx(artifact=art, target_vram_mib=23552, kv_quant=slot.runtime.kv_quant)
 
@@ -153,7 +153,7 @@ async def test_max_context_probe_wddm_spillover_and_capacity_writeback(tmp_path:
         )
 
     res = await run_max_context_probe(
-        slot=slot,
+        config=slot,
         artifact=art,
         hw=hw,
         evaluator=_fake_eval,
@@ -165,7 +165,7 @@ async def test_max_context_probe_wddm_spillover_and_capacity_writeback(tmp_path:
     assert res.observed_peak_mib == {"gpu0": 20480}
     assert res.calibrated_capacities_mib == {"gpu0": 22938}
 
-    reloaded = store.load_slot("qwen-probe")
+    reloaded = store.load_config("qwen-probe")
     assert reloaded is not None
     assert reloaded.status == "ready"
     assert reloaded.placement.calibrated_capacities_mib == {"gpu0": 22938}

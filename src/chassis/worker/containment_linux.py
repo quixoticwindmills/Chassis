@@ -57,10 +57,10 @@ def has_user_systemd() -> bool:
         return False
 
 
-def _sanitize_unit_name(slot_id: str, port: int) -> str:
-    safe = _UNIT_SAFE_RE.sub("-", slot_id).strip("-") or "slot"
+def _sanitize_unit_name(config_id: str, port: int) -> str:
+    safe = _UNIT_SAFE_RE.sub("-", config_id).strip("-") or "config"
     suffix = uuid.uuid4().hex[:6]
-    return f"chassis-slot-{safe}-{port}-{suffix}"
+    return f"chassis-config-{safe}-{port}-{suffix}"
 
 
 @dataclass
@@ -178,7 +178,7 @@ def spawn_linux_contained(
     argv: list[str],
     *,
     env: dict[str, str],
-    slot_id: str,
+    config_id: str,
     port: int,
     cwd: str | Path | None = None,
     prefer_systemd: bool = True,
@@ -190,7 +190,7 @@ def spawn_linux_contained(
 
     use_systemd = prefer_systemd and has_user_systemd()
     if use_systemd:
-        unit_name = _sanitize_unit_name(slot_id, port)
+        unit_name = _sanitize_unit_name(config_id, port)
         # Pass the strict allowlisted worker env via a chmod-0600 file consumed & unlinked by
         # `_env_exec` so worker env values NEVER appear in `/proc/<pid>/cmdline`.
         target_dir = env_dir if env_dir is not None else Path(tempfile.gettempdir())

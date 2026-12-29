@@ -15,7 +15,7 @@ from typing import Any, Literal
 import httpx
 
 from chassis.core.config_store import ConfigStore
-from chassis.core.models import HardwareProfile, LeaseRecord, SlotConfig, utc_now_iso
+from chassis.core.models import HardwareProfile, LeaseRecord, RunConfig, utc_now_iso
 from chassis.core.proc import capture_process_identity
 from chassis.core.recovery import AUTH_NOT_EXISTED_SENTINEL, RecoveryJournalManager
 from chassis.core.secrets import SecretsStore, generate_api_key, hash_api_key
@@ -31,7 +31,7 @@ from chassis.library.templates import ChatTemplateRegistry
 from chassis.router.client import RouterClient
 from chassis.worker.supervisor import (
     WorkerSpecFile,
-    resolve_slot_launch_assets,
+    resolve_config_launch_assets,
     run_supervised_worker,
     spawn_ephemeral_worker,
 )
@@ -78,7 +78,7 @@ def _router_config_uses_auth_file(workspace: Workspace) -> bool:
 @dataclass
 class ActiveLeaseState:
     record: LeaseRecord
-    paused_slots: list[str] = field(default_factory=list)
+    paused_configs: list[str] = field(default_factory=list)
     auth_backup_path: Path | None = None
     scoped_router_key: str | None = None
     endpoint_url: str | None = None
@@ -98,9 +98,9 @@ def _parse_iso(ts: str) -> datetime:
     return datetime.fromisoformat(ts.replace("Z", "+00:00"))
 
 
-def _slot_pools(slot: SlotConfig) -> set[str]:
-    pools = {g.pool for g in slot.placement.gpus}
-    if slot.placement.offload_strategy != "vram_only" or "ram" in slot.placement.calibrated_capacities_mib:
+def _config_pools(config: RunConfig) -> set[str]:
+    pools = {g.pool for g in config.placement.gpus}
+    if config.placement.offload_strategy != "vram_only" or "ram" in config.placement.calibrated_capacities_mib:
         pools.add("ram")
     return pools
 
@@ -162,7 +162,7 @@ class LeaseManager:
             {
                 **st.record.model_dump(mode="json"),
                 "endpoint_url": st.endpoint_url,
-                "paused_slots": list(st.paused_slots),
+                "paused_configs": list(st.paused_configs),
             }
             for st in self._leases.values()
         ]
@@ -170,15 +170,15 @@ class LeaseManager:
     def get_lease(self, lease_id: str) -> ActiveLeaseState | None:
         return self._leases.get(lease_id)
 
-    def _find_conflicting_slots(self, target_pools: set[str], exclude_slot_id: str | None = None) -> list[str]:
+    def _find_conflicting_configs(self, target_pools: set[str], exclude_config_id: str | None = None) -> list[str]:
         conflicting: list[str] = []
-        for slot in self.config_store.list_slots():
-            if not slot.enabled or slot.status == "disabled":
+        for config in self.config_store.list_configs():
+            if not config.enabled or config.status == "disabled":
                 continue
-            if exclude_slot_id and slot.slot_id == exclude_slot_id:
+            if exclude_config_id and config.config_id == exclude_config_id:
                 continue
-            if _slot_pools(slot) & target_pools:
-                conflicting.append(slot.slot_id)
+            if _config_pools(config) & target_pools:
+                conflicting.append(config.config_id)
         return sorted(conflicting)
 
     async def acquire(
@@ -186,7 +186,7 @@ class LeaseManager:
         *,
         mode: Literal["router_exclusive", "ephemeral_worker"],
         owner: str,
-        target_slot_id: str,
+        target_config_id: str,
         ttl_seconds: int = 300,
         restrict_router_auth: bool = False,
         power_limits_w: dict[str, int] | None = None,
@@ -195,11 +195,11 @@ class LeaseManager:
     ) -> dict[str, Any]:
         """Acquire an exclusive evaluation lease with full recovery_journal protection."""
         async with self._lock:
-            slot = self.config_store.load_slot(target_slot_id)
-            if slot is None:
-                raise KeyError(f"Slot {target_slot_id!r} not found")
+            config = self.config_store.load_config(target_config_id)
+            if config is None:
+                raise KeyError(f"Config {target_config_id!r} not found")
 
-            target_pools = _slot_pools(slot)
+            target_pools = _config_pools(config)
             # Check for pool conflict against existing leases
             for existing in self._leases.values():
                 if restrict_router_auth and existing.record.scoped_auth_active:
@@ -222,7 +222,7 @@ class LeaseManager:
                     lease_id=lease_id,
                     mode=mode,
                     owner=owner,
-                    target_slot_id=target_slot_id,
+                    target_config_id=target_config_id,
                     target_pools=sorted(target_pools),
                     created_at=utc_now_iso(),
                     expires_at=expires_at,
@@ -231,18 +231,18 @@ class LeaseManager:
             )
 
             try:
-                # 1. Pause & unload conflicting slots (journaled BEFORE mutating router; fail loudly on pause error)
-                exclude = target_slot_id if mode == "router_exclusive" else None
-                to_pause = self._find_conflicting_slots(target_pools, exclude_slot_id=exclude)
+                # 1. Pause & unload conflicting configs (journaled BEFORE mutating router; fail loudly on pause error)
+                exclude = target_config_id if mode == "router_exclusive" else None
+                to_pause = self._find_conflicting_configs(target_pools, exclude_config_id=exclude)
                 if to_pause:
-                    self.recovery.record_paused_slots(to_pause)
+                    self.recovery.record_paused_configs(to_pause)
                     paused_ok: list[str] = []
                     for sid in to_pause:
-                        await self.router_client.pause_slot(sid)
+                        await self.router_client.pause_config(sid)
                         paused_ok.append(sid)
-                        state.paused_slots = list(paused_ok)
+                        state.paused_configs = list(paused_ok)
                         with contextlib.suppress(Exception):
-                            await self.router_client.unload_slot(sid)
+                            await self.router_client.unload_config(sid)
 
                 # 2. Optional rig power cap lock (journaled with live pre-mutation baseline)
                 if power_limits_w and self.power_controller is not None and self.power_controller.enabled:
@@ -269,9 +269,9 @@ class LeaseManager:
                 lease_warnings: list[str] = []
                 if mode == "router_exclusive":
                     state.endpoint_url = self.router_client.base_url
-                    if slot.scheduling.ttl_seconds > 0 and slot.scheduling.ttl_seconds < ttl_seconds:
+                    if config.scheduling.ttl_seconds > 0 and config.scheduling.ttl_seconds < ttl_seconds:
                         lease_warnings.append(
-                            f"Slot {target_slot_id!r} has ttl_seconds={slot.scheduling.ttl_seconds}s < lease ttl={ttl_seconds}s; "
+                            f"Config {target_config_id!r} has ttl_seconds={config.scheduling.ttl_seconds}s < lease ttl={ttl_seconds}s; "
                             "activate Eval Mode (disable_ttl_eviction=true) to guarantee no idle eviction during long grading pauses."
                         )
                     if restrict_router_auth:
@@ -314,19 +314,19 @@ class LeaseManager:
 
                 else:
                     # `ephemeral_worker`: spawn private isolated worker on ephemeral loopback port
-                    artifact = self.artifact_registry.get_artifact(slot.artifact_id)
+                    artifact = self.artifact_registry.get_artifact(config.artifact_id)
                     if artifact is None:
-                        raise FileNotFoundError(f"Artifact {slot.artifact_id!r} not found for slot {target_slot_id!r}")
-                    adapter = self.registry.get(slot.engine_component)
+                        raise FileNotFoundError(f"Artifact {config.artifact_id!r} not found for config {target_config_id!r}")
+                    adapter = self.registry.get(config.engine_component)
                     if binary_path_override is not None:
                         bin_path = binary_path_override
                     else:
                         lock = self.config_store.load_upstream_lock()
-                        bin_path = self.workspace.resolve_component_binary(lock, slot.engine_component)
+                        bin_path = self.workspace.resolve_component_binary(lock, config.engine_component)
 
                     port = _free_port()
-                    template_path, lora_paths, mmproj_path = resolve_slot_launch_assets(
-                        slot,
+                    template_path, lora_paths, mmproj_path = resolve_config_launch_assets(
+                        config,
                         artifact,
                         config_store=self.config_store,
                         template_registry=ChatTemplateRegistry(self.workspace),
@@ -348,7 +348,7 @@ class LeaseManager:
                     if self.nvml_backend is None:
                         # Production path: spawn isolated `chassis _worker --spec-file` subprocess
                         spec = WorkerSpecFile(
-                            slot=slot,
+                            config=config,
                             artifact=artifact,
                             binary_path=str(bin_path),
                             template_path=str(template_path) if template_path else None,
@@ -392,7 +392,7 @@ class LeaseManager:
                         worker_task = asyncio.create_task(
                             run_supervised_worker(
                                 workspace=self.workspace,
-                                slot=slot,
+                                config=config,
                                 artifact=artifact,
                                 adapter=adapter,
                                 binary_path=bin_path,
@@ -433,9 +433,9 @@ class LeaseManager:
                     target=lease_id,
                     details={
                         "mode": mode,
-                        "slot_id": target_slot_id,
+                        "config_id": target_config_id,
                         "pools": state.record.target_pools,
-                        "paused_slots": state.paused_slots,
+                        "paused_configs": state.paused_configs,
                         "scoped_auth": state.record.scoped_auth_active,
                     },
                 )
@@ -446,7 +446,7 @@ class LeaseManager:
             return {
                 **state.record.model_dump(mode="json"),
                 "endpoint_url": state.endpoint_url,
-                "paused_slots": list(state.paused_slots),
+                "paused_configs": list(state.paused_configs),
                 "scoped_router_api_key": state.scoped_router_key,
                 "warnings": lease_warnings,
             }
@@ -482,20 +482,20 @@ class LeaseManager:
             except Exception:
                 pass
 
-        # Resume paused slots BEFORE restoring auth.yaml: RouterClient prefers
+        # Resume paused configs BEFORE restoring auth.yaml: RouterClient prefers
         # CHASSIS_ROUTER_ADMIN_TOKEN, which is only valid in the lease-restricted
-        # auth.yaml. Restoring first would make resume_slot() fail 401 and leave
-        # paused_slots dirty in the journal.
-        if state.paused_slots:
+        # auth.yaml. Restoring first would make resume_config() fail 401 and leave
+        # paused_configs dirty in the journal.
+        if state.paused_configs:
             resumed_ok: list[str] = []
-            for sid in state.paused_slots:
+            for sid in state.paused_configs:
                 try:
-                    await self.router_client.resume_slot(sid)
+                    await self.router_client.resume_config(sid)
                     resumed_ok.append(sid)
                 except Exception:
                     pass
             if resumed_ok:
-                self.recovery.clear_paused_slots(resumed_ok)
+                self.recovery.clear_paused_configs(resumed_ok)
 
         if state.auth_backup_path is not None:
             if self.secrets.restore_auth_yaml(state.auth_backup_path):
@@ -529,7 +529,7 @@ class LeaseManager:
                 actor=state.record.owner,
                 action=f"lease_{reason}",
                 target=lease_id,
-                details={"mode": state.record.mode, "slot_id": state.record.target_slot_id},
+                details={"mode": state.record.mode, "config_id": state.record.target_config_id},
             )
             return True
 

@@ -15,15 +15,15 @@ import type {
   ModelArtifact,
   ModelFamily,
   SettingsConfig,
-  SlotConfig,
+  RunConfig,
 } from "../types/chassis";
-import { findRole, fmtCtx, fmtGiB } from "../utils/format";
+import { fmtCtx, fmtGiB } from "../utils/format";
 
 interface BenchmarksPageProps {
   rows: MatrixRow[];
   communityRows: MatrixRow[];
   families: ModelFamily[];
-  slots: SlotConfig[];
+  configs: RunConfig[];
   settings: SettingsConfig;
   engineFilter: string;
   familyFilter: string;
@@ -31,7 +31,7 @@ interface BenchmarksPageProps {
   onFamilyFilterChange: (val: string) => void;
   onImportCommunityRows: (rows: MatrixRow[]) => void;
   onOpenFamily: (familyId: string) => void;
-  onApplyRecipeAsSlot: (recipe: ChassisRecipe, matchedArtifact: ModelArtifact, family?: ModelFamily) => Promise<void>;
+  onApplyRecipeAsConfig: (recipe: ChassisRecipe, matchedArtifact: ModelArtifact, family?: ModelFamily) => Promise<void>;
   onRefreshAll: () => Promise<void>;
   onToast: (msg: string) => void;
 }
@@ -42,27 +42,26 @@ export function BenchmarksPage({
   rows,
   communityRows,
   families,
-  slots,
-  settings,
+  configs,
   engineFilter,
   familyFilter,
   onEngineFilterChange,
   onFamilyFilterChange,
   onImportCommunityRows,
   onOpenFamily,
-  onApplyRecipeAsSlot,
+  onApplyRecipeAsConfig,
   onRefreshAll,
   onToast,
 }: BenchmarksPageProps) {
   const [viewMode, setViewMode] = useState<"focused" | "spreadsheet">("focused");
-  const [roleFilter, setRoleFilter] = useState<string>("all");
+  const [tagFilter, setTagFilter] = useState<string>("all");
   const [showCommunity, setShowCommunity] = useState<boolean>(true);
   const [search, setSearch] = useState<string>("");
   const [sorting, setSorting] = useState<SortingState>([{ id: "decode_tps", desc: true }]);
   const [detailRow, setDetailRow] = useState<MatrixRow | null>(null);
   const [applyingRecipe, setApplyingRecipe] = useState(false);
   const [sweepModalOpen, setSweepModalOpen] = useState(false);
-  const [sweepSlotId, setSweepSlotId] = useState<string>(slots[0]?.slot_id ?? "");
+  const [sweepConfigId, setSweepConfigId] = useState<string>(configs[0]?.config_id ?? "");
   const [sweepMode, setSweepMode] = useState<"target_ctx" | "speed_floor" | "probe">("target_ctx");
   const [sweepSpeedFloorTps, setSweepSpeedFloorTps] = useState<string>("25");
   const [sweepProfile, setSweepProfile] = useState<string>("quick");
@@ -70,7 +69,7 @@ export function BenchmarksPage({
   const [importText, setImportText] = useState("");
   const [importFmt, setImportFmt] = useState<"csv" | "tsv" | "jsonl">("csv");
   const [activeRuns, setActiveRuns] = useState<
-    { run_id: string; status: string; profile_name: string; slot_id: string | null }[]
+    { run_id: string; status: string; profile_name: string; config_id: string | null }[]
   >([]);
   const [pollTrigger, setPollTrigger] = useState(0);
 
@@ -110,12 +109,10 @@ export function BenchmarksPage({
     return [...localTagged, ...commTagged];
   }, [rows, communityRows, showCommunity]);
 
-  const roleForRow = (r: MatrixRow) => {
-    const slotMatch = slots.find(
-      (s) => s.engine_component === String(r.engine ?? "") && s.role_id,
-    );
-    return findRole(settings.role_definitions, slotMatch?.role_id ?? null);
-  };
+  const configForRow = (r: MatrixRow) =>
+    configs.find((c) => r.artifact_sha256 && c.artifact_id === `sha256:${r.artifact_sha256}`) ??
+    configs.find((c) => c.engine_component === String(r.engine ?? "") && c.display_name === String(r.model ?? ""));
+  const allTags = [...new Set(configs.flatMap((c) => c.tags ?? []))].sort();
 
   const uniqueEngines = useMemo(
     () => Array.from(new Set(combined.map((r) => String(r.engine ?? "")).filter(Boolean))).sort(),
@@ -143,14 +140,14 @@ export function BenchmarksPage({
       ) {
         return false;
       }
-      if (roleFilter !== "all" && roleForRow(r).id !== roleFilter) return false;
+      if (tagFilter !== "all" && !(configForRow(r)?.tags ?? []).includes(tagFilter)) return false;
       if (search.trim()) {
         const hay = `${r.model ?? ""} ${r.quant ?? ""} ${r.engine ?? ""} ${r.gpu ?? ""} ${r.kv_quant ?? ""}`.toLowerCase();
         if (!hay.includes(search.trim().toLowerCase())) return false;
       }
       return true;
     });
-  }, [combined, engineFilter, familyFilter, roleFilter, search, slots, settings.role_definitions]);
+  }, [combined, engineFilter, familyFilter, tagFilter, search, configs]);
 
   const columns = useMemo(
     () => [
@@ -213,7 +210,7 @@ export function BenchmarksPage({
   );
 
   const hasActiveFilters =
-    engineFilter !== "all" || familyFilter !== "all" || roleFilter !== "all" || Boolean(search.trim());
+    engineFilter !== "all" || familyFilter !== "all" || tagFilter !== "all" || Boolean(search.trim());
 
   const handleCopyTsv = async () => {
     try {
@@ -226,9 +223,9 @@ export function BenchmarksPage({
   };
 
   const handleStartSweep = async () => {
-    const target = sweepSlotId || slots[0]?.slot_id;
+    const target = sweepConfigId || configs[0]?.config_id;
     if (!target) {
-      onToast("Create a Launch Config first before running a benchmark sweep.");
+      onToast("Create a Config first before running a benchmark sweep.");
       return;
     }
     try {
@@ -244,7 +241,7 @@ export function BenchmarksPage({
       );
       setSweepModalOpen(false);
       setActiveRuns((prev) => [
-        { run_id: res.run_id, status: res.status, profile_name: sweepProfile, slot_id: target },
+        { run_id: res.run_id, status: res.status, profile_name: sweepProfile, config_id: target },
         ...prev.filter((r) => r.run_id !== res.run_id),
       ]);
       setPollTrigger((n) => n + 1);
@@ -285,7 +282,7 @@ export function BenchmarksPage({
                 </span>
                 <span className="font-mono">{run.run_id}</span>
                 <span className="text-[var(--ch-muted)]">
-                  {run.slot_id ?? "slot"} · {run.profile_name}
+                  {run.config_id ?? "config"} · {run.profile_name}
                 </span>
               </div>
               <button
@@ -361,7 +358,7 @@ export function BenchmarksPage({
           <button
             type="button"
             onClick={() => {
-              setSweepSlotId(slots[0]?.slot_id ?? "");
+              setSweepConfigId(configs[0]?.config_id ?? "");
               setSweepModalOpen(true);
             }}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium ch-btn-primary"
@@ -409,7 +406,7 @@ export function BenchmarksPage({
         </div>
       )}
 
-      {/* Clean Easy Filter Bar (Engine, Model Family, Role/Type, Search, Community) */}
+      {/* Clean Easy Filter Bar (Engine, Model Family, Tag, Search, Community) */}
       <div className="ch-card rounded-xl p-3 flex flex-wrap items-center gap-2.5 text-xs">
         <select
           aria-label="Filter by Model Family"
@@ -440,15 +437,15 @@ export function BenchmarksPage({
         </select>
 
         <select
-          aria-label="Filter by Role"
-          value={roleFilter}
-          onChange={(e) => setRoleFilter(e.target.value)}
+          aria-label="Filter by Tag"
+          value={tagFilter}
+          onChange={(e) => setTagFilter(e.target.value)}
           className="px-2.5 py-1.5 rounded-lg ch-btn"
         >
-          <option value="all">All Roles</option>
-          {settings.role_definitions.map((r) => (
-            <option key={r.id} value={r.id}>
-              {r.label}
+          <option value="all">All Tags</option>
+          {allTags.map((tag) => (
+            <option key={tag} value={tag}>
+              {tag}
             </option>
           ))}
         </select>
@@ -479,7 +476,7 @@ export function BenchmarksPage({
             onClick={() => {
               onEngineFilterChange("all");
               onFamilyFilterChange("all");
-              setRoleFilter("all");
+              setTagFilter("all");
               setSearch("");
             }}
             className="underline ml-auto"
@@ -495,7 +492,7 @@ export function BenchmarksPage({
         <div className="ch-card rounded-xl p-10 text-center space-y-2">
           <div className="text-sm font-semibold">No Benchmark Runs Match</div>
           <p className="text-xs text-[var(--ch-muted)]">
-            Run a pause-isolated quick sweep on any Launch Config or import a community CSV/TSV
+            Run a pause-isolated quick sweep on any Config or import a community CSV/TSV
             sheet to compare side by side.
           </p>
         </div>
@@ -518,7 +515,8 @@ export function BenchmarksPage({
               </thead>
               <tbody>
                 {sortedRows.map((r, idx) => {
-                  const role = roleForRow(r);
+                  const matchedConfig = configForRow(r);
+                  const role = { color: "#60a5fa", label: matchedConfig?.display_name || "Config" };
                   const dec = Number(r.decode_tps ?? 0);
                   const pre = Number(r.prefill_tps ?? 0);
                   const decW = Math.round((dec / maxDecode) * 100);
@@ -759,7 +757,7 @@ export function BenchmarksPage({
                             setApplyingRecipe(true);
                             try {
                               const recipe = await api.buildRecipeFromRow(detailRow);
-                              await onApplyRecipeAsSlot(recipe, matchedVariant, fam);
+                              await onApplyRecipeAsConfig(recipe, matchedVariant, fam);
                               setDetailRow(null);
                             } catch (err) {
                               onToast(
@@ -771,7 +769,7 @@ export function BenchmarksPage({
                           }}
                           className="px-3 py-1.5 rounded-lg ch-btn-primary font-medium"
                         >
-                          {applyingRecipe ? "Applying..." : "Apply as Slot"}
+                          {applyingRecipe ? "Applying..." : "Apply as Config"}
                         </button>
                       )}
                       <button
@@ -817,15 +815,15 @@ export function BenchmarksPage({
               </button>
             </div>
             <label className="block space-y-1">
-              <span className="text-[var(--ch-muted)]">Launch Config (Slot)</span>
+              <span className="text-[var(--ch-muted)]">Config</span>
               <select
-                value={sweepSlotId}
-                onChange={(e) => setSweepSlotId(e.target.value)}
+                value={sweepConfigId}
+                onChange={(e) => setSweepConfigId(e.target.value)}
                 className="w-full px-2.5 py-1.5 rounded-lg ch-btn"
               >
-                {slots.map((s) => (
-                  <option key={s.slot_id} value={s.slot_id}>
-                    {s.display_name || s.slot_id}
+                {configs.map((s) => (
+                  <option key={s.config_id} value={s.config_id}>
+                    {s.display_name || s.config_id}
                   </option>
                 ))}
               </select>

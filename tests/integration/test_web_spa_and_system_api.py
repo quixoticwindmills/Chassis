@@ -8,12 +8,12 @@ from fastapi.testclient import TestClient
 
 from chassis.core.models import (
     PowerProfile,
-    RoleDefinition,
+    ApiRole,
     SamplerSettings,
     SettingsConfig,
-    SlotConfig,
-    SlotGpuBinding,
-    SlotPlacement,
+    RunConfig,
+    ConfigGpuBinding,
+    ConfigPlacement,
 )
 from chassis.core.workspace import Workspace
 from chassis.daemon.app import create_app
@@ -57,7 +57,7 @@ def test_spa_static_serving_and_m9_system_apis(tmp_path: Path) -> None:
         s_resp = client.get("/api/v1/settings")
         assert s_resp.status_code == 200
         s_data = SettingsConfig.model_validate(s_resp.json())
-        assert len(s_data.role_definitions) >= 4
+        assert s_data.schema_version == 1
         s_data.ui_theme = "catppuccin"
         s_data.temp_warn_c = 68
         s_data.temp_crit_c = 82
@@ -66,9 +66,6 @@ def test_spa_static_serving_and_m9_system_apis(tmp_path: Path) -> None:
             PowerProfile(id="quiet", label="Quiet", limits_w={"0000:09:00.0": 240}),
             PowerProfile(id="max", label="Max Perf", limits_w={"0000:09:00.0": 350}),
         ]
-        s_data.role_definitions.append(
-            RoleDefinition(id="research", label="Research", color="#38bdf8", api_exposed=False)
-        )
         put_s = client.put("/api/v1/settings", json=s_data.model_dump(mode="json"))
         assert put_s.status_code == 200
         assert put_s.json()["ui_theme"] == "catppuccin"
@@ -103,21 +100,21 @@ def test_spa_static_serving_and_m9_system_apis(tmp_path: Path) -> None:
         assert assign_resp.json()["families"][0]["hf_repo"] == "Qwen/Qwen3-27B"
         assert ws.model_families_json.exists()
 
-        # 5. Slot CRUD preserves new UI run/sampler fields
+        # 5. Config CRUD preserves new UI run/sampler fields
         hw = client.get("/api/v1/hardware").json()
         gpu0 = hw["gpus"][0]
-        slot = SlotConfig(
-            slot_id="qwen3-27b-coding",
+        config = RunConfig(
+            config_id="qwen3-27b-coding",
             display_name="Qwen3 27B · Coding",
             starred=True,
-            role_id="coding",
+            tags=["coding"],
             reasoning_mode="high",
             sampler=SamplerSettings(temperature=0.2, top_p=0.95, top_k=40, min_p=0.05),
             artifact_id=art_id,
             engine_component="llama.cpp:baseline",
-            placement=SlotPlacement(
+            placement=ConfigPlacement(
                 gpus=[
-                    SlotGpuBinding(
+                    ConfigGpuBinding(
                         pool=gpu0["pool"],
                         pci_bus_id=gpu0["pci_bus_id"],
                         gpu_uuid=gpu0["gpu_uuid"],
@@ -125,7 +122,7 @@ def test_spa_static_serving_and_m9_system_apis(tmp_path: Path) -> None:
                 ]
             ),
         )
-        c_slot = client.post("/api/v1/slots", json=slot.model_dump(mode="json"))
+        c_slot = client.post("/api/v1/configs", json=config.model_dump(mode="json"))
         assert c_slot.status_code == 201
         assert c_slot.json()["sampler"]["temperature"] == 0.2
         assert c_slot.json()["reasoning_mode"] == "high"
@@ -178,9 +175,9 @@ def test_adapters_wire_sampler_reasoning_mmproj_and_compiler_filters_non_api_rol
         HardwareProfile,
         HostMemoryInfo,
         ModelArtifact,
-        RigMode,
+        ApiRole,
         RolesConfig,
-        SlotRuntime,
+        ConfigRuntime,
     )
     from chassis.engines.registry import build_registry
     from chassis.router.compiler import compile_llama_swap_config
@@ -226,8 +223,8 @@ def test_adapters_wire_sampler_reasoning_mmproj_and_compiler_filters_non_api_rol
         sha256="1234",
         mmproj_path=str(mmproj_file),
     )
-    slot = SlotConfig(
-        slot_id="qwen3-coding",
+    config = RunConfig(
+        config_id="qwen3-coding",
         status="ready",
         artifact_id=artifact.artifact_id,
         engine_component="llama.cpp:baseline",
@@ -240,16 +237,16 @@ def test_adapters_wire_sampler_reasoning_mmproj_and_compiler_filters_non_api_rol
             repeat_penalty=1.05,
             seed=42,
         ),
-        placement=SlotPlacement(
-            gpus=[SlotGpuBinding(pool="gpu0", pci_bus_id="0000:01:00.0", gpu_uuid="GPU-aaa")],
+        placement=ConfigPlacement(
+            gpus=[ConfigGpuBinding(pool="gpu0", pci_bus_id="0000:01:00.0", gpu_uuid="GPU-aaa")],
             calibrated_capacities_mib={"gpu0": 16000},
         ),
-        runtime=SlotRuntime(n_ctx=32768, enable_vision=True),
+        runtime=ConfigRuntime(n_ctx=32768, enable_vision=True),
     )
 
     # 1. llama.cpp emits sampler, reasoning effort, and --mmproj + ro_bind
     l_spec = registry.get("llama.cpp:baseline").build_launch_spec(
-        slot, artifact, bin_file, 18080, hw, tmp_path / "s1", None, {}
+        config, artifact, bin_file, 18080, hw, tmp_path / "s1", None, {}
     )
     assert "--temp" in l_spec.argv and "0.25" in l_spec.argv
     assert "--top-k" in l_spec.argv and "40" in l_spec.argv
@@ -259,10 +256,10 @@ def test_adapters_wire_sampler_reasoning_mmproj_and_compiler_filters_non_api_rol
     assert str(mmproj_file.resolve()) in l_spec.ro_bind_paths
 
     # Disabling vision omits --mmproj & omits mmproj from ro_bind_paths; reasoning=off emits --reasoning-budget 0
-    slot_no_vis = slot.model_copy(
+    slot_no_vis = config.model_copy(
         update={
             "reasoning_mode": "off",
-            "runtime": slot.runtime.model_copy(update={"enable_vision": False}),
+            "runtime": config.runtime.model_copy(update={"enable_vision": False}),
         }
     )
     l_spec2 = registry.get("llama.cpp:baseline").build_launch_spec(
@@ -274,7 +271,7 @@ def test_adapters_wire_sampler_reasoning_mmproj_and_compiler_filters_non_api_rol
 
     # 2. Strata JSON config includes sampling, reasoning, and mmproj
     st_spec = registry.get("strata:baseline").build_launch_spec(
-        slot, artifact, bin_file, 18080, hw, tmp_path / "s3", None, {}
+        config, artifact, bin_file, 18080, hw, tmp_path / "s3", None, {}
     )
     st_cfg = json.loads(st_spec.synthesized_files["engine_config.json"])
     assert st_cfg["models"][0]["sampling"]["temperature"] == 0.25
@@ -283,7 +280,7 @@ def test_adapters_wire_sampler_reasoning_mmproj_and_compiler_filters_non_api_rol
 
     # 3. NInfer TOML includes [sampling], reasoning_effort, mmproj_path, and ro_bind
     ni_spec = registry.get("ninfer:official").build_launch_spec(
-        slot, artifact, bin_file, 18080, hw, tmp_path / "s4", None, {}
+        config, artifact, bin_file, 18080, hw, tmp_path / "s4", None, {}
     )
     ni_toml = ni_spec.synthesized_files["engine_config.toml"]
     assert "[sampling]" in ni_toml
@@ -299,40 +296,28 @@ def test_adapters_wire_sampler_reasoning_mmproj_and_compiler_filters_non_api_rol
     (tabby_venv / "src").mkdir(parents=True, exist_ok=True)
     (tabby_venv / "src" / "main.py").write_text("print('ok')\n", encoding="utf-8")
     ex_spec = registry.get("exllamav3:tabbyapi").build_launch_spec(
-        slot, artifact, tabby_py, 18080, hw, tmp_path / "s5", None, {}
+        config, artifact, tabby_py, 18080, hw, tmp_path / "s5", None, {}
     )
     ex_cfg = yaml.safe_load(ex_spec.synthesized_files["config.yml"])
     assert ex_cfg["sampling"]["temperature"] == 0.25
     assert ex_cfg["model"]["reasoning_effort"] == "high"
     assert ex_cfg["model"]["mmproj_path"] == str(mmproj_file.resolve())
 
-    # 5. Router compiler skips roles with api_exposed=False while keeping api_exposed=True
-    settings = SettingsConfig(
-        role_definitions=[
-            RoleDefinition(id="coding", label="Coding", api_exposed=True),
-            RoleDefinition(id="experimental", label="Experimental", api_exposed=False),
-        ]
-    )
-    roles = RolesConfig(
-        active_mode="daily_driver",
-        modes={
-            "daily_driver": RigMode(
-                label="Daily",
-                roles={"coding": "qwen3-coding", "experimental": "qwen3-coding"},
-            )
-        },
-    )
+    # 5. Router compiler pins only flat API Roles with a config_id (unpinned roles emit no pin)
+    roles = RolesConfig(roles=[
+        ApiRole(id="coding", label="Coding", config_id="qwen3-coding"),
+        ApiRole(id="experimental", label="Experimental", config_id=None),
+    ])
     compiled = compile_llama_swap_config(
-        workspace=ws, hw=hw, slots=[slot], roles=roles, settings=settings
+        workspace=ws, hw=hw, configs=[config], roles=roles, settings=SettingsConfig()
     )
-    pins = compiled.config["profiles"]["daily_driver"]["pins"]
+    pins = compiled.config["profiles"]["default"]["pins"]
     assert pins == {"coding": "qwen3-coding"}
     assert "experimental" not in pins
 
 
 def test_put_preservation_matrix_ui_normalization_and_adapter_formats(tmp_path: Path) -> None:
     """Regression tests for PUT field preservation, MatrixRow snake_case normalization, and AdapterMeta formats."""
-    from chassis.core.models import VirtualAlias
 
     ws = Workspace(tmp_path / "ws")
     ws.ensure_layout()
@@ -360,35 +345,31 @@ def test_put_preservation_matrix_ui_normalization_and_adapter_formats(tmp_path: 
         assert s_saved["ui_theme"] == "nord"
         assert s_saved["selected_engines"] == ["llama.cpp:llamAmpere", "strata:basalt-ampere"]
 
-        # 2. PUT /api/v1/slots/{id} without `virtual_aliases` preserves existing `virtual_aliases`
+        # 2. PUT /api/v1/configs/{id} preserves tags when omitted from the payload
         art_id = client.post("/api/v1/artifacts/scan").json()["artifacts"][0]["artifact_id"]
         gpu0 = client.get("/api/v1/hardware").json()["gpus"][0]
-        slot = SlotConfig(
-            slot_id="qwen3-va-test",
+        config = RunConfig(
+            config_id="qwen3-va-test",
             artifact_id=art_id,
             engine_component="llama.cpp:baseline",
-            placement=SlotPlacement(
+            placement=ConfigPlacement(
                 gpus=[
-                    SlotGpuBinding(
+                    ConfigGpuBinding(
                         pool=gpu0["pool"],
                         pci_bus_id=gpu0["pci_bus_id"],
                         gpu_uuid=gpu0["gpu_uuid"],
                     )
                 ]
             ),
-            virtual_aliases=[
-                VirtualAlias(alias_id="qwen3:thinking", set_params={"chat_template_kwargs": {"enable_thinking": True}})
-            ],
+            tags=["thinking"],
         )
-        assert client.post("/api/v1/slots", json=slot.model_dump(mode="json")).status_code == 201
+        assert client.post("/api/v1/configs", json=config.model_dump(mode="json")).status_code == 201
 
-        slot_payload = slot.model_dump(mode="json")
-        slot_payload.pop("virtual_aliases")
+        slot_payload = config.model_dump(mode="json")
         slot_payload["starred"] = True
-        updated = client.put("/api/v1/slots/qwen3-va-test", json=slot_payload).json()
+        updated = client.put("/api/v1/configs/qwen3-va-test", json=slot_payload).json()
         assert updated["starred"] is True
-        assert len(updated["virtual_aliases"]) == 1
-        assert updated["virtual_aliases"][0]["alias_id"] == "qwen3:thinking"
+        assert updated["tags"] == ["thinking"]
 
         # 3. POST /api/v1/matrix/import returns UI snake_case fields alongside spreadsheet columns
         csv_body = (
@@ -418,9 +399,9 @@ def test_put_preservation_matrix_ui_normalization_and_adapter_formats(tmp_path: 
         assert "basalt" in adapters["strata:basalt-ampere"]["supported_formats"]
         assert "exl3" in adapters["exllamav3:tabbyapi"]["supported_formats"]
 
-        # 5. POST /api/v1/slots/{slot_id}/recalibrate rejects missing binary with 409 (no orphan run),
+        # 5. POST /api/v1/configs/{config_id}/recalibrate rejects missing binary with 409 (no orphan run),
         #    then queues a calibration run and clears drift_reasons once the engine binary is pinned.
-        recal_missing = client.post("/api/v1/slots/qwen3-va-test/recalibrate")
+        recal_missing = client.post("/api/v1/configs/qwen3-va-test/recalibrate")
         assert recal_missing.status_code == 409
         assert client.get("/api/v1/benchmarks/runs").json() == []
 
@@ -439,12 +420,12 @@ def test_put_preservation_matrix_ui_normalization_and_adapter_formats(tmp_path: 
         )
         cstore.save_upstream_lock(ulock)
 
-        recal = client.post("/api/v1/slots/qwen3-va-test/recalibrate")
+        recal = client.post("/api/v1/configs/qwen3-va-test/recalibrate")
         assert recal.status_code == 202
         recal_data = recal.json()
-        assert recal_data["slot_id"] == "qwen3-va-test"
+        assert recal_data["config_id"] == "qwen3-va-test"
         assert recal_data["status"] == "queued"
         assert recal_data["run_id"]
-        slot_after = client.get("/api/v1/slots/qwen3-va-test").json()
+        slot_after = client.get("/api/v1/configs/qwen3-va-test").json()
         assert slot_after["status"] == "uncalibrated"
         assert slot_after["drift_reasons"] == []

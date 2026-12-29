@@ -18,9 +18,9 @@ from chassis.core.config_store import ConfigStore
 from chassis.core.models import (
     RolesConfig,
     SettingsConfig,
-    SlotConfig,
-    SlotGpuBinding,
-    SlotPlacement,
+    RunConfig,
+    ConfigGpuBinding,
+    ConfigPlacement,
 )
 from chassis.core.recovery import RecoveryJournalManager
 from chassis.core.secrets import SecretsStore
@@ -98,34 +98,34 @@ async def test_router_exclusive_ephemeral_worker_and_crash_rollback(tmp_path: Pa
     art = artifacts[0]
     assert gguf.is_file()
 
-    # Two slots sharing gpu0
-    slot_a = SlotConfig(
-        slot_id="slot-a",
+    # Two configs sharing gpu0
+    slot_a = RunConfig(
+        config_id="config-a",
         status="ready",
         artifact_id=art.artifact_id,
         engine_component="llama.cpp:baseline",
-        placement=SlotPlacement(
-            gpus=[SlotGpuBinding(pool="gpu0", pci_bus_id=hw.gpus[0].pci_bus_id, gpu_uuid=hw.gpus[0].gpu_uuid)],
+        placement=ConfigPlacement(
+            gpus=[ConfigGpuBinding(pool="gpu0", pci_bus_id=hw.gpus[0].pci_bus_id, gpu_uuid=hw.gpus[0].gpu_uuid)],
             calibrated_capacities_mib={"gpu0": 12000},
         ),
     )
-    slot_b = SlotConfig(
-        slot_id="slot-b",
+    slot_b = RunConfig(
+        config_id="config-b",
         status="ready",
         artifact_id=art.artifact_id,
         engine_component="llama.cpp:baseline",
-        placement=SlotPlacement(
-            gpus=[SlotGpuBinding(pool="gpu0", pci_bus_id=hw.gpus[0].pci_bus_id, gpu_uuid=hw.gpus[0].gpu_uuid)],
+        placement=ConfigPlacement(
+            gpus=[ConfigGpuBinding(pool="gpu0", pci_bus_id=hw.gpus[0].pci_bus_id, gpu_uuid=hw.gpus[0].gpu_uuid)],
             calibrated_capacities_mib={"gpu0": 10000},
         ),
     )
-    store.save_slot(slot_a)
-    store.save_slot(slot_b)
+    store.save_config(slot_a)
+    store.save_config(slot_b)
 
     fake_swap_bin = _make_wrapper(tmp_path, "llama-swap", FAKE_SWAP_SCRIPT)
     fake_engine_bin = _make_wrapper(tmp_path, "llama-server", FAKE_ENGINE_SCRIPT)
 
-    compiled = compile_llama_swap_config(workspace=ws, hw=hw, slots=[slot_a, slot_b], roles=RolesConfig(), auth_enabled=True)
+    compiled = compile_llama_swap_config(workspace=ws, hw=hw, configs=[slot_a, slot_b], roles=RolesConfig(), auth_enabled=True)
     ws.llama_swap_yaml.write_text(compiled.yaml_text, encoding="utf-8")
 
     lifecycle = RouterLifecycleManager(ws, store.load_settings())
@@ -151,43 +151,43 @@ async def test_router_exclusive_ephemeral_worker_and_crash_rollback(tmp_path: Pa
                 nvml_backend=nvml,
             )
 
-            # 1. Acquire `router_exclusive` lease on slot-a with auth.yaml restriction
+            # 1. Acquire `router_exclusive` lease on config-a with auth.yaml restriction
             lease = await mgr.acquire(
                 mode="router_exclusive",
                 owner="plugin:chariot",
-                target_slot_id="slot-a",
+                target_config_id="config-a",
                 ttl_seconds=60,
                 restrict_router_auth=True,
             )
             scoped_key = lease["scoped_router_api_key"]
             assert scoped_key is not None
-            assert lease["paused_slots"] == ["slot-b"]
+            assert lease["paused_configs"] == ["config-b"]
 
             # Overlapping lease request on gpu0 MUST fail with LeaseConflictError
             with pytest.raises(LeaseConflictError):
-                await mgr.acquire(mode="router_exclusive", owner="other", target_slot_id="slot-b")
+                await mgr.acquire(mode="router_exclusive", owner="other", target_config_id="config-b")
 
             async with httpx.AsyncClient(base_url=f"http://127.0.0.1:{router_port}", timeout=5.0) as http:
-                # Original user key is rejected (401) while lessee key is accepted (200) on slot-a,
-                # and conflicting slot-b is paused (503)!
+                # Original user key is rejected (401) while lessee key is accepted (200) on config-a,
+                # and conflicting config-b is paused (503)!
                 r_orig = await http.get("/v1/models", headers={"Authorization": f"Bearer {orig_key}"})
                 assert r_orig.status_code == 401
 
                 r_slot_a = await http.post(
                     "/v1/chat/completions",
                     headers={"Authorization": f"Bearer {scoped_key}"},
-                    json={"model": "slot-a", "messages": [{"role": "user", "content": "hi"}]},
+                    json={"model": "config-a", "messages": [{"role": "user", "content": "hi"}]},
                 )
                 assert r_slot_a.status_code == 200
 
                 r_slot_b = await http.post(
                     "/v1/chat/completions",
                     headers={"Authorization": f"Bearer {scoped_key}"},
-                    json={"model": "slot-b", "messages": [{"role": "user", "content": "hi"}]},
+                    json={"model": "config-b", "messages": [{"role": "user", "content": "hi"}]},
                 )
                 assert r_slot_b.status_code == 503
 
-            # Simulate TTL expiry -> reaper restores original auth.yaml AND resumes slot-b!
+            # Simulate TTL expiry -> reaper restores original auth.yaml AND resumes config-b!
             active_state = mgr.get_lease(lease["lease_id"])
             assert active_state is not None
             active_state.record.expires_at = (datetime.now(UTC) - timedelta(seconds=5)).isoformat().replace("+00:00", "Z")
@@ -200,7 +200,7 @@ async def test_router_exclusive_ephemeral_worker_and_crash_rollback(tmp_path: Pa
                 r_restored = await http.post(
                     "/v1/chat/completions",
                     headers={"Authorization": f"Bearer {orig_key}"},
-                    json={"model": "slot-b", "messages": [{"role": "user", "content": "hi"}]},
+                    json={"model": "config-b", "messages": [{"role": "user", "content": "hi"}]},
                 )
                 assert r_restored.status_code == 200
 
@@ -208,7 +208,7 @@ async def test_router_exclusive_ephemeral_worker_and_crash_rollback(tmp_path: Pa
             eph = await mgr.acquire(
                 mode="ephemeral_worker",
                 owner="plugin:chariot",
-                target_slot_id="slot-a",
+                target_config_id="config-a",
                 ttl_seconds=60,
                 binary_path_override=fake_engine_bin,
                 prefer_systemd=False,

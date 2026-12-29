@@ -23,7 +23,7 @@ from chassis.bench.probes import (
     plan_mode_a_trials,
     plan_mode_b_trials,
     run_max_context_probe,
-    write_calibrated_capacities_to_slot,
+    write_calibrated_capacities_to_config,
 )
 from chassis.bench.sanity import run_sanity_gate
 from chassis.bench.sse_metrics import measure_sse_completion
@@ -32,7 +32,7 @@ from chassis.core.models import (
     HardwareProfile,
     KvQuant,
     ModelArtifact,
-    SlotConfig,
+    RunConfig,
     utc_now_iso,
 )
 from chassis.core.paths import safe_resolve_under, validate_safe_segment
@@ -366,7 +366,7 @@ class _ActiveTrialSampler:
         ]
 
 
-def _apply_trial_flags(trial_slot: SlotConfig, raw_flags: Any) -> None:
+def _apply_trial_flags(trial_config: RunConfig, raw_flags: Any) -> None:
     """Apply CLI args, engine_config_overrides, and env overrides from a trial's flags dict."""
     flags: dict[str, Any]
     if isinstance(raw_flags, str):
@@ -385,40 +385,40 @@ def _apply_trial_flags(trial_slot: SlotConfig, raw_flags: Any) -> None:
 
     for key, value in flags.items():
         if key in ("extra_args", "cli_args") and isinstance(value, list):
-            trial_slot.runtime.extra_args.extend(str(v) for v in value)
+            trial_config.runtime.extra_args.extend(str(v) for v in value)
         elif key in ("overrides", "engine_config_overrides") and isinstance(value, dict):
-            trial_slot.runtime.engine_config_overrides.update(value)
+            trial_config.runtime.engine_config_overrides.update(value)
         elif key in ("env", "extra_env") and isinstance(value, dict):
             for ek, ev in value.items():
-                trial_slot.runtime.extra_env[str(ek)] = str(ev)
+                trial_config.runtime.extra_env[str(ek)] = str(ev)
         elif key == "quality_shortcuts" and isinstance(value, list):
             for sc in value:
-                if str(sc) not in trial_slot.runtime.quality_shortcuts:
-                    trial_slot.runtime.quality_shortcuts.append(str(sc))
+                if str(sc) not in trial_config.runtime.quality_shortcuts:
+                    trial_config.runtime.quality_shortcuts.append(str(sc))
         elif key.startswith("-"):
             if value is True:
-                trial_slot.runtime.extra_args.append(key)
+                trial_config.runtime.extra_args.append(key)
             elif value is False or value is None:
                 continue
             elif isinstance(value, list):
                 for item in value:
-                    trial_slot.runtime.extra_args.extend([key, str(item)])
+                    trial_config.runtime.extra_args.extend([key, str(item)])
             else:
-                trial_slot.runtime.extra_args.extend([key, str(value)])
+                trial_config.runtime.extra_args.extend([key, str(value)])
         else:
-            trial_slot.runtime.engine_config_overrides[key] = value
+            trial_config.runtime.engine_config_overrides[key] = value
 
 
 def _map_gpu_peaks_to_pools(
     peak_gpu: dict[str, dict[str, Any]],
-    slot: SlotConfig,
+    config: RunConfig,
     hw: HardwareProfile,
     *,
     peak_rss_mib: int = 0,
 ) -> dict[str, int]:
-    """Map NVML GPU-UUID peak VRAM measurements (and host RSS for offloaded slots) to pool names."""
+    """Map NVML GPU-UUID peak VRAM measurements (and host RSS for offloaded configs) to pool names."""
     uuid_to_pool: dict[str, str] = {g.gpu_uuid: g.pool for g in hw.gpus}
-    for binding in slot.placement.gpus:
+    for binding in config.placement.gpus:
         uuid_to_pool.setdefault(binding.gpu_uuid, binding.pool)
 
     peaks_by_pool: dict[str, int] = {}
@@ -428,7 +428,7 @@ def _map_gpu_peaks_to_pools(
             used = int(metrics.get("vram_used_mib") or 0)
             peaks_by_pool[pool] = max(peaks_by_pool.get(pool, 0), used)
 
-    if peak_rss_mib > 0 and slot.placement.offload_strategy != "vram_only":
+    if peak_rss_mib > 0 and config.placement.offload_strategy != "vram_only":
         peaks_by_pool["ram"] = max(peaks_by_pool.get("ram", 0), int(peak_rss_mib))
     return peaks_by_pool
 
@@ -514,13 +514,13 @@ def _knob_value_allowed_for_hw(
     knob: Any,
     value: Any,
     hw: HardwareProfile | None,
-    slot: SlotConfig | None,
+    config: RunConfig | None,
 ) -> bool:
     min_sm_map = getattr(knob, "min_sm", None) or {}
     req_sm = min_sm_map.get(str(value))
     if req_sm is None or hw is None or not hw.gpus:
         return True
-    target_uuids = {g.gpu_uuid for g in slot.placement.gpus} if slot and slot.placement.gpus else set()
+    target_uuids = {g.gpu_uuid for g in config.placement.gpus} if config and config.placement.gpus else set()
     target_gpus = [g for g in hw.gpus if not target_uuids or g.gpu_uuid in target_uuids]
     if not target_gpus:
         return True
@@ -532,7 +532,7 @@ def _expand_tuning_knob_kv_quants(
     profile_name: str,
     *,
     hw: HardwareProfile | None = None,
-    slot: SlotConfig | None = None,
+    config: RunConfig | None = None,
 ) -> list[KvQuant] | None:
     """Return KV quant candidates from any eligible `applies_to: runtime.kv_quant` knob."""
     manifest = getattr(adapter, "manifest", None) if adapter is not None else None
@@ -547,7 +547,7 @@ def _expand_tuning_knob_kv_quants(
         if knob_tier > max_tier:
             continue
         raw_values = list(getattr(knob, "values", None) or [])
-        eligible = [v for v in raw_values if _knob_value_allowed_for_hw(knob, v, hw, slot)]
+        eligible = [v for v in raw_values if _knob_value_allowed_for_hw(knob, v, hw, config)]
         if eligible:
             return [KvQuant(k=str(v), v=str(v)) for v in eligible]
     return None
@@ -558,7 +558,7 @@ def _expand_tuning_knob_variants(
     profile_name: str,
     *,
     hw: HardwareProfile | None = None,
-    slot: SlotConfig | None = None,
+    config: RunConfig | None = None,
 ) -> list[dict[str, Any]]:
     """Expand manifest.tuning_knobs into default + one-factor-at-a-time flag variants (no duplicate flags)."""
     manifest = getattr(adapter, "manifest", None) if adapter is not None else None
@@ -577,11 +577,11 @@ def _expand_tuning_knob_variants(
             continue
         knob_tier = _KNOB_TIER_ORDER.get(str(getattr(knob, "tier", "reasonable")), 1)
         raw_values = list(getattr(knob, "values", None) or [])
-        eligible_values = [v for v in raw_values if _knob_value_allowed_for_hw(knob, v, hw, slot)]
+        eligible_values = [v for v in raw_values if _knob_value_allowed_for_hw(knob, v, hw, config)]
 
         flag_knobs.append(knob)
         default_val = getattr(knob, "default", None)
-        if default_val is not None and _knob_value_allowed_for_hw(knob, default_val, hw, slot):
+        if default_val is not None and _knob_value_allowed_for_hw(knob, default_val, hw, config):
             default_assignments[knob.name] = default_val
         if knob_tier <= max_tier and len(eligible_values) > 1:
             sweepable.append((knob, eligible_values, default_val))
@@ -694,7 +694,7 @@ class BenchmarkRunner:
     async def create_sweep_run(
         self,
         *,
-        slot: SlotConfig,
+        config: RunConfig,
         artifact: ModelArtifact,
         engine_version: str,
         mode: str = "target_ctx",
@@ -712,10 +712,10 @@ class BenchmarkRunner:
         eff_hw = hw or self.config_store.load_hardware()
         if expand_knobs:
             flag_variants = _expand_tuning_knob_variants(
-                adapter, profile.name, hw=eff_hw, slot=slot
+                adapter, profile.name, hw=eff_hw, config=config
             )
             knob_kv_quants = _expand_tuning_knob_kv_quants(
-                adapter, profile.name, hw=eff_hw, slot=slot
+                adapter, profile.name, hw=eff_hw, config=config
             )
         else:
             flag_variants, knob_kv_quants = [{}], None
@@ -725,20 +725,20 @@ class BenchmarkRunner:
             if knob_kv_quants and profile.name.strip().lower() != "quick":
                 eff_kv_quants = knob_kv_quants
             else:
-                eff_kv_quants = [slot.runtime.kv_quant]
+                eff_kv_quants = [config.runtime.kv_quant]
 
         if mode == "probe":
             trial_specs: list[dict[str, Any]] = []
         elif mode == "speed_floor":
             trial_specs = plan_mode_b_trials(
                 context_tiers=profile.context_ladder,
-                parallel=slot.runtime.parallel,
-                kv_quant=slot.runtime.kv_quant,
+                parallel=config.runtime.parallel,
+                kv_quant=config.runtime.kv_quant,
             )
         else:
             trial_specs = plan_mode_a_trials(
-                locked_n_ctx=slot.runtime.n_ctx,
-                parallel=slot.runtime.parallel,
+                locked_n_ctx=config.runtime.n_ctx,
+                parallel=config.runtime.parallel,
                 kv_quants=eff_kv_quants,
                 fill_ratios=profile.fill_ratios,
                 flag_variants=flag_variants,
@@ -748,7 +748,7 @@ class BenchmarkRunner:
         preflight_warnings: list[str] = []
         filtered_specs: list[dict[str, Any]] = []
         for spec in trial_specs:
-            reason = _is_incompatible_flash_attn_kv(spec, slot.engine_component)
+            reason = _is_incompatible_flash_attn_kv(spec, config.engine_component)
             if reason is not None:
                 if reason not in preflight_warnings:
                     preflight_warnings.append(reason)
@@ -772,12 +772,12 @@ class BenchmarkRunner:
             run_id=run_id,
             mode=mode,
             profile_name=profile.name,
-            slot_id=slot.slot_id,
+            config_id=config.config_id,
             artifact_sha256=artifact.content_sha256 or artifact.sha256 or artifact.artifact_id,
             config={
                 "profile": profile_cfg,
-                "slot_id": slot.slot_id,
-                "engine_component": slot.engine_component,
+                "config_id": config.config_id,
+                "engine_component": config.engine_component,
                 "engine_version": engine_version,
                 "trial_count": len(expanded_specs),
                 **({"preflight_warnings": preflight_warnings} if preflight_warnings else {}),
@@ -797,10 +797,10 @@ class BenchmarkRunner:
                 trial_id=trial_id,
                 run_id=run_id,
                 seq=seq,
-                engine_component=slot.engine_component,
+                engine_component=config.engine_component,
                 engine_version=engine_version,
-                offload_strategy=slot.placement.offload_strategy,
-                quality_shortcuts=list(slot.runtime.quality_shortcuts),
+                offload_strategy=config.placement.offload_strategy,
+                quality_shortcuts=list(config.runtime.quality_shortcuts),
                 n_ctx=int(spec["n_ctx"]),
                 parallel=int(spec["parallel"]),
                 prompt_fill_tokens=int(spec["prompt_fill_tokens"]),
@@ -810,7 +810,7 @@ class BenchmarkRunner:
                 power_cap_w=spec.get("power_cap_w"),
                 flags=spec.get("flags", {}),
                 status="pending",
-                power_caps=spec.get("power_caps") or ({slot.placement.gpus[0].pci_bus_id: int(spec["power_cap_w"])} if spec.get("power_cap_w") and slot.placement.gpus else None),
+                power_caps=spec.get("power_caps") or ({config.placement.gpus[0].pci_bus_id: int(spec["power_cap_w"])} if spec.get("power_cap_w") and config.placement.gpus else None),
                 engine_variant=getattr(getattr(adapter, "manifest", None), "variant", None) if adapter else None,
                 load_mode=spec.get("load_mode"),
                 speculative=spec.get("speculative"),
@@ -823,7 +823,7 @@ class BenchmarkRunner:
         self,
         *,
         run_id: str,
-        slot: SlotConfig,
+        config: RunConfig,
         artifact: ModelArtifact,
         adapter: EngineAdapter,
         binary_path: Path,
@@ -853,7 +853,7 @@ class BenchmarkRunner:
         self._cancel_events[run_id] = cancel_ev
         baseline_power_w: dict[str, int] = {}
         paused_globally = False
-        paused_target_slot = False
+        paused_target_config = False
         internal_lease_id: str | None = None
 
         async with self._exclusive_lock:
@@ -864,21 +864,21 @@ class BenchmarkRunner:
                     lease = await self.lease_manager.acquire(
                         mode="router_exclusive",
                         owner="chassis:bench",
-                        target_slot_id=slot.slot_id,
+                        target_config_id=config.config_id,
                         ttl_seconds=3600,
                         restrict_router_auth=False,
                     )
                     if isinstance(lease, dict) and lease.get("lease_id"):
                         internal_lease_id = str(lease["lease_id"])
                     if pause_router and self.router_client is not None:
-                        self.recovery.record_paused_slots([slot.slot_id])
+                        self.recovery.record_paused_configs([config.config_id])
                         with contextlib.suppress(Exception):
-                            await self.router_client.pause_slot(slot.slot_id)
-                            paused_target_slot = True
+                            await self.router_client.pause_config(config.config_id)
+                            paused_target_config = True
                         with contextlib.suppress(Exception):
-                            await self.router_client.unload_slot(slot.slot_id)
+                            await self.router_client.unload_config(config.config_id)
                 elif pause_router and self.router_client is not None:
-                    self.recovery.record_paused_slots(["*"])
+                    self.recovery.record_paused_configs(["*"])
                     with contextlib.suppress(Exception):
                         await self.router_client.pause_all()
                         paused_globally = True
@@ -886,7 +886,7 @@ class BenchmarkRunner:
                         await self.router_client.unload_all()
 
                 if run.get("mode") == "probe":
-                    target_uuids = {g.gpu_uuid for g in slot.placement.gpus}
+                    target_uuids = {g.gpu_uuid for g in config.placement.gpus}
                     engine_ver = str(run_cfg.get("engine_version", "local"))
                     step_seq = 0
 
@@ -899,28 +899,28 @@ class BenchmarkRunner:
                             trial_id=trial_id,
                             run_id=run_id,
                             seq=step_seq,
-                            engine_component=slot.engine_component,
+                            engine_component=config.engine_component,
                             engine_version=engine_ver,
-                            offload_strategy=slot.placement.offload_strategy,
-                            quality_shortcuts=list(slot.runtime.quality_shortcuts),
+                            offload_strategy=config.placement.offload_strategy,
+                            quality_shortcuts=list(config.runtime.quality_shortcuts),
                             n_ctx=n_ctx,
-                            parallel=slot.runtime.parallel,
+                            parallel=config.runtime.parallel,
                             prompt_fill_tokens=fill_tokens,
-                            kv_quant_k=slot.runtime.kv_quant.k,
-                            kv_quant_v=slot.runtime.kv_quant.v,
+                            kv_quant_k=config.runtime.kv_quant.k,
+                            kv_quant_v=config.runtime.kv_quant.v,
                             concurrency=1,
                             status="running",
                         )
-                        trial_slot = slot.model_copy(deep=True)
-                        trial_slot.runtime.n_ctx = n_ctx
-                        active_shortcuts = list(adapter.active_quality_shortcuts(trial_slot))
+                        trial_config = config.model_copy(deep=True)
+                        trial_config.runtime.n_ctx = n_ctx
+                        active_shortcuts = list(adapter.active_quality_shortcuts(trial_config))
                         await self._record_quality_shortcuts(trial_id, active_shortcuts)
                         port = _free_loopback_port()
                         worker_stop = asyncio.Event()
                         pid_box: list[int] = []
 
                         ephemeral_id = f"{run_id}-{trial_id}"
-                        gpu_uuids = [g.gpu_uuid for g in slot.placement.gpus]
+                        gpu_uuids = [g.gpu_uuid for g in config.placement.gpus]
 
                         def _capture_probe_pid(
                             handle: Any,
@@ -935,7 +935,7 @@ class BenchmarkRunner:
                         self._record_ephemeral(ephemeral_id, port, gpu_uuids)
                         if self.nvml_backend is None:
                             probe_spec = WorkerSpecFile(
-                                slot=trial_slot,
+                                config=trial_config,
                                 artifact=artifact,
                                 binary_path=str(binary_path),
                                 template_path=str(template_path) if template_path else None,
@@ -976,7 +976,7 @@ class BenchmarkRunner:
                             worker_task = asyncio.create_task(
                                 run_supervised_worker(
                                     workspace=self.workspace,
-                                    slot=trial_slot,
+                                    config=trial_config,
                                     artifact=artifact,
                                     adapter=adapter,
                                     binary_path=binary_path,
@@ -1014,9 +1014,9 @@ class BenchmarkRunner:
                                 initial_rss_mib=startup_rss,
                             )
                             sampler.start()
-                            request_model = adapter.upstream_model_name(trial_slot, artifact) or trial_slot.slot_id
+                            request_model = adapter.upstream_model_name(trial_config, artifact) or trial_config.config_id
                             probe_concurrency = (
-                                max(1, int(trial_slot.runtime.parallel))
+                                max(1, int(trial_config.runtime.parallel))
                                 if bool(getattr(adapter, "dynamic_kv_allocation", False))
                                 else 1
                             )
@@ -1058,7 +1058,7 @@ class BenchmarkRunner:
                             await sampler.stop()
                             post_rss = max(startup_rss, sampler.peak_rss_mib)
                             peak_gpu = sampler.peak_gpu
-                            pool_peaks = _map_gpu_peaks_to_pools(peak_gpu, trial_slot, hw)
+                            pool_peaks = _map_gpu_peaks_to_pools(peak_gpu, trial_config, hw)
                             total_power_w = sampler.total_active_power_w()
                             toks_per_watt = (
                                 round(res.client_decode_tps / total_power_w, 4)
@@ -1122,7 +1122,7 @@ class BenchmarkRunner:
                         getattr(getattr(getattr(adapter, "manifest", None), "serving", None), "exclusive_gpu_pool_default", False)
                     )
                     probe_res = await run_max_context_probe(
-                        slot=slot,
+                        config=config,
                         artifact=artifact,
                         hw=hw,
                         evaluator=_evaluate_probe_step,
@@ -1148,7 +1148,7 @@ class BenchmarkRunner:
                     return {"run_id": run_id, "status": final_status, **summary}
 
                 trials = await self.bench_repo.list_trials(run_id)
-                target_uuids = {g.gpu_uuid for g in slot.placement.gpus}
+                target_uuids = {g.gpu_uuid for g in config.placement.gpus}
                 completed_count = 0
                 failed_count = 0
                 sanity_passed_count = 0
@@ -1189,7 +1189,7 @@ class BenchmarkRunner:
                             hw,
                             target_uuids,
                         )
-                        for binding in slot.placement.gpus:
+                        for binding in config.placement.gpus:
                             gpu_info = hw.gpu_by_uuid(binding.gpu_uuid)
                             if gpu_info and gpu_info.pci_bus_id not in baseline_power_w:
                                 live_lim = (live_snap.get(binding.gpu_uuid) or {}).get("power_limit_w")
@@ -1216,22 +1216,22 @@ class BenchmarkRunner:
                                 await self.power_controller.set_power_limit(hw, pci, watts)
                     prev_power_cap_w = int(power_cap_w) if power_cap_w is not None else None
 
-                    # Build ephemeral trial slot config
-                    trial_slot = slot.model_copy(deep=True)
-                    trial_slot.runtime.n_ctx = int(trial["n_ctx"])
-                    trial_slot.runtime.parallel = int(trial["parallel"])
-                    trial_slot.runtime.kv_quant = KvQuant(
+                    # Build ephemeral trial config config
+                    trial_config = config.model_copy(deep=True)
+                    trial_config.runtime.n_ctx = int(trial["n_ctx"])
+                    trial_config.runtime.parallel = int(trial["parallel"])
+                    trial_config.runtime.kv_quant = KvQuant(
                         k=str(trial["kv_quant_k"]), v=str(trial["kv_quant_v"])
                     )
-                    _apply_trial_flags(trial_slot, trial.get("flags") or trial.get("flags_json"))
-                    active_shortcuts = list(adapter.active_quality_shortcuts(trial_slot))
+                    _apply_trial_flags(trial_config, trial.get("flags") or trial.get("flags_json"))
+                    active_shortcuts = list(adapter.active_quality_shortcuts(trial_config))
                     await self._record_quality_shortcuts(trial_id, active_shortcuts)
                     port = _free_loopback_port()
                     worker_stop = asyncio.Event()
                     pid_box: list[int] = []
 
                     ephemeral_id = f"{run_id}-{trial_id}"
-                    gpu_uuids = [g.gpu_uuid for g in slot.placement.gpus]
+                    gpu_uuids = [g.gpu_uuid for g in config.placement.gpus]
 
                     def _capture_pid(
                         handle: Any,
@@ -1246,7 +1246,7 @@ class BenchmarkRunner:
                     self._record_ephemeral(ephemeral_id, port, gpu_uuids)
                     if self.nvml_backend is None:
                         trial_spec = WorkerSpecFile(
-                            slot=trial_slot,
+                            config=trial_config,
                             artifact=artifact,
                             binary_path=str(binary_path),
                             template_path=str(template_path) if template_path else None,
@@ -1287,7 +1287,7 @@ class BenchmarkRunner:
                         worker_task = asyncio.create_task(
                             run_supervised_worker(
                                 workspace=self.workspace,
-                                slot=trial_slot,
+                                config=trial_config,
                                 artifact=artifact,
                                 adapter=adapter,
                                 binary_path=binary_path,
@@ -1339,14 +1339,14 @@ class BenchmarkRunner:
                         base_url = f"http://127.0.0.1:{port}"
                         fill_tokens = int(trial["prompt_fill_tokens"])
                         trial_concurrency = max(1, int(trial.get("concurrency") or 1))
-                        request_model = adapter.upstream_model_name(trial_slot, artifact) or trial_slot.slot_id
+                        request_model = adapter.upstream_model_name(trial_config, artifact) or trial_config.config_id
 
                         # Optional warmup pass before timed passes
                         if warmup_tokens > 0:
                             warmup_prompt, _ = make_cold_prompt(
                                 min(max(32, fill_tokens), 256),
                                 seed=0,
-                                max_n_ctx=trial_slot.runtime.n_ctx,
+                                max_n_ctx=trial_config.runtime.n_ctx,
                                 gen_tokens=warmup_tokens,
                             )
                             await measure_sse_completion(
@@ -1365,7 +1365,7 @@ class BenchmarkRunner:
                                     r_idx: int,
                                     _p_idx: int = p_idx,
                                     _fill_tokens: int = fill_tokens,
-                                    _n_ctx: int = trial_slot.runtime.n_ctx,
+                                    _n_ctx: int = trial_config.runtime.n_ctx,
                                     _base_url: str = base_url,
                                     _model: str = request_model,
                                 ) -> Any:
@@ -1401,7 +1401,7 @@ class BenchmarkRunner:
                                 prompt_text, _nonce = make_cold_prompt(
                                     fill_tokens,
                                     seed=42 + p_idx,
-                                    max_n_ctx=trial_slot.runtime.n_ctx,
+                                    max_n_ctx=trial_config.runtime.n_ctx,
                                     gen_tokens=gen_tokens,
                                 )
                                 res = await measure_sse_completion(
@@ -1429,7 +1429,7 @@ class BenchmarkRunner:
                                 fill_tokens,
                                 seed=777,
                                 nonce="fixed-prefix",
-                                max_n_ctx=trial_slot.runtime.n_ctx,
+                                max_n_ctx=trial_config.runtime.n_ctx,
                                 gen_tokens=16,
                             )
                             await measure_sse_completion(
@@ -1464,7 +1464,7 @@ class BenchmarkRunner:
                                 base_url=base_url,
                                 model=request_model,
                                 sample_output=last_output,
-                                slot=trial_slot,
+                                config=trial_config,
                             )
                             sanity_passed = 1 if sanity.passed else 0
                             sanity_details = json.dumps(sanity.details)
@@ -1474,11 +1474,11 @@ class BenchmarkRunner:
                                 sanity_failed_count += 1
 
                         speculative_meta: dict[str, Any] | None = None
-                        if trial_slot.runtime.enable_drafter:
-                            ov = trial_slot.runtime.engine_config_overrides
+                        if trial_config.runtime.enable_drafter:
+                            ov = trial_config.runtime.engine_config_overrides
                             speculative_meta = {
-                                "drafter": Path(trial_slot.runtime.drafter_path).name
-                                if trial_slot.runtime.drafter_path
+                                "drafter": Path(trial_config.runtime.drafter_path).name
+                                if trial_config.runtime.drafter_path
                                 else (Path(artifact.drafter_path).name if artifact.drafter_path else None),
                                 "spec_type": ov.get("spec_type"),
                                 "spec_tree": ov.get("spec_tree"),
@@ -1515,7 +1515,7 @@ class BenchmarkRunner:
                             trial_id, sampler.gpu_metric_rows()
                         )
                         trial_pool_peaks = _map_gpu_peaks_to_pools(
-                            peak_gpu, trial_slot, hw, peak_rss_mib=peak_rss
+                            peak_gpu, trial_config, hw, peak_rss_mib=peak_rss
                         )
                         for pool_name, peak_val in trial_pool_peaks.items():
                             run_peak_by_pool[pool_name] = max(run_peak_by_pool.get(pool_name, 0), peak_val)
@@ -1563,15 +1563,15 @@ class BenchmarkRunner:
                     and run_peak_by_pool
                     and (
                         run.get("mode") in {"calibrate", "recalibrate", "calibration"}
-                        or slot.status in {"uncalibrated", "needs_recalibration"}
-                        or not slot.placement.observed_peak_mib
+                        or config.status in {"uncalibrated", "needs_recalibration"}
+                        or not config.placement.observed_peak_mib
                     )
                 ):
                     exclusive_gpu_pool = bool(
                         getattr(getattr(getattr(adapter, "manifest", None), "serving", None), "exclusive_gpu_pool_default", False)
                     )
-                    calibrated_caps, _tight = write_calibrated_capacities_to_slot(
-                        slot=slot,
+                    calibrated_caps, _tight = write_calibrated_capacities_to_config(
+                        config=config,
                         observed_peak_mib=run_peak_by_pool,
                         hw=hw,
                         config_store=self.config_store,
@@ -1611,16 +1611,16 @@ class BenchmarkRunner:
                         with contextlib.suppress(Exception):
                             await self.power_controller.set_power_limit(hw, pci, watts)
                             self.recovery.clear_power_baseline(pci)
-                # Always release internal lease or resume paused router slots and clear journal (scoped)
+                # Always release internal lease or resume paused router configs and clear journal (scoped)
                 if internal_lease_id is not None and self.lease_manager is not None:
                     with contextlib.suppress(Exception):
                         await self.lease_manager.release(internal_lease_id, reason="bench_complete")
-                if paused_target_slot and self.router_client is not None:
+                if paused_target_config and self.router_client is not None:
                     with contextlib.suppress(Exception):
-                        await self.router_client.resume_slot(slot.slot_id)
-                    self.recovery.clear_paused_slots([slot.slot_id])
+                        await self.router_client.resume_config(config.config_id)
+                    self.recovery.clear_paused_configs([config.config_id])
                 if paused_globally and self.router_client is not None:
                     with contextlib.suppress(Exception):
                         await self.router_client.resume_all()
-                    self.recovery.clear_paused_slots(["*"])
+                    self.recovery.clear_paused_configs(["*"])
                 self._cancel_events.pop(run_id, None)

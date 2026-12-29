@@ -1,4 +1,4 @@
-"""Deterministic compiler from slots.d/*.yaml + roles.yaml -> validated llama-swap.yaml."""
+"""Deterministic compiler from configs.d/*.yaml + roles.yaml -> validated llama-swap.yaml."""
 
 from __future__ import annotations
 
@@ -19,15 +19,15 @@ from chassis.core.models import (
     HardwareProfile,
     ModelArtifact,
     RolesConfig,
+    RunConfig,
     SettingsConfig,
-    SlotConfig,
 )
 from chassis.core.workspace import Workspace
 from chassis.engines.registry import EngineRegistry, build_registry
 
 
 class RouterCompileError(ValueError):
-    """Raised when slot/alias/role definitions violate router compiler invariants."""
+    """Raised when config/role definitions violate router compiler invariants."""
 
 
 class RouterValidationError(RuntimeError):
@@ -78,12 +78,14 @@ def _resolve_chassis_cmd_prefix(chassis_executable: str | None) -> list[str]:
 
 
 def _validate_global_identifier_uniqueness(
-    slots: list[SlotConfig],
+    configs: list[RunConfig],
     roles: RolesConfig,
     extra_models: dict[str, dict[str, Any]] | None = None,
+    *,
+    compilable_ids: set[str] | None = None,
 ) -> None:
-    """Enforce strict global uniqueness across slot_id ∪ alias_id ∪ role_id ∪ extra_models,
-    and verify every RoleAlias target resolves to an enabled slot, alias, or plugin model.
+    """Enforce strict global uniqueness across enabled config_id \u222a role.id \u222a extra_models,
+    and verify every role with a non-null config_id targets an enabled compilable config.
     """
     owners: dict[str, str] = {}
     collisions: list[str] = []
@@ -96,14 +98,12 @@ def _validate_global_identifier_uniqueness(
         else:
             owners[identifier] = owner
 
-    for slot in slots:
-        if not slot.enabled or slot.status == "disabled":
+    for config in configs:
+        if not config.enabled or config.status == "disabled":
             continue
-        _claim(slot.slot_id, f"slot:{slot.slot_id}")
-        valid_targets.add(slot.slot_id)
-        for va in slot.virtual_aliases:
-            _claim(va.alias_id, f"alias:{slot.slot_id}:{va.alias_id}")
-            valid_targets.add(va.alias_id)
+        _claim(config.config_id, f"config:{config.config_id}")
+        if compilable_ids is None or config.config_id in compilable_ids:
+            valid_targets.add(config.config_id)
 
     if extra_models:
         for model_id in extra_models:
@@ -111,27 +111,22 @@ def _validate_global_identifier_uniqueness(
             valid_targets.add(model_id)
 
     dangling: list[str] = []
-    for mode_id, mode in roles.modes.items():
-        for role_id, target_id in mode.roles.items():
-            existing = owners.get(role_id)
-            if existing is not None and not existing.startswith("role:"):
-                collisions.append(
-                    f"{role_id!r} claimed by both {existing} and role:{mode_id}.{role_id}"
-                )
-            else:
-                owners[role_id] = f"role:{role_id}"
-            if target_id not in valid_targets:
-                dangling.append(f"mode {mode_id!r} role {role_id!r} -> unknown target {target_id!r}")
+    for role in roles.roles:
+        existing = owners.get(role.id)
+        if existing is not None and not existing.startswith("role:"):
+            collisions.append(f"{role.id!r} claimed by both {existing} and role:{role.id}")
+        else:
+            owners[role.id] = f"role:{role.id}"
+        if role.config_id is not None and role.config_id not in valid_targets:
+            dangling.append(f"role {role.id!r} -> unknown target {role.config_id!r}")
 
     if collisions:
         raise RouterCompileError(
-            "Global identifier collision across slot_id / alias_id / role_id / plugin models: "
+            "Global identifier collision across config_id / role.id / plugin models: "
             + "; ".join(collisions)
         )
     if dangling:
-        raise RouterCompileError(
-            "Dangling RoleAlias target(s): " + "; ".join(dangling)
-        )
+        raise RouterCompileError("Dangling role target(s): " + "; ".join(dangling))
 
 
 def _compute_capacity_pools(hw: HardwareProfile) -> dict[str, int]:
@@ -142,31 +137,31 @@ def _compute_capacity_pools(hw: HardwareProfile) -> dict[str, int]:
     return pools
 
 
-def _resolve_slot_capacities(
-    slot: SlotConfig,
+def _resolve_config_capacities(
+    config: RunConfig,
     pools: dict[str, int],
     *,
     fallback_estimates: dict[str, dict[str, int]] | None = None,
     warnings: list[str],
     exclusive_gpu_pool: bool = False,
 ) -> dict[str, int]:
-    """Return integer MiB capacity map for a slot, never emitting empty `{}`."""
+    """Return integer MiB capacity map for a config, never emitting empty `{}`."""
 
     def _apply_exclusive_gpu_lock(caps: dict[str, int]) -> dict[str, int]:
         if not exclusive_gpu_pool:
             return caps
         locked = dict(caps)
-        for binding in slot.placement.gpus:
+        for binding in config.placement.gpus:
             if binding.pool in pools and pools[binding.pool] > 0:
                 locked[binding.pool] = pools[binding.pool]
         return locked
 
-    if slot.status == "ready" and slot.placement.calibrated_capacities_mib:
+    if config.status == "ready" and config.placement.calibrated_capacities_mib:
         resolved: dict[str, int] = {}
-        for pool_name, mib in slot.placement.calibrated_capacities_mib.items():
+        for pool_name, mib in config.placement.calibrated_capacities_mib.items():
             if pool_name != "ram" and pool_name not in pools:
                 warnings.append(
-                    f"Slot {slot.slot_id!r} references removed/unknown GPU pool {pool_name!r}; stripping from capacities."
+                    f"Config {config.config_id!r} references removed/unknown GPU pool {pool_name!r}; stripping from capacities."
                 )
                 continue
             val = max(1, int(mib))
@@ -176,10 +171,8 @@ def _resolve_slot_capacities(
         if resolved:
             return _apply_exclusive_gpu_lock(resolved)
 
-    # Uncalibrated or needs_recalibration: NEVER emit {}!
-    # 1. Try conservative analytical estimate + margin clamped to pool ceiling
-    if fallback_estimates and slot.slot_id in fallback_estimates:
-        est = fallback_estimates[slot.slot_id]
+    if fallback_estimates and config.config_id in fallback_estimates:
+        est = fallback_estimates[config.config_id]
         clamped: dict[str, int] = {}
         for pool_name, mib in est.items():
             ceiling = pools.get(pool_name)
@@ -189,59 +182,37 @@ def _resolve_slot_capacities(
             clamped[pool_name] = val
         if clamped:
             warnings.append(
-                f"Slot {slot.slot_id!r} ({slot.status}) using conservative analytical fallback capacities."
+                f"Config {config.config_id!r} ({config.status}) using conservative analytical fallback capacities."
             )
             return _apply_exclusive_gpu_lock(clamped)
 
-    # 2. Exclusive safety lock: claim full target GPU pool ceiling(s)
     lock_caps: dict[str, int] = {}
-    for binding in slot.placement.gpus:
+    for binding in config.placement.gpus:
         if binding.pool not in pools:
             warnings.append(
-                f"Slot {slot.slot_id!r} binds removed/unknown GPU pool {binding.pool!r}."
+                f"Config {config.config_id!r} binds removed/unknown GPU pool {binding.pool!r}."
             )
             continue
         ceiling = pools.get(binding.pool)
         if ceiling is not None and ceiling > 0:
             lock_caps[binding.pool] = ceiling
         else:
-            # Unknown pool ceiling — emit conservative non-zero lock
             lock_caps[binding.pool] = 1
-    if slot.placement.offload_strategy != "vram_only" and "ram" not in lock_caps:
+    if config.placement.offload_strategy != "vram_only" and "ram" not in lock_caps:
         lock_caps["ram"] = max(1, pools.get("ram", 4096))
     if not lock_caps:
         lock_caps["ram"] = max(1, pools.get("ram", 4096))
     warnings.append(
-        f"Slot {slot.slot_id!r} ({slot.status}) using exclusive pool-ceiling fallback capacities."
+        f"Config {config.config_id!r} ({config.status}) using exclusive pool-ceiling fallback capacities."
     )
     return lock_caps
-
-
-def _filter_api_exposed_roles(roles: RolesConfig, settings: SettingsConfig) -> RolesConfig:
-    """Exclude UI-only organization categories (`api_exposed=False`) from llama-swap profiles."""
-    hidden_role_ids = {r.id for r in settings.role_definitions if not r.api_exposed}
-    if not hidden_role_ids or not roles.modes:
-        return roles
-    filtered_modes = {
-        mode_id: mode.model_copy(
-            update={
-                "roles": {
-                    role_id: target_id
-                    for role_id, target_id in mode.roles.items()
-                    if role_id not in hidden_role_ids
-                }
-            }
-        )
-        for mode_id, mode in roles.modes.items()
-    }
-    return roles.model_copy(update={"modes": filtered_modes})
 
 
 def compile_llama_swap_config(
     *,
     workspace: Workspace,
     hw: HardwareProfile,
-    slots: list[SlotConfig],
+    configs: list[RunConfig],
     roles: RolesConfig,
     settings: SettingsConfig | None = None,
     registry: EngineRegistry | None = None,
@@ -253,52 +224,48 @@ def compile_llama_swap_config(
     auth_enabled: bool | None = None,
     worker_nonces: dict[str, str] | None = None,
 ) -> CompiledRouterConfig:
-    """Compile Chassis slots, VirtualAliases, and RoleAlias modes into llama-swap YAML."""
+    """Compile Chassis configs and API roles into llama-swap YAML."""
     effective_settings = settings or SettingsConfig()
-    effective_roles = _filter_api_exposed_roles(roles, effective_settings)
     reg = registry or build_registry(workspace)
     os_kind = target_os or os.name
     warnings: list[str] = []
     cmd_prefix = _resolve_chassis_cmd_prefix(chassis_executable)
 
-    # Filter out slots referencing unknown/uninstalled engines BEFORE validating unique role assignments
-    compilable_slots: list[tuple[SlotConfig, Any]] = []
-    for slot in sorted(slots, key=lambda s: s.slot_id):
-        if not slot.enabled or slot.status == "disabled":
+    compilable_configs: list[tuple[RunConfig, Any]] = []
+    for config in sorted(configs, key=lambda c: c.config_id):
+        if not config.enabled or config.status == "disabled":
             continue
         try:
-            adapter = reg.get(slot.engine_component)
+            adapter = reg.get(config.engine_component)
         except KeyError:
             warnings.append(
-                f"Slot {slot.slot_id!r} references unknown engine {slot.engine_component!r}; "
-                "skipping slot during router compilation."
+                f"Config {config.config_id!r} references unknown engine {config.engine_component!r}; "
+                "skipping config during router compilation."
             )
             continue
-        compilable_slots.append((slot, adapter))
+        compilable_configs.append((config, adapter))
 
     _validate_global_identifier_uniqueness(
-        [s for s, _ in compilable_slots],
-        effective_roles,
+        configs,
+        roles,
         extra_models=extra_models,
+        compilable_ids={c.config_id for c, _ in compilable_configs},
     )
     pools = _compute_capacity_pools(hw)
 
-    active_mode = effective_roles.modes.get(effective_roles.active_mode)
-    disable_ttl = bool(active_mode.disable_ttl_eviction) if active_mode else False
-
     models_section: dict[str, dict[str, Any]] = {}
-    preload_slots: list[str] = []
+    preload_configs: list[str] = []
     max_startup_timeout_s = 120
 
-    for slot, adapter in compilable_slots:
+    for config, adapter in compilable_configs:
         adapter_timeout = int(getattr(adapter, "startup_timeout_s", 120) or 120)
         max_startup_timeout_s = max(max_startup_timeout_s, adapter_timeout)
-        worker_nonce = (worker_nonces or {}).get(slot.slot_id) or uuid.uuid4().hex[:8]
+        worker_nonce = (worker_nonces or {}).get(config.config_id) or uuid.uuid4().hex[:8]
         cmd_parts = [
             *cmd_prefix,
             "_worker",
-            "--slot",
-            slot.slot_id,
+            "--config",
+            config.config_id,
             "--port",
             "${PORT}",
             "--chassis-home",
@@ -314,26 +281,28 @@ def compile_llama_swap_config(
             "cmd": _quote_cmd(cmd_parts, target_os=os_kind),
             "proxy": "http://127.0.0.1:${PORT}",
             "checkEndpoint": adapter.check_endpoint,
-            "ttl": 0 if disable_ttl else int(slot.scheduling.ttl_seconds),
+            "ttl": int(config.scheduling.ttl_seconds),
             "unloadTimeout": 25,
-            "evict_cost": int(slot.scheduling.evict_cost),
-            "capacities": _resolve_slot_capacities(
-                slot,
+            "evict_cost": int(config.scheduling.evict_cost),
+            "capacities": _resolve_config_capacities(
+                config,
                 pools,
                 fallback_estimates=fallback_estimates,
                 warnings=warnings,
                 exclusive_gpu_pool=exclusive_gpu_pool,
             ),
         }
-        if slot.display_name:
-            model_entry["name"] = slot.display_name
+        if not config.expose_in_api:
+            model_entry["unlisted"] = True
+        if config.display_name:
+            model_entry["name"] = config.display_name
 
         if os_kind == "nt":
             stop_parts = [
                 *cmd_prefix,
                 "_worker-stop",
-                "--slot",
-                slot.slot_id,
+                "--config",
+                config.config_id,
                 "--port",
                 "${PORT}",
                 "--chassis-home",
@@ -343,29 +312,16 @@ def compile_llama_swap_config(
             ]
             model_entry["cmdStop"] = _quote_cmd(stop_parts, target_os=os_kind)
 
-        if artifacts_by_id and slot.artifact_id in artifacts_by_id:
-            upstream_name = adapter.upstream_model_name(slot, artifacts_by_id[slot.artifact_id])
+        if artifacts_by_id and config.artifact_id in artifacts_by_id:
+            upstream_name = adapter.upstream_model_name(config, artifacts_by_id[config.artifact_id])
             if upstream_name:
                 model_entry["useModelName"] = upstream_name
+        if getattr(adapter, "lora_routing_mode", "none") == "model_name":
+            model_entry.setdefault("useModelName", config.config_id)
 
-        # VirtualAlias compilation:
-        # - Parameterized entries compile EXCLUSIVELY into filters.setParamsByID (never duplicated in aliases:)
-        # - Parameterless entries compile into aliases:
-        # - Slot-level `strip_params` compiles to filters.stripParams; alias-level strip_params are NOT
-        #   hoisted onto the base slot (which would strip params from sibling aliases).
-        plain_aliases: list[str] = []
-        set_params_by_id: dict[str, dict[str, Any]] = {}
-        slot_strip_params: list[str] = list(slot.runtime.strip_params)
-
-        lora_routing_mode = getattr(adapter, "lora_routing_mode", "none")
-        loaded_lora_by_id = {lr.id: lr.lora_id for lr in slot.runtime.loaded_loras}
-        loaded_lora_names = {lr.lora_id for lr in slot.runtime.loaded_loras}
-
-        # For engines like vLLM that apply sampler defaults per-request rather than via CLI flags
         raw_sampler_non_null = {
-            k: v for k, v in slot.sampler.model_dump(mode="json").items() if v is not None
+            k: v for k, v in config.sampler.model_dump(mode="json").items() if v is not None
         }
-        # OpenAI / vLLM per-request JSON uses `repetition_penalty` rather than `repeat_penalty`
         sampler_non_null: dict[str, Any] = {}
         for k, v in raw_sampler_non_null.items():
             target_key = "repetition_penalty" if k == "repeat_penalty" else k
@@ -377,78 +333,26 @@ def compile_llama_swap_config(
             and bool(sampler_non_null)
         )
 
-        has_lora_model_override = False
-        for va in slot.virtual_aliases:
-            if va.strip_params:
-                warnings.append(
-                    f"VirtualAlias {va.alias_id!r} specifies strip_params={va.strip_params}, "
-                    "but llama-swap filters.stripParams is slot-scoped; set strip_params on slot.runtime instead."
-                )
-            if va.is_parameterized:
-                params = dict(va.set_params)
-                if "repeat_penalty" in params and inject_sampler_via_router and "repetition_penalty" not in params:
-                    params["repetition_penalty"] = params.pop("repeat_penalty")
-                # Translate model_name-routed LoRA aliases (e.g. vLLM --lora-modules) to `model: <lora_id>`
-                if lora_routing_mode == "model_name":
-                    if "lora_id" in params:
-                        params["model"] = str(params.pop("lora_id"))
-                        has_lora_model_override = True
-                    elif isinstance(params.get("lora"), list) and params["lora"]:
-                        first = params["lora"][0]
-                        if isinstance(first, dict) and first.get("id") in loaded_lora_by_id:
-                            params.pop("lora")
-                            params["model"] = loaded_lora_by_id[first["id"]]
-                            has_lora_model_override = True
-                    elif isinstance(params.get("lora"), str) and params["lora"] in loaded_lora_names:
-                        params["model"] = str(params.pop("lora"))
-                        has_lora_model_override = True
-                if inject_sampler_via_router:
-                    params = {**sampler_non_null, **params}
-                set_params_by_id[va.alias_id] = params
-            else:
-                if inject_sampler_via_router:
-                    set_params_by_id[va.alias_id] = dict(sampler_non_null)
-                else:
-                    plain_aliases.append(va.alias_id)
-
-        # For `model_name`-routed engines (e.g., vLLM `--served-model-name <slot_id>`):
-        # - When no LoRA VirtualAlias overrides `model`, emit `useModelName: <slot_id>` so RoleAliases
-        #   and VirtualAliases never send unknown model IDs to vLLM.
-        # - When a LoRA VirtualAlias DOES override `model`, omit top-level `useModelName` (which would
-        #   clobber per-alias `model: <lora_id>`) and ensure non-LoRA aliases route to `slot.slot_id`.
-        if lora_routing_mode == "model_name":
-            if not has_lora_model_override:
-                model_entry.setdefault("useModelName", slot.slot_id)
-            else:
-                for va_params in set_params_by_id.values():
-                    va_params.setdefault("model", slot.slot_id)
-
-        if plain_aliases:
-            model_entry["aliases"] = list(dict.fromkeys(plain_aliases))
-
         filters: dict[str, Any] = {}
         if inject_sampler_via_router:
             filters["setParams"] = dict(sampler_non_null)
-        if set_params_by_id:
-            filters["setParamsByID"] = set_params_by_id
-        dedup_strip = list(dict.fromkeys(p.strip() for p in slot_strip_params if p.strip()))
+        dedup_strip = list(dict.fromkeys(p.strip() for p in config.runtime.strip_params if p.strip()))
         if dedup_strip:
             filters["stripParams"] = ", ".join(dedup_strip)
         if filters:
             model_entry["filters"] = filters
 
-        models_section[slot.slot_id] = model_entry
-        if slot.scheduling.preload:
-            preload_slots.append(slot.slot_id)
+        models_section[config.config_id] = model_entry
+        if config.scheduling.preload:
+            preload_configs.append(config.config_id)
 
-    # Merge any extra plugin-registered models (e.g., ComfyUI sharing GPU pools)
     if extra_models:
         for model_id, model_cfg in extra_models.items():
             if model_id in models_section:
-                raise RouterCompileError(f"Plugin model ID {model_id!r} collides with existing slot")
+                raise RouterCompileError(f"Plugin model ID {model_id!r} collides with existing config")
             models_section[model_id] = dict(model_cfg)
 
-    config: dict[str, Any] = {
+    compiled_config: dict[str, Any] = {
         "healthCheckTimeout": max(120, max_startup_timeout_s),
         "includeAliasesInList": True,
         "routing": {
@@ -463,9 +367,14 @@ def compile_llama_swap_config(
         },
     }
 
-    use_auth = workspace.auth_yaml.exists() if auth_enabled is None else auth_enabled
+    if auth_enabled is not None:
+        use_auth = auth_enabled
+    elif effective_settings.router_auth_enabled is not None:
+        use_auth = bool(effective_settings.router_auth_enabled) and workspace.auth_yaml.exists()
+    else:
+        use_auth = workspace.auth_yaml.exists()
     if use_auth:
-        config["auth"] = [
+        compiled_config["auth"] = [
             {
                 "use": "authFile",
                 "settings": {
@@ -474,26 +383,22 @@ def compile_llama_swap_config(
             }
         ]
 
-    if effective_roles.modes:
-        profiles_section: dict[str, Any] = {}
-        for mode_id, mode in effective_roles.modes.items():
-            profiles_section[mode_id] = {
-                "pins": dict(mode.roles),
-            }
-        config["profiles"] = profiles_section
+    pinned = {r.id: r.config_id for r in roles.roles if r.config_id}
+    if pinned:
+        compiled_config["profiles"] = {"default": {"pins": pinned}}
 
     on_startup: dict[str, Any] = {}
-    if preload_slots:
-        on_startup["preload"] = preload_slots
-    if effective_roles.active_mode and effective_roles.active_mode in effective_roles.modes:
-        on_startup["profile"] = effective_roles.active_mode
+    if preload_configs:
+        on_startup["preload"] = preload_configs
+    if pinned:
+        on_startup["profile"] = "default"
     if on_startup:
-        config["hooks"] = {"on_startup": on_startup}
+        compiled_config["hooks"] = {"on_startup": on_startup}
 
-    config["models"] = models_section
+    compiled_config["models"] = models_section
 
-    yaml_text = yaml.safe_dump(config, sort_keys=False, allow_unicode=True)
-    return CompiledRouterConfig(config=config, yaml_text=yaml_text, warnings=warnings)
+    yaml_text = yaml.safe_dump(compiled_config, sort_keys=False, allow_unicode=True)
+    return CompiledRouterConfig(config=compiled_config, yaml_text=yaml_text, warnings=warnings)
 
 
 def make_llama_swap_validator(llama_swap_bin: Path) -> ConfigValidator:
@@ -546,6 +451,21 @@ def stage_and_promote_router_config(
             warnings=list(compiled.warnings),
             reason=f"Deferred promotion while {in_flight_requests} request(s) are in flight",
         )
+
+    if not force and active.is_file():
+        try:
+            if active.read_text(encoding="utf-8") == compiled.yaml_text:
+                pending.unlink(missing_ok=True)
+                return RouterApplyResult(
+                    status="applied",
+                    pending_path=pending,
+                    active_path=active,
+                    validated=True,
+                    warnings=list(compiled.warnings),
+                    reason="No changes; active router config already up to date",
+                )
+        except OSError:
+            pass
 
     atomic_write_text(active, compiled.yaml_text)
     pending.unlink(missing_ok=True)

@@ -39,7 +39,7 @@ AUTH_NOT_EXISTED_SENTINEL = "__NO_PRIOR_AUTH_YAML__"
 class RecoveryReport:
     was_dirty: bool = False
     restored_power_limits: dict[str, int] = field(default_factory=dict)
-    resumed_slots: list[str] = field(default_factory=list)
+    resumed_configs: list[str] = field(default_factory=list)
     auth_restored: bool = False
     cleaned_leases: list[str] = field(default_factory=list)
     reaped_workers: list[str] = field(default_factory=list)
@@ -127,25 +127,25 @@ class RecoveryJournalManager:
             self._save_unlocked(journal)
             return journal
 
-    def record_paused_slots(self, slots: list[str]) -> RecoveryJournal:
+    def record_paused_configs(self, configs: list[str]) -> RecoveryJournal:
         with self._locked():
             journal = self._load_unlocked()
-            if "*" in slots:
-                journal.paused_slots = ["*"]
-            elif "*" not in journal.paused_slots:
-                merged = list(dict.fromkeys([*journal.paused_slots, *slots]))
-                journal.paused_slots = merged
+            if "*" in configs:
+                journal.paused_configs = ["*"]
+            elif "*" not in journal.paused_configs:
+                merged = list(dict.fromkeys([*journal.paused_configs, *configs]))
+                journal.paused_configs = merged
             self._save_unlocked(journal)
             return journal
 
-    def clear_paused_slots(self, slots: list[str] | None = None) -> RecoveryJournal:
+    def clear_paused_configs(self, configs: list[str] | None = None) -> RecoveryJournal:
         with self._locked():
             journal = self._load_unlocked()
-            if slots is None or "*" in slots:
-                journal.paused_slots = []
+            if configs is None or "*" in configs:
+                journal.paused_configs = []
             else:
-                to_remove = set(slots)
-                journal.paused_slots = [s for s in journal.paused_slots if s not in to_remove]
+                to_remove = set(configs)
+                journal.paused_configs = [s for s in journal.paused_configs if s not in to_remove]
             self._save_unlocked(journal)
             return journal
 
@@ -235,7 +235,7 @@ class RecoveryJournalManager:
             cleaned_lease_ids: list[str] = []
             reaped_worker_ids: list[str] = []
             auth_succeeded = False
-            resumed_slot_set: set[str] | None = None
+            resumed_config_set: set[str] | None = None
             restored_power_keys: list[str] = []
             if journal.ephemeral_workers:
                 cleaner = ephemeral_worker_cleaner or self._default_ephemeral_cleaner
@@ -254,14 +254,14 @@ class RecoveryJournalManager:
                         report.restored_power_limits[pci_bus_id] = watts
                     except Exception as exc:
                         report.errors.append(f"power:{pci_bus_id}: {exc}")
-            # Resume paused slots BEFORE restoring auth.yaml: resumer callers
+            # Resume paused configs BEFORE restoring auth.yaml: resumer callers
             # (e.g. RouterClient) may authenticate with CHASSIS_ROUTER_ADMIN_TOKEN,
             # which is only valid in the lease-restricted auth.yaml.
-            if journal.paused_slots and router_resumer is not None:
+            if journal.paused_configs and router_resumer is not None:
                 try:
-                    await router_resumer(list(journal.paused_slots))
-                    resumed_slot_set = set(journal.paused_slots)
-                    report.resumed_slots = list(journal.paused_slots)
+                    await router_resumer(list(journal.paused_configs))
+                    resumed_config_set = set(journal.paused_configs)
+                    report.resumed_configs = list(journal.paused_configs)
                 except Exception as exc:
                     report.errors.append(f"router_resume: {exc}")
             if journal.auth_yaml_backup_path is not None and auth_restorer is not None:
@@ -288,12 +288,12 @@ class RecoveryJournalManager:
                     current.active_leases.pop(lease_id, None)
                 if auth_succeeded:
                     current.auth_yaml_backup_path = None
-                if resumed_slot_set is not None:
-                    if "*" in resumed_slot_set:
-                        current.paused_slots = []
+                if resumed_config_set is not None:
+                    if "*" in resumed_config_set:
+                        current.paused_configs = []
                     else:
-                        current.paused_slots = [
-                            s for s in current.paused_slots if s not in resumed_slot_set
+                        current.paused_configs = [
+                            s for s in current.paused_configs if s not in resumed_config_set
                         ]
                 for pci_bus_id in restored_power_keys:
                     current.baseline_power_limits_w.pop(pci_bus_id, None)

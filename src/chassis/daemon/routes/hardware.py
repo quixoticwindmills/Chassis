@@ -38,13 +38,13 @@ async def rescan_hardware(request: Request) -> dict:
                 "gpus_added": drift_report.gpus_added,
                 "gpus_removed": drift_report.gpus_removed,
                 "pci_bus_shifts": drift_report.pci_bus_shifts,
-                "affected_slots": drift_report.affected_slots,
+                "affected_configs": drift_report.affected_configs,
             },
         )
     return {
         "hardware": live_hw.model_dump(mode="json"),
         "drifted": drift_report.drifted,
-        "affected_slots": drift_report.affected_slots,
+        "affected_configs": drift_report.affected_configs,
     }
 
 

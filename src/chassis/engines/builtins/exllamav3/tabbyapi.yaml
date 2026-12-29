@@ -73,8 +73,8 @@ launch:
       model:
         model_dir: "{{artifact.parent}}"
         model_name: "{{artifact.name_file}}"
-        max_seq_len: "{{slot.runtime.n_ctx | int}}"
-        cache_size: "{{slot.runtime.n_ctx | round_down_256}}"
+        max_seq_len: "{{config.runtime.n_ctx | int}}"
+        cache_size: "{{config.runtime.n_ctx | round_down_256}}"
         cache_mode: "{{overrides.cache_mode | default(kv.k) | str}}"
         prompt_template: "{{template.path}}"
         vision: "{{true if mmproj else null}}"
@@ -86,8 +86,8 @@ launch:
         lora_dir: "{{lora.parent if lora else null}}"
         loras: "{{[{'name': lora.name, 'scaling': lora.default_scale}] if lora else null}}"
       exllamav3:
-        max_seq_len: "{{slot.runtime.n_ctx | int}}"
-        cache_size: "{{slot.runtime.n_ctx | round_down_256}}"
+        max_seq_len: "{{config.runtime.n_ctx | int}}"
+        cache_size: "{{config.runtime.n_ctx | round_down_256}}"
         cache_mode: "{{overrides.cache_mode | default(kv.k) | str}}"
       sampling: "{{sampler.non_null if sampler.non_null else null}}"
   env:

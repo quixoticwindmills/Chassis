@@ -8,9 +8,9 @@ from chassis.core.config_store import ConfigStore
 from chassis.core.models import (
     HostMemoryInfo,
     SettingsConfig,
-    SlotConfig,
-    SlotGpuBinding,
-    SlotPlacement,
+    RunConfig,
+    ConfigGpuBinding,
+    ConfigPlacement,
 )
 from chassis.core.workspace import Workspace
 from chassis.hardware.drift import reconcile_hardware_drift
@@ -99,14 +99,14 @@ def test_drift_pci_shift_and_driver_upgrade_flags_slots(tmp_path: Path) -> None:
     hw1 = probe_hardware(nvml_backend=nvml_boot1, host_memory_reader=_fixed_host_mem)
     store.save_hardware(hw1)
 
-    slot_gpu1 = SlotConfig(
-        slot_id="qwen4-35b-gpu1",
+    slot_gpu1 = RunConfig(
+        config_id="qwen4-35b-gpu1",
         status="ready",
         artifact_id="sha256:abc",
         engine_component="strata:basalt",
-        placement=SlotPlacement(
+        placement=ConfigPlacement(
             gpus=[
-                SlotGpuBinding(
+                ConfigGpuBinding(
                     pool="gpu1",
                     pci_bus_id=hw1.gpus[1].pci_bus_id,
                     gpu_uuid=hw1.gpus[1].gpu_uuid,
@@ -116,15 +116,15 @@ def test_drift_pci_shift_and_driver_upgrade_flags_slots(tmp_path: Path) -> None:
             calibrated_capacities_mib={"gpu1": 26880},
         ),
     )
-    slot_disabled = SlotConfig(
-        slot_id="disabled-slot",
+    slot_disabled = RunConfig(
+        config_id="disabled-slot",
         enabled=False,
         status="disabled",
         artifact_id="sha256:def",
         engine_component="llama.cpp:baseline",
-        placement=SlotPlacement(
+        placement=ConfigPlacement(
             gpus=[
-                SlotGpuBinding(
+                ConfigGpuBinding(
                     pool="gpu0",
                     pci_bus_id=hw1.gpus[0].pci_bus_id,
                     gpu_uuid=hw1.gpus[0].gpu_uuid,
@@ -132,8 +132,8 @@ def test_drift_pci_shift_and_driver_upgrade_flags_slots(tmp_path: Path) -> None:
             ]
         ),
     )
-    store.save_slot(slot_gpu1)
-    store.save_slot(slot_disabled)
+    store.save_config(slot_gpu1)
+    store.save_config(slot_disabled)
 
     # Simulate boot 2: driver upgraded AND GPU1 moved PCI bus ID from 0000:0a:00.0 -> 0000:0c:00.0
     nvml_boot2 = make_heterogeneous_dual_nvml(p2p_ok=True)
@@ -145,10 +145,10 @@ def test_drift_pci_shift_and_driver_upgrade_flags_slots(tmp_path: Path) -> None:
     assert report.drifted is True
     assert report.driver_changed == ("575.51.02", "580.10.01")
     assert hw2.gpus[1].gpu_uuid in report.pci_bus_shifts
-    assert "qwen4-35b-gpu1" in report.affected_slots
-    assert "disabled-slot" not in report.affected_slots
+    assert "qwen4-35b-gpu1" in report.affected_configs
+    assert "disabled-slot" not in report.affected_configs
 
-    reloaded = store.load_slot("qwen4-35b-gpu1")
+    reloaded = store.load_config("qwen4-35b-gpu1")
     assert reloaded is not None
     assert reloaded.status == "needs_recalibration"
     assert reloaded.placement.gpus[0].pci_bus_id == "0000:0c:00.0"
@@ -165,14 +165,14 @@ def test_drift_gpu_removed_and_vram_headroom_shrink(tmp_path: Path) -> None:
     hw1 = probe_hardware(nvml_backend=nvml1, host_memory_reader=_fixed_host_mem)
     store.save_hardware(hw1)
 
-    slot_gpu1 = SlotConfig(
-        slot_id="slot-5090",
+    slot_gpu1 = RunConfig(
+        config_id="slot-5090",
         status="ready",
         artifact_id="sha256:111",
         engine_component="strata:basalt",
-        placement=SlotPlacement(
+        placement=ConfigPlacement(
             gpus=[
-                SlotGpuBinding(
+                ConfigGpuBinding(
                     pool="gpu1",
                     pci_bus_id=hw1.gpus[1].pci_bus_id,
                     gpu_uuid=hw1.gpus[1].gpu_uuid,
@@ -181,7 +181,7 @@ def test_drift_gpu_removed_and_vram_headroom_shrink(tmp_path: Path) -> None:
             calibrated_capacities_mib={"gpu1": 30000},
         ),
     )
-    store.save_slot(slot_gpu1)
+    store.save_config(slot_gpu1)
 
     # Remove GPU1 on next boot
     nvml2 = FakeNVML(
@@ -193,7 +193,7 @@ def test_drift_gpu_removed_and_vram_headroom_shrink(tmp_path: Path) -> None:
     report = reconcile_hardware_drift(store, hw2)
 
     assert hw1.gpus[1].gpu_uuid in report.gpus_removed
-    reloaded = store.load_slot("slot-5090")
+    reloaded = store.load_config("slot-5090")
     assert reloaded is not None
     assert reloaded.status == "needs_recalibration"
     assert any("gpu_missing" in r for r in reloaded.drift_reasons)
@@ -326,19 +326,19 @@ def test_drift_gpu_pool_swap_rekeys_capacities_and_observed_peaks(tmp_path: Path
     hw1 = probe_hardware(nvml_backend=nvml_boot1, host_memory_reader=_fixed_host_mem)
     store.save_hardware(hw1)
 
-    slot_dual = SlotConfig(
-        slot_id="dual-swap-slot",
+    slot_dual = RunConfig(
+        config_id="dual-swap-slot",
         status="ready",
         artifact_id="sha256:swap",
         engine_component="llama.cpp:baseline",
-        placement=SlotPlacement(
+        placement=ConfigPlacement(
             gpus=[
-                SlotGpuBinding(
+                ConfigGpuBinding(
                     pool="gpu0",
                     pci_bus_id=hw1.gpus[0].pci_bus_id,
                     gpu_uuid=hw1.gpus[0].gpu_uuid,
                 ),
-                SlotGpuBinding(
+                ConfigGpuBinding(
                     pool="gpu1",
                     pci_bus_id=hw1.gpus[1].pci_bus_id,
                     gpu_uuid=hw1.gpus[1].gpu_uuid,
@@ -348,7 +348,7 @@ def test_drift_gpu_pool_swap_rekeys_capacities_and_observed_peaks(tmp_path: Path
             calibrated_capacities_mib={"gpu0": 22000, "gpu1": 30000},
         ),
     )
-    store.save_slot(slot_dual)
+    store.save_config(slot_dual)
 
     # Swap GPU enumeration order on boot 2 (gpu0 <-> gpu1)
     nvml_boot2 = FakeNVML(
@@ -364,9 +364,9 @@ def test_drift_gpu_pool_swap_rekeys_capacities_and_observed_peaks(tmp_path: Path
     report = reconcile_hardware_drift(store, hw2)
 
     assert report.drifted is True
-    assert "dual-swap-slot" in report.affected_slots
+    assert "dual-swap-slot" in report.affected_configs
 
-    reloaded = store.load_slot("dual-swap-slot")
+    reloaded = store.load_config("dual-swap-slot")
     assert reloaded is not None
     assert reloaded.status == "needs_recalibration"
     assert reloaded.placement.gpus[0].pool == "gpu1"

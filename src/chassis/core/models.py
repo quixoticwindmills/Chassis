@@ -11,7 +11,8 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 _PCI_FULL_RE = re.compile(
     r"^(?:([0-9a-fA-F]{4,8}):)?([0-9a-fA-F]{1,2}):([0-9a-fA-F]{1,2})\.([0-7])$"
 )
-_SLOT_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$")
+_CONFIG_ID_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$')
+_ROLE_ID_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$')
 
 
 def utc_now_iso() -> str:
@@ -156,13 +157,13 @@ class HardwareProfile(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Model Artifacts, Slots, VirtualAliases, Roles
+# Model Artifacts, RunConfigs, and API Roles
 # ---------------------------------------------------------------------------
 
 
 ArtifactFormat = str
 ProtocolType = Literal["openai", "anthropic"]
-SlotStatus = Literal["ready", "uncalibrated", "needs_recalibration", "disabled"]
+ConfigStatus = Literal["ready", "uncalibrated", "needs_recalibration", "disabled"]
 SandboxProfile = Literal["direct", "linux_bwrap_offline"]
 OffloadStrategy = Literal["vram_only", "moe_ram_offload", "tiered_ssd_offload"]
 
@@ -200,13 +201,13 @@ class ModelArtifact(BaseModel):
             self.quant_scheme = self.quant
 
 
-class SlotScheduling(BaseModel):
+class ConfigScheduling(BaseModel):
     evict_cost: int = 10
     ttl_seconds: int = 900
     preload: bool = False
 
 
-class SlotGpuBinding(BaseModel):
+class ConfigGpuBinding(BaseModel):
     pool: str
     pci_bus_id: str
     gpu_uuid: str
@@ -217,8 +218,8 @@ class SlotGpuBinding(BaseModel):
         return normalize_pci_bus_id(v)
 
 
-class SlotPlacement(BaseModel):
-    gpus: list[SlotGpuBinding] = Field(default_factory=list)
+class ConfigPlacement(BaseModel):
+    gpus: list[ConfigGpuBinding] = Field(default_factory=list)
     offload_strategy: OffloadStrategy = "vram_only"
     calibration_margin_pct: int = Field(default=12, ge=0, le=100)
     observed_peak_mib: dict[str, int] = Field(default_factory=dict)
@@ -236,7 +237,7 @@ class LoadedLora(BaseModel):
     default_scale: float = 0.0
 
 
-class SlotRuntime(BaseModel):
+class ConfigRuntime(BaseModel):
     n_ctx: int = Field(default=8192, gt=0)
     parallel: int = Field(default=1, ge=1)
     kv_quant: KvQuant = Field(default_factory=KvQuant)
@@ -253,16 +254,6 @@ class SlotRuntime(BaseModel):
     extra_env: dict[str, str] = Field(default_factory=dict)
 
 
-class VirtualAlias(BaseModel):
-    alias_id: str
-    strip_params: list[str] = Field(default_factory=list)
-    set_params: dict[str, Any] = Field(default_factory=dict)
-
-    @property
-    def is_parameterized(self) -> bool:
-        return bool(self.set_params)
-
-
 class SamplerSettings(BaseModel):
     temperature: float | None = Field(default=None, ge=0.0, le=5.0)
     top_p: float | None = Field(default=None, ge=0.0, le=1.0)
@@ -274,49 +265,152 @@ class SamplerSettings(BaseModel):
     seed: int | None = None
 
 
-class SlotConfig(BaseModel):
-    schema_version: int = 1
-    slot_id: str
+class RunConfig(BaseModel):
+    schema_version: int = 2
+    config_id: str
     display_name: str | None = None
     enabled: bool = True
     starred: bool = False
-    role_id: str | None = None
+    expose_in_api: bool = False
+    tags: list[str] = Field(default_factory=list)
     reasoning_mode: str = "off"
     sampler: SamplerSettings = Field(default_factory=SamplerSettings)
-
-    @field_validator("slot_id")
-    @classmethod
-    def _validate_slot_id(cls, v: str) -> str:
-        val = v.strip()
-        if ".." in val or not _SLOT_ID_RE.match(val):
-            raise ValueError(
-                f"Invalid slot_id {v!r}: must match ^[a-zA-Z0-9][a-zA-Z0-9._:-]{{0,127}}$ with no '..'"
-            )
-        return val
-    status: SlotStatus = "uncalibrated"
+    power_profile: str | None = None
+    power_limits_w: dict[str, int] = Field(default_factory=dict)
+    status: ConfigStatus = "uncalibrated"
     artifact_id: str
     engine_component: str
     protocols: list[ProtocolType] = Field(default_factory=lambda: ["openai"])
     sandbox_profile: SandboxProfile = "direct"
-    scheduling: SlotScheduling = Field(default_factory=SlotScheduling)
-    placement: SlotPlacement = Field(default_factory=SlotPlacement)
-    runtime: SlotRuntime = Field(default_factory=SlotRuntime)
-    virtual_aliases: list[VirtualAlias] = Field(default_factory=list)
+    scheduling: ConfigScheduling = Field(default_factory=ConfigScheduling)
+    placement: ConfigPlacement = Field(default_factory=ConfigPlacement)
+    runtime: ConfigRuntime = Field(default_factory=ConfigRuntime)
     drift_reasons: list[str] = Field(default_factory=list)
     tight_headroom_warning: bool = False
 
+    @field_validator("config_id")
+    @classmethod
+    def _validate_config_id(cls, v: str) -> str:
+        val = v.strip()
+        if ".." in val or not _CONFIG_ID_RE.match(val):
+            raise ValueError(
+                f"Invalid config_id {v!r}: must match ^[a-zA-Z0-9][a-zA-Z0-9._:-]{{0,127}}$ with no '..'"
+            )
+        return val
 
-class RigMode(BaseModel):
+    @field_validator("tags", mode="before")
+    @classmethod
+    def _normalize_tags(cls, v: Any) -> list[str]:
+        if v is None:
+            return []
+        seen: set[str] = set()
+        result: list[str] = []
+        for item in v:
+            tag = str(item).strip()
+            if tag and tag not in seen:
+                seen.add(tag)
+                result.append(tag)
+        return result
+
+    @field_validator("power_limits_w", mode="before")
+    @classmethod
+    def _norm_power_keys(cls, v: Any) -> dict[str, int]:
+        if not isinstance(v, dict):
+            return {}
+        return {normalize_pci_bus_id(k): int(val) for k, val in v.items()}
+
+
+DEFAULT_ROLE_PALETTE: tuple[str, ...] = (
+    "#38bdf8",
+    "#818cf8",
+    "#a78bfa",
+    "#2dd4bf",
+    "#f472b6",
+    "#22d3ee",
+    "#a3e635",
+    "#fb7185",
+)
+
+
+class ApiRole(BaseModel):
+    id: str
     label: str
-    power_profile: str | None = None
-    disable_ttl_eviction: bool = False
-    roles: dict[str, str] = Field(default_factory=dict)
+    color: str = "#38bdf8"
+    desc: str = ""
+    config_id: str | None = None
+
+    @field_validator("id")
+    @classmethod
+    def _validate_id(cls, v: str) -> str:
+        val = v.strip()
+        if ".." in val or not _ROLE_ID_RE.match(val):
+            raise ValueError(
+                f"Invalid role id {v!r}: must match ^[a-zA-Z0-9][a-zA-Z0-9._-]{{0,63}}$ with no '..'"
+            )
+        return val
+
+
+def default_api_roles() -> list[ApiRole]:
+    return [
+        ApiRole(id="chatting", label="Chatting", color="#38bdf8", desc="Everyday conversation, Q&A & general assistant", config_id=None),
+        ApiRole(id="coding", label="Coding", color="#818cf8", desc="Code generation, tool calling & agentic harnesses", config_id=None),
+    ]
 
 
 class RolesConfig(BaseModel):
-    schema_version: int = 1
-    active_mode: str = "daily_driver"
-    modes: dict[str, RigMode] = Field(default_factory=dict)
+    schema_version: int = 2
+    roles: list[ApiRole] = Field(default_factory=default_api_roles)
+
+    @field_validator("roles")
+    @classmethod
+    def _no_duplicate_ids(cls, v: list[ApiRole]) -> list[ApiRole]:
+        ids = [r.id for r in v]
+        if len(ids) != len(set(ids)):
+            raise ValueError(f"Duplicate role IDs: {ids}")
+        return v
+
+    def get(self, role_id: str) -> ApiRole | None:
+        for role in self.roles:
+            if role.id == role_id:
+                return role
+        return None
+
+    def upsert(self, role: ApiRole) -> ApiRole:
+        for idx, existing in enumerate(self.roles):
+            if existing.id == role.id:
+                self.roles[idx] = role
+                return role
+        self.roles.append(role)
+        return role
+
+    def remove(self, role_id: str) -> bool:
+        before = len(self.roles)
+        self.roles = [r for r in self.roles if r.id != role_id]
+        return len(self.roles) != before
+
+    def pin(self, role_id: str, config_id: str | None) -> bool:
+        role = self.get(role_id)
+        if role is None:
+            return False
+        role.config_id = config_id
+        return True
+
+    def unpin(self, role_id: str) -> bool:
+        return self.pin(role_id, None)
+
+    def unpin_config(self, config_id: str) -> list[str]:
+        unpinned: list[str] = []
+        for role in self.roles:
+            if role.config_id == config_id:
+                role.config_id = None
+                unpinned.append(role.id)
+        return unpinned
+
+    def roles_for_config(self, config_id: str) -> list[ApiRole]:
+        return [r for r in self.roles if r.config_id == config_id]
+
+    def pinned_map(self) -> dict[str, str]:
+        return {r.id: r.config_id for r in self.roles if r.config_id is not None}
 
 
 # ---------------------------------------------------------------------------
@@ -351,14 +445,6 @@ class UpstreamLock(BaseModel):
 # ---------------------------------------------------------------------------
 # Global Settings
 # ---------------------------------------------------------------------------
-
-
-class RoleDefinition(BaseModel):
-    id: str
-    label: str
-    color: str = "#60a5fa"
-    api_exposed: bool = True
-    desc: str = ""
 
 
 class PowerProfile(BaseModel):
@@ -409,60 +495,6 @@ class ModelFamiliesConfig(BaseModel):
     families: list[ModelFamilyRecord] = Field(default_factory=list)
 
 
-def _default_role_definitions() -> list[RoleDefinition]:
-    return [
-        RoleDefinition(
-            id="chatting",
-            label="Chatting",
-            color="#38bdf8",
-            api_exposed=True,
-            desc="Everyday conversation, Q&A & general assistant",
-        ),
-        RoleDefinition(
-            id="coding",
-            label="Coding",
-            color="#60a5fa",
-            api_exposed=True,
-            desc="Code generation, tool calling & agentic harnesses",
-        ),
-        RoleDefinition(
-            id="research",
-            label="Research",
-            color="#f472b6",
-            api_exposed=True,
-            desc="Deep synthesis, document reading & long-context analysis",
-        ),
-        RoleDefinition(
-            id="creative",
-            label="Creative",
-            color="#f59e0b",
-            api_exposed=True,
-            desc="Long-form prose, editing & storytelling",
-        ),
-        RoleDefinition(
-            id="planning",
-            label="Planning",
-            color="#a78bfa",
-            api_exposed=True,
-            desc="Deep reasoning, architecture & multi-step analysis",
-        ),
-        RoleDefinition(
-            id="fast",
-            label="Fast",
-            color="#2dd4bf",
-            api_exposed=True,
-            desc="Low-latency utility, routing & quick lookups",
-        ),
-        RoleDefinition(
-            id="experimental",
-            label="Experimental",
-            color="#94a3b8",
-            api_exposed=False,
-            desc="Organization-only sandbox for A/B configs",
-        ),
-    ]
-
-
 def _default_power_profiles() -> list[PowerProfile]:
     return [
         PowerProfile(id="silent", label="Silent", limits_w={}),
@@ -472,6 +504,8 @@ def _default_power_profiles() -> list[PowerProfile]:
 
 
 class SettingsConfig(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
     schema_version: int = 1
     daemon_host: str = "127.0.0.1"
     daemon_port: int = 8420
@@ -506,12 +540,13 @@ class SettingsConfig(BaseModel):
     ui_theme: str = "dark"
     temp_warn_c: int = Field(default=65, ge=30, le=95)
     temp_crit_c: int = Field(default=80, ge=40, le=105)
-    role_definitions: list[RoleDefinition] = Field(default_factory=_default_role_definitions)
     selected_engines: list[str] = Field(default_factory=lambda: ["llama.cpp:baseline"])
     pending_downloads: list[PendingDownload] = Field(default_factory=list)
     vram_drift_threshold_pct: float = Field(default=10.0, gt=0.0)
     allow_engine_python_hooks: bool = False
     require_local_auth: bool = False
+    require_remote_auth: bool = True
+    router_auth_enabled: bool | None = None
 
     @property
     def bind_mode(self) -> str:
@@ -558,7 +593,7 @@ class LeaseRecord(BaseModel):
     lease_id: str
     mode: Literal["router_exclusive", "ephemeral_worker"]
     owner: str
-    target_slot_id: str | None = None
+    target_config_id: str | None = None
     target_pools: list[str] = Field(default_factory=list)
     created_at: str = Field(default_factory=utc_now_iso)
     expires_at: str
@@ -587,7 +622,7 @@ class RecoveryJournal(BaseModel):
     schema_version: int = 1
     updated_at: str | None = None
     baseline_power_limits_w: dict[str, int] = Field(default_factory=dict)
-    paused_slots: list[str] = Field(default_factory=list)
+    paused_configs: list[str] = Field(default_factory=list)
     auth_yaml_backup_path: str | None = None
     active_leases: dict[str, LeaseRecord] = Field(default_factory=dict)
     ephemeral_workers: dict[str, EphemeralWorkerRecord] = Field(default_factory=dict)
@@ -602,7 +637,7 @@ class RecoveryJournal(BaseModel):
     def is_dirty(self) -> bool:
         return bool(
             self.baseline_power_limits_w
-            or self.paused_slots
+            or self.paused_configs
             or self.auth_yaml_backup_path
             or self.active_leases
             or self.ephemeral_workers

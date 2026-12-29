@@ -108,7 +108,7 @@ def estimate_memory_footprint(
     engine_component: str | None = None,
     registry: EngineRegistry | None = None,
 ) -> MemoryEstimate:
-    """Estimate VRAM and Host RAM MiB for a candidate slot configuration."""
+    """Estimate VRAM and Host RAM MiB for a candidate config configuration."""
     kvq = kv_quant or KvQuant()
     weights_mib = max(1, int(round(artifact.size_bytes / MIB)))
     bpt = kv_bytes_per_token(
@@ -159,7 +159,7 @@ def estimate_max_n_ctx(
     min_ctx: int = 2048,
     max_ctx_cap: int = 262144,
 ) -> int:
-    """Analytically seed maximum `n_ctx` that fits inside `target_vram_mib` for `parallel` slots."""
+    """Analytically seed maximum `n_ctx` that fits inside `target_vram_mib` for `parallel` configs."""
     kvq = kv_quant or KvQuant()
     weights_mib = max(1, int(round(artifact.size_bytes / MIB)))
     compute_overhead_mib = max(512, min(2048, int(round(weights_mib * 0.05)) + 384))

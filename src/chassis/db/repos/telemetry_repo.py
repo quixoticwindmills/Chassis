@@ -37,6 +37,8 @@ class GpuTelemetrySample:
     pcie_gen: int | None = None
     pcie_width: int | None = None
     throttle_mask: int = 0
+    gpu_util_pct: int | None = None
+    mem_util_pct: int | None = None
 
 
 @dataclass

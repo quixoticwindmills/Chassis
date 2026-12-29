@@ -13,10 +13,10 @@ import pytest
 from chassis.core.config_store import ConfigStore
 from chassis.core.models import (
     KvQuant,
-    SlotConfig,
-    SlotGpuBinding,
-    SlotPlacement,
-    SlotRuntime,
+    RunConfig,
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
 )
 from chassis.core.recovery import RecoveryJournalManager
 from chassis.core.workspace import Workspace
@@ -69,14 +69,14 @@ async def test_engine_and_router_update_assess_promote_and_rollback(tmp_path: Pa
 
     gguf = write_synthetic_gguf(tmp_path / "model.gguf", {"general.architecture": "llama"})
     artifact = inspect_gguf_artifact(gguf)
-    slot = SlotConfig(
-        slot_id="canary-slot",
+    config = RunConfig(
+        config_id="canary-config",
         status="ready",
         artifact_id=artifact.artifact_id,
         engine_component="llama.cpp:baseline",
-        placement=SlotPlacement(
+        placement=ConfigPlacement(
             gpus=[
-                SlotGpuBinding(
+                ConfigGpuBinding(
                     pool="gpu0",
                     pci_bus_id=hw.gpus[0].pci_bus_id,
                     gpu_uuid=hw.gpus[0].gpu_uuid,
@@ -84,9 +84,9 @@ async def test_engine_and_router_update_assess_promote_and_rollback(tmp_path: Pa
             ],
             calibrated_capacities_mib={"gpu0": 16000},
         ),
-        runtime=SlotRuntime(n_ctx=4096, parallel=1, kv_quant=KvQuant(k="q8_0", v="q8_0")),
+        runtime=ConfigRuntime(n_ctx=4096, parallel=1, kv_quant=KvQuant(k="q8_0", v="q8_0")),
     )
-    store.save_slot(slot)
+    store.save_config(config)
 
     engine_v1_tar = _package_tarball(tmp_path, "llama_v1", FAKE_ENGINE_SCRIPT, "bin/llama-server")
     engine_v2_tar = _package_tarball(tmp_path, "llama_v2", FAKE_ENGINE_SCRIPT, "bin/llama-server")
@@ -135,7 +135,7 @@ async def test_engine_and_router_update_assess_promote_and_rollback(tmp_path: Pa
             source=engine_v1_tar,
             binary_relpath="bin/llama-server",
             hw=hw,
-            canary_slot=slot,
+            canary_config=config,
             canary_artifact=artifact,
             required_flags={"--port", "--jinja", "--parallel"},
         )
@@ -163,7 +163,7 @@ async def test_engine_and_router_update_assess_promote_and_rollback(tmp_path: Pa
             source=engine_v2_tar,
             binary_relpath="bin/llama-server",
             hw=hw,
-            canary_slot=slot,
+            canary_config=config,
             canary_artifact=artifact,
             required_flags={"--port", "--jinja"},
         )
@@ -228,7 +228,7 @@ async def test_promote_llama_swap_restarts_detached_sibling_router(tmp_path: Pat
     settings.router_port = port
     store.save_settings(settings)
 
-    compiled = compile_llama_swap_config(workspace=ws, hw=hw, slots=[], roles=RolesConfig())
+    compiled = compile_llama_swap_config(workspace=ws, hw=hw, configs=[], roles=RolesConfig())
     stage_and_promote_router_config(workspace=ws, compiled=compiled, validator=validate_llama_swap_yaml)
 
     swap_v1_tar = _package_tarball(tmp_path, "swap_v285", FAKE_SWAP_SCRIPT, "llama-swap")

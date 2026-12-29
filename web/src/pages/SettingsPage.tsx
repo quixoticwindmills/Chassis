@@ -4,7 +4,6 @@ import { api } from "../api/client";
 import type {
   AuditEvent,
   HardwareProfile,
-  RoleDefinition,
   SettingsConfig,
   SystemStatus,
   ThemeId,
@@ -18,6 +17,7 @@ interface SettingsPageProps {
   onSaveSettings: (next: SettingsConfig) => Promise<void>;
   onThemeChange: (theme: ThemeId) => void;
   onRescanHardware: () => Promise<void>;
+  onOpenNetwork: () => void;
   onToast: (msg: string) => void;
 }
 
@@ -29,6 +29,7 @@ export function SettingsPage({
   onSaveSettings,
   onThemeChange,
   onRescanHardware,
+  onOpenNetwork,
   onToast,
 }: SettingsPageProps) {
   const [draft, setDraft] = useState<SettingsConfig>(settings);
@@ -76,38 +77,6 @@ export function SettingsPage({
     } finally {
       setSaving(false);
     }
-  };
-
-  const updateRole = (idx: number, patch: Partial<RoleDefinition>) => {
-    setDraft((prev) => {
-      const next = [...prev.role_definitions];
-      next[idx] = { ...next[idx], ...patch };
-      return { ...prev, role_definitions: next };
-    });
-  };
-
-  const addRole = () => {
-    const n = draft.role_definitions.length + 1;
-    setDraft((prev) => ({
-      ...prev,
-      role_definitions: [
-        ...prev.role_definitions,
-        {
-          id: `custom-${n}`,
-          label: `Custom ${n}`,
-          color: "#f472b6",
-          api_exposed: false,
-          desc: "Custom category",
-        },
-      ],
-    }));
-  };
-
-  const removeRole = (idx: number) => {
-    setDraft((prev) => ({
-      ...prev,
-      role_definitions: prev.role_definitions.filter((_, i) => i !== idx),
-    }));
   };
 
   const updatePowerLimit = (profileIdx: number, pci: string, rawValue: string) => {
@@ -204,8 +173,8 @@ export function SettingsPage({
 
       {/* Dynamic Hardware Drift Alert (if present) */}
       {systemStatus?.boot_drift?.drifted && (() => {
-        const rawAffected = systemStatus.boot_drift.affected_slots;
-        const affectedSlotIds = Array.isArray(rawAffected)
+        const rawAffected = systemStatus.boot_drift.affected_configs;
+        const affectedConfigIds = Array.isArray(rawAffected)
           ? rawAffected
           : rawAffected && typeof rawAffected === "object"
             ? Object.keys(rawAffected)
@@ -227,20 +196,20 @@ export function SettingsPage({
                       .{" "}
                     </span>
                   )}
-                  Affected slots:{" "}
-                  <code>{affectedSlotIds.join(", ") || "none"}</code>.
+                  Affected configs:{" "}
+                  <code>{affectedConfigIds.join(", ") || "none"}</code>.
                   Using conservative fallback capacities until recalibrated.
                 </div>
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {affectedSlotIds.map((sid) => (
+              {affectedConfigIds.map((sid) => (
                 <button
                   key={sid}
                   type="button"
                   onClick={async () => {
                     try {
-                      const res = await api.recalibrateSlot(sid);
+                      const res = await api.recalibrateConfig(sid);
                       onToast(`Queued recalibration for ${sid} (${res.run_id})`);
                     } catch (err) {
                       onToast(
@@ -265,90 +234,7 @@ export function SettingsPage({
         );
       })()}
 
-      {/* 1. Roles & Color Schema */}
-      <section className="ch-card rounded-xl p-5 space-y-4 text-xs">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="font-semibold text-sm">Roles &amp; Color Schema</h2>
-            <p className="text-[var(--ch-muted)] mt-0.5">
-              Roles group Launchpad cards and tint their accent stripe. Toggle{" "}
-              <strong>API Role</strong> to publish a role as a stable API model name in{" "}
-              <code>llama-swap</code>.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={addRole}
-            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg ch-btn"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            Add Role
-          </button>
-        </div>
-
-        <div className="space-y-2">
-          {draft.role_definitions.map((r, idx) => (
-            <div
-              key={`${r.id}-${idx}`}
-              className="p-3 rounded-lg ch-surface flex flex-wrap items-center gap-2.5"
-            >
-              <input
-                type="color"
-                value={r.color}
-                onChange={(e) => updateRole(idx, { color: e.target.value })}
-                className="w-7 h-7 rounded cursor-pointer border-0 bg-transparent shrink-0"
-                title="Role accent & card tint color"
-              />
-              <input
-                type="text"
-                value={r.label}
-                onChange={(e) => updateRole(idx, { label: e.target.value })}
-                placeholder="Label"
-                className="w-32 px-2.5 py-1.5 rounded-lg ch-btn font-medium"
-              />
-              <input
-                type="text"
-                value={r.id}
-                onChange={(e) =>
-                  updateRole(idx, {
-                    id: e.target.value.toLowerCase().replace(/[^a-z0-9._-]/g, ""),
-                  })
-                }
-                placeholder="slug"
-                className="w-36 px-2.5 py-1.5 rounded-lg ch-btn font-mono"
-              />
-              <input
-                type="text"
-                value={r.desc}
-                onChange={(e) => updateRole(idx, { desc: e.target.value })}
-                placeholder="Description"
-                className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-lg ch-btn"
-              />
-              <div className="flex items-center gap-2 shrink-0 ml-auto">
-                <label className="inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap">
-                  <input
-                    type="checkbox"
-                    checked={r.api_exposed}
-                    onChange={(e) => updateRole(idx, { api_exposed: e.target.checked })}
-                    style={{ accentColor: "var(--ch-accent)" }}
-                  />
-                  <span>API Role</span>
-                </label>
-                <button
-                  type="button"
-                  onClick={() => removeRole(idx)}
-                  className="p-1.5 rounded ch-btn-ghost text-[var(--ch-err)]"
-                  title="Remove role"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </div>
-          ))}
-        </div>
-      </section>
-
-      {/* 2. Appearance & Thermal Thresholds */}
+      {/* 1. Appearance & Thermal Thresholds */}
       <section className="ch-card rounded-xl p-5 space-y-4 text-xs">
         <div>
           <h2 className="font-semibold text-sm">Appearance &amp; Thermal Thresholds</h2>
@@ -533,155 +419,50 @@ export function SettingsPage({
         )}
       </section>
 
-      {/* 4. Networking, Auth & Hugging Face Token */}
+      {/* 4. Credentials & Hugging Face Token */}
       <section className="ch-card rounded-xl p-5 space-y-4 text-xs">
-        <div>
-          <h2 className="font-semibold text-sm">Networking &amp; Credentials</h2>
-          <p className="text-[var(--ch-muted)] mt-0.5">
-            Localhost-only by default (<code>127.0.0.1:8420</code> / <code>:8080</code>). Secrets
-            live strictly in <code>chmod 0600</code> files and never cross into worker sandboxes.
-          </p>
-        </div>
-
-        {/* Daemon & Router Bind Host / Port */}
-        <div className="p-3.5 rounded-lg ch-surface space-y-3">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            <label className="space-y-1">
-              <span className="text-[var(--ch-muted)]">Daemon Bind Host</span>
-              <input
-                type="text"
-                value={draft.daemon_host}
-                onChange={(e) =>
-                  setDraft((prev) => ({ ...prev, daemon_host: e.target.value.trim() }))
-                }
-                placeholder="127.0.0.1"
-                className="w-full px-2.5 py-1.5 rounded-lg ch-btn font-mono"
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="text-[var(--ch-muted)]">Daemon Port</span>
-              <input
-                type="number"
-                min={1}
-                max={65535}
-                value={draft.daemon_port}
-                onChange={(e) =>
-                  setDraft((prev) => ({
-                    ...prev,
-                    daemon_port: Math.max(1, Math.min(65535, Number(e.target.value) || 8420)),
-                  }))
-                }
-                className="w-full px-2.5 py-1.5 rounded-lg ch-btn font-mono"
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="text-[var(--ch-muted)]">Router Bind Host</span>
-              <input
-                type="text"
-                value={draft.router_host}
-                onChange={(e) =>
-                  setDraft((prev) => ({ ...prev, router_host: e.target.value.trim() }))
-                }
-                placeholder="127.0.0.1"
-                className="w-full px-2.5 py-1.5 rounded-lg ch-btn font-mono"
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="text-[var(--ch-muted)]">Router Port</span>
-              <input
-                type="number"
-                min={1}
-                max={65535}
-                value={draft.router_port}
-                onChange={(e) =>
-                  setDraft((prev) => ({
-                    ...prev,
-                    router_port: Math.max(1, Math.min(65535, Number(e.target.value) || 8080)),
-                  }))
-                }
-                className="w-full px-2.5 py-1.5 rounded-lg ch-btn font-mono"
-              />
-            </label>
-          </div>
-          <div className="flex items-center gap-2 text-[11px] text-[var(--ch-warn)]">
-            <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-            <span>Restart daemon/router required to apply bind address or port changes.</span>
-          </div>
-        </div>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div className="space-y-2.5">
-            <label className="flex items-start gap-2.5 p-3 rounded-lg ch-surface cursor-pointer">
-              <input
-                type="checkbox"
-                checked={draft.lan_enabled}
-                onChange={(e) => setDraft((prev) => ({ ...prev, lan_enabled: e.target.checked }))}
-                style={{ accentColor: "var(--ch-accent)" }}
-                className="mt-0.5"
-              />
-              <div>
-                <div className="font-semibold">Enable LAN Access (+ Bearer Auth)</div>
-                <div className="text-[var(--ch-muted)]">
-                  Requires <code>CHASSIS_ADMIN_TOKEN</code> in <code>secrets.env</code> for remote
-                  control-plane access (inference keys live in <code>config/auth.yaml</code>).
-                </div>
-              </div>
-            </label>
-
-            <label className="flex items-start gap-2.5 p-3 rounded-lg ch-surface cursor-pointer">
-              <input
-                type="checkbox"
-                checked={draft.tailscale_enabled}
-                onChange={(e) =>
-                  setDraft((prev) => ({ ...prev, tailscale_enabled: e.target.checked }))
-                }
-                style={{ accentColor: "var(--ch-accent)" }}
-                className="mt-0.5"
-              />
-              <div className="flex-1 space-y-1.5">
-                <div className="font-semibold">Tailscale Serve HTTPS Identity</div>
-                <input
-                  type="text"
-                  value={draft.tailscale_hostname ?? ""}
-                  onChange={(e) =>
-                    setDraft((prev) => ({
-                      ...prev,
-                      tailscale_hostname: e.target.value || null,
-                    }))
-                  }
-                  placeholder="myrig.tail1234.ts.net"
-                  className="w-full px-2.5 py-1 rounded ch-btn font-mono"
-                />
-              </div>
-            </label>
-          </div>
-
-          <div className="p-3.5 rounded-lg ch-surface space-y-2.5">
-            <div className="flex items-center justify-between">
-              <span className="font-semibold">Hugging Face Token (HF_TOKEN)</span>
-              <span className={`px-2 py-0.5 rounded-full ${hfConfigured ? "ch-pill-ok" : "ch-surface"}`}>
-                {hfConfigured ? "Configured (0600)" : "Not set"}
-              </span>
-            </div>
-            <p className="text-[var(--ch-muted)]">
-              Unlocks gated repos and authenticated downloads via EgressWatchdog.
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="font-semibold text-sm">Credentials</h2>
+            <p className="text-[var(--ch-muted)] mt-0.5">
+              Secrets live strictly in <code>chmod 0600</code> files and never cross into worker
+              sandboxes. LAN, Tailscale, and API keys live in the dedicated Network tab.
             </p>
-            <div className="flex gap-2">
-              <input
-                type="password"
-                value={hfToken}
-                onChange={(e) => setHfToken(e.target.value)}
-                placeholder="hf_..."
-                className="flex-1 px-2.5 py-1.5 rounded-lg ch-btn font-mono"
-              />
-              <button
-                type="button"
-                onClick={handleSaveHfToken}
-                className="px-3 py-1.5 rounded-lg ch-btn"
-              >
-                Save Token
-              </button>
-            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenNetwork}
+            className="px-3 py-1.5 rounded-lg ch-btn font-medium"
+          >
+            Open Network &amp; Access →
+          </button>
+        </div>
+
+        <div className="p-3.5 rounded-lg ch-surface space-y-2.5 max-w-xl">
+          <div className="flex items-center justify-between">
+            <span className="font-semibold">Hugging Face Token (HF_TOKEN)</span>
+            <span className={`px-2 py-0.5 rounded-full ${hfConfigured ? "ch-pill-ok" : "ch-surface"}`}>
+              {hfConfigured ? "Configured (0600)" : "Not set"}
+            </span>
+          </div>
+          <p className="text-[var(--ch-muted)]">
+            Unlocks gated repos and authenticated downloads via EgressWatchdog.
+          </p>
+          <div className="flex gap-2">
+            <input
+              type="password"
+              value={hfToken}
+              onChange={(e) => setHfToken(e.target.value)}
+              placeholder="hf_..."
+              className="flex-1 px-2.5 py-1.5 rounded-lg ch-btn font-mono"
+            />
+            <button
+              type="button"
+              onClick={handleSaveHfToken}
+              className="px-3 py-1.5 rounded-lg ch-btn"
+            >
+              Save Token
+            </button>
           </div>
         </div>
       </section>

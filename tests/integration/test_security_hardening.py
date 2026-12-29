@@ -196,14 +196,14 @@ def test_plugin_default_deny_secrets_injection_and_ws_scope(tmp_path: Path) -> N
         stream_token = r.json()["token"]
         h_stream = {"Authorization": f"Bearer {stream_token}"}
 
-        # Install a plugin with ONLY slots:read scope (NO telemetry:stream)
+        # Install a plugin with ONLY configs:read scope (NO telemetry:stream)
         slots_plugin = PluginManifest(
-            id="slots-only",
-            name="Slots Only",
+            id="configs-only",
+            name="Configs Only",
             version="1.0.0",
-            ui=PluginUiConfig(tab_label="Slots", route="/plugins/slots-only/"),
+            ui=PluginUiConfig(tab_label="Configs", route="/plugins/configs-only/"),
             runtime=PluginRuntimeConfig(upstream_url="http://127.0.0.1:9124"),
-            permissions=["slots:read"],
+            permissions=["configs:read"],
         )
         r2 = client.post("/api/v1/plugins", json=slots_plugin.model_dump(mode="json"))
         assert r2.status_code == 201
@@ -227,7 +227,7 @@ def test_plugin_default_deny_secrets_injection_and_ws_scope(tmp_path: Path) -> N
             ).status_code
             == 403
         )
-        assert client.delete("/api/v1/slots/some-slot", headers=h_stream).status_code == 403
+        assert client.delete("/api/v1/configs/some-config", headers=h_stream).status_code == 403
         assert client.get("/api/v1/settings", headers=h_stream).status_code == 403
         assert client.get("/api/v1/hardware", headers=h_stream).status_code == 403
         assert client.get("/api/v1/engines", headers=h_stream).status_code == 403
@@ -238,7 +238,7 @@ def test_plugin_default_deny_secrets_injection_and_ws_scope(tmp_path: Path) -> N
         bad_hf = client.post("/api/v1/hf/token", json={"token": "hf_ok\nCHASSIS_ADMIN_TOKEN=pwn"})
         assert bad_hf.status_code == 400
 
-        # WS /api/v1/stream: slots-only token (missing telemetry:stream) MUST be rejected with 4403
+        # WS /api/v1/stream: configs-only token (missing telemetry:stream) MUST be rejected with 4403
         with pytest.raises(WebSocketDisconnect) as exc_info, client.websocket_connect(
             "/api/v1/stream",
             headers={"Host": "127.0.0.1:8420"},

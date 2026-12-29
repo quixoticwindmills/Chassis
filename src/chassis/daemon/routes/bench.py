@@ -23,13 +23,13 @@ from chassis.bench.matrix import (
 from chassis.core.models import KvQuant, OffloadStrategy
 from chassis.daemon.security import require_admin, require_scope_dep
 from chassis.hardware.power import PowerControlError
-from chassis.worker.supervisor import resolve_slot_launch_assets
+from chassis.worker.supervisor import resolve_config_launch_assets
 
 router = APIRouter(prefix="/api/v1", tags=["bench"])
 
 
 class StartBenchRunRequest(BaseModel):
-    slot_id: str
+    config_id: str
     mode: str = "target_ctx"  # target_ctx | speed_floor | probe
     profile_name: str = "quick"
     power_limits_w: list[int] | None = None
@@ -60,7 +60,7 @@ class PowerApplyRequest(BaseModel):
 async def schedule_benchmark_run(
     state: Any,
     *,
-    slot: Any,
+    config: Any,
     artifact: Any,
     mode: str,
     profile_name: str,
@@ -71,23 +71,23 @@ async def schedule_benchmark_run(
 ) -> str:
     """Validate engine binary (when required), create DB run row, and launch background execution."""
     lock = state.config_store.load_upstream_lock()
-    comp_lock = lock.components.get(slot.engine_component)
+    comp_lock = lock.components.get(config.engine_component)
     engine_ver = comp_lock.active_version if comp_lock and comp_lock.active_version else "local"
 
     binary_path = None
     adapter = None
     try:
-        binary_path = state.workspace.resolve_component_binary(lock, slot.engine_component)
-        adapter = state.registry.get(slot.engine_component)
+        binary_path = state.workspace.resolve_component_binary(lock, config.engine_component)
+        adapter = state.registry.get(config.engine_component)
     except Exception as exc:
         if require_binary:
             raise HTTPException(
                 status_code=409,
-                detail=f"Engine binary for {slot.engine_component!r} is not installed or invalid: {exc}",
+                detail=f"Engine binary for {config.engine_component!r} is not installed or invalid: {exc}",
             ) from exc
 
-    template_path, lora_paths, mmproj_path = resolve_slot_launch_assets(
-        slot,
+    template_path, lora_paths, mmproj_path = resolve_config_launch_assets(
+        config,
         artifact,
         config_store=state.config_store,
         template_registry=state.template_registry,
@@ -98,7 +98,7 @@ async def schedule_benchmark_run(
         eff_artifact = eff_artifact.model_copy(update={"mmproj_path": str(mmproj_path)})
 
     run_id = await state.benchmark_runner.create_sweep_run(
-        slot=slot,
+        config=config,
         artifact=eff_artifact,
         engine_version=engine_ver,
         mode=mode,
@@ -112,7 +112,7 @@ async def schedule_benchmark_run(
         task = asyncio.create_task(
             state.benchmark_runner.execute_run(
                 run_id=run_id,
-                slot=slot,
+                config=config,
                 artifact=eff_artifact,
                 adapter=adapter,
                 binary_path=binary_path,
@@ -131,16 +131,16 @@ async def schedule_benchmark_run(
 @router.post("/benchmarks/runs", status_code=202, dependencies=[Depends(require_admin)])
 async def create_benchmark_run(body: StartBenchRunRequest, request: Request) -> dict[str, Any]:
     state = request.app.state.chassis
-    slot = state.config_store.load_slot(body.slot_id)
-    if slot is None:
-        raise HTTPException(status_code=404, detail=f"Slot {body.slot_id!r} not found")
-    artifact = state.artifact_registry.get_artifact(slot.artifact_id)
+    config = state.config_store.load_config(body.config_id)
+    if config is None:
+        raise HTTPException(status_code=404, detail=f"Config {body.config_id!r} not found")
+    artifact = state.artifact_registry.get_artifact(config.artifact_id)
     if artifact is None:
-        raise HTTPException(status_code=404, detail=f"Artifact {slot.artifact_id!r} not found")
+        raise HTTPException(status_code=404, detail=f"Artifact {config.artifact_id!r} not found")
 
     run_id = await schedule_benchmark_run(
         state,
-        slot=slot,
+        config=config,
         artifact=artifact,
         mode=body.mode,
         profile_name=body.profile_name,

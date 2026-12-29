@@ -114,10 +114,10 @@ def test_llama_swap_path_fallback_blocked_by_default(
 
     assert runner.invoke(app, ["init", "--workspace-only", "--chassis-home", str(home), "--json"]).exit_code == 0
 
-    # slot create --validate MUST fail when llama-swap is only on PATH
+    # config create --validate MUST fail when llama-swap is only on PATH
     res = runner.invoke(
         app,
-        ["slot", "create", "s1", "--artifact", "a1", "--validate", "--chassis-home", str(home), "--json"],
+        ["config", "create", "s1", "--artifact", "a1", "--validate", "--chassis-home", str(home), "--json"],
     )
     assert res.exit_code == 1
     payload = json.loads(res.output)
@@ -128,7 +128,7 @@ def test_llama_swap_path_fallback_blocked_by_default(
     res_opt = runner.invoke(
         app,
         [
-            "slot",
+            "config",
             "create",
             "s1",
             "--artifact",
@@ -229,19 +229,19 @@ def test_slot_create_gpu_and_placement_multi_gpu(
     assert runner.invoke(app, ["init", "--workspace-only", "--chassis-home", str(home), "--json"]).exit_code == 0
     assert runner.invoke(app, ["hardware", "probe", "--save", "--chassis-home", str(home), "--json"]).exit_code == 0
 
-    # Create slot pinned explicitly to gpu1
+    # Create config pinned explicitly to gpu1
     res = runner.invoke(
         app,
-        ["slot", "create", "s-gpu1", "--artifact", "a1", "--gpu", "gpu1", "--chassis-home", str(home), "--json"],
+        ["config", "create", "s-gpu1", "--artifact", "a1", "--gpu", "gpu1", "--chassis-home", str(home), "--json"],
     )
     assert res.exit_code == 0, res.output
     out = json.loads(res.output)
     assert [g["pool"] for g in out["gpus"]] == ["gpu1"]
 
-    # Update placement to both gpu0 and gpu1 via `slot placement`
+    # Update placement to both gpu0 and gpu1 via `config placement`
     res_pl = runner.invoke(
         app,
-        ["slot", "placement", "s-gpu1", "--gpu", "gpu0", "--gpu", "gpu1", "--chassis-home", str(home), "--json"],
+        ["config", "placement", "s-gpu1", "--gpu", "gpu0", "--gpu", "gpu1", "--chassis-home", str(home), "--json"],
     )
     assert res_pl.exit_code == 0, res_pl.output
     out_pl = json.loads(res_pl.output)
@@ -250,7 +250,7 @@ def test_slot_create_gpu_and_placement_multi_gpu(
     # Unknown GPU selector fails cleanly
     res_bad = runner.invoke(
         app,
-        ["slot", "placement", "s-gpu1", "--gpu", "gpu99", "--chassis-home", str(home), "--json"],
+        ["config", "placement", "s-gpu1", "--gpu", "gpu99", "--chassis-home", str(home), "--json"],
     )
     assert res_bad.exit_code == 1
 
@@ -380,9 +380,9 @@ def test_bench_quick_exercises_real_runner_and_clean_json(
         runner.invoke(
             app,
             [
-                "slot",
+                "config",
                 "create",
-                "tiny-slot",
+                "tiny-config",
                 "--artifact",
                 artifact_id,
                 "--engine",
@@ -406,11 +406,11 @@ def test_bench_quick_exercises_real_runner_and_clean_json(
             Path(lp).parent.mkdir(parents=True, exist_ok=True)
             Path(lp).write_text("simulated worker stderr\n", encoding="utf-8")
         # Simulate calibration writeback
-        sl = self.config_store.load_slot(kwargs["slot"].slot_id)
+        sl = self.config_store.load_config((kwargs.get("config") or kwargs.get("slot")).config_id)
         assert sl is not None
         sl.placement.calibrated_capacities_mib = {"gpu0": 8192}
         sl.status = "ready"
-        self.config_store.save_slot(sl)
+        self.config_store.save_config(sl)
         return {
             "run_id": kwargs["run_id"],
             "status": "completed",
@@ -422,11 +422,14 @@ def test_bench_quick_exercises_real_runner_and_clean_json(
             "calibrated_capacities_mib": {"gpu0": 8192},
         }
 
+    async def _fake_create_sweep_run(self: BenchmarkRunner, **kwargs: Any) -> str:
+        return "run-test"
+    monkeypatch.setattr(BenchmarkRunner, "create_sweep_run", _fake_create_sweep_run)
     monkeypatch.setattr(BenchmarkRunner, "execute_run", _fake_execute_run)
 
     res = runner.invoke(
         app,
-        ["bench", "quick", "--slot", "tiny-slot", "--calibrate", "--chassis-home", str(home), "--json"],
+        ["bench", "quick", "--config", "tiny-config", "--calibrate", "--chassis-home", str(home), "--json"],
     )
     assert res.exit_code == 0, res.output
     # Output MUST be strictly valid JSON with zero leading noise
@@ -519,21 +522,21 @@ def test_cli_crud_symmetry_and_json_parity(
     assert rm_res.exit_code == 0, rm_res.output
     assert str(models_dir.resolve()) not in json.loads(rm_res.output)["roots"]
 
-    # slot create -> show -> disable -> enable -> role set/unset -> delete
-    assert runner.invoke(app, ["slot", "create", "s-crud", "--artifact", "a1", "--chassis-home", str(home), "--json"]).exit_code == 0
+    # config create -> show -> disable -> enable -> role set/unset -> delete
+    assert runner.invoke(app, ["config", "create", "s-crud", "--artifact", "a1", "--chassis-home", str(home), "--json"]).exit_code == 0
 
-    show_res = runner.invoke(app, ["slot", "show", "s-crud", "--chassis-home", str(home), "--json"])
-    assert show_res.exit_code == 0 and json.loads(show_res.output)["slot_id"] == "s-crud"
+    show_res = runner.invoke(app, ["config", "show", "s-crud", "--chassis-home", str(home), "--json"])
+    assert show_res.exit_code == 0 and json.loads(show_res.output)["config_id"] == "s-crud"
 
-    dis_res = runner.invoke(app, ["slot", "disable", "s-crud", "--chassis-home", str(home), "--json"])
+    dis_res = runner.invoke(app, ["config", "disable", "s-crud", "--chassis-home", str(home), "--json"])
     assert dis_res.exit_code == 0 and json.loads(dis_res.output)["enabled"] is False
 
-    en_res = runner.invoke(app, ["slot", "enable", "s-crud", "--chassis-home", str(home), "--json"])
+    en_res = runner.invoke(app, ["config", "enable", "s-crud", "--chassis-home", str(home), "--json"])
     assert en_res.exit_code == 0 and json.loads(en_res.output)["enabled"] is True
 
     assert runner.invoke(app, ["role", "set", "chatting", "s-crud", "--chassis-home", str(home), "--json"]).exit_code == 0
     unset_res = runner.invoke(app, ["role", "unset", "chatting", "--chassis-home", str(home), "--json"])
-    assert unset_res.exit_code == 0 and json.loads(unset_res.output)["removed"] is True
+    assert unset_res.exit_code == 0 and json.loads(unset_res.output)["config_id"] is None
 
     # Stage confined fake llama-swap and verify `router apply`
     ws = Workspace(home)
@@ -563,7 +566,7 @@ def test_cli_crud_symmetry_and_json_parity(
     assert apply_res.exit_code == 0, apply_res.output
     assert json.loads(apply_res.output)["applied"] is True
 
-    del_res = runner.invoke(app, ["slot", "delete", "s-crud", "--validate", "--chassis-home", str(home), "--json"])
+    del_res = runner.invoke(app, ["config", "delete", "s-crud", "--validate", "--chassis-home", str(home), "--json"])
     assert del_res.exit_code == 0, del_res.output
     assert json.loads(del_res.output)["deleted"] is True
 
@@ -601,11 +604,11 @@ def test_slot_create_and_configure_cli_ergonomics_and_sibling_drafter(
     assert artifacts[0]["drafter_path"] == str(draft_gguf.resolve())
     artifact_id = artifacts[0]["artifact_id"]
 
-    # 2. slot create with --kv-quant, --drafter, --engine-override, --extra-arg, --extra-env, --gpu
+    # 2. config create with --kv-quant, --drafter, --engine-override, --extra-arg, --extra-env, --gpu
     create_res = runner.invoke(
         app,
         [
-            "slot",
+            "config",
             "create",
             "coding-ora",
             "--artifact",
@@ -652,11 +655,11 @@ def test_slot_create_and_configure_cli_ergonomics_and_sibling_drafter(
     assert rt["extra_args"] == ["--flash-attn", "on"]
     assert rt["extra_env"] == {"LLAMA_TEST": "1"}
 
-    # 3. slot configure updates K:V pair, removes override via null, and clears drafter
+    # 3. config configure updates K:V pair, removes override via null, and clears drafter
     cfg_res = runner.invoke(
         app,
         [
-            "slot",
+            "config",
             "configure",
             "coding-ora",
             "--n-ctx",
@@ -687,14 +690,14 @@ def test_slot_create_and_configure_cli_ergonomics_and_sibling_drafter(
     # 4. Invalid --drafter or malformed --engine-override exits 1 cleanly
     bad_drafter = runner.invoke(
         app,
-        ["slot", "create", "bad1", "--drafter", str(tmp_path / "missing.gguf"), "--chassis-home", str(home), "--json"],
+        ["config", "create", "bad1", "--drafter", str(tmp_path / "missing.gguf"), "--chassis-home", str(home), "--json"],
     )
     assert bad_drafter.exit_code == 1
     assert "does not exist" in json.loads(bad_drafter.output)["error"]
 
     bad_override = runner.invoke(
         app,
-        ["slot", "configure", "coding-ora", "--engine-override", "no_equals", "--chassis-home", str(home), "--json"],
+        ["config", "configure", "coding-ora", "--engine-override", "no_equals", "--chassis-home", str(home), "--json"],
     )
     assert bad_override.exit_code == 1
     assert "KEY=VALUE" in json.loads(bad_override.output)["error"]

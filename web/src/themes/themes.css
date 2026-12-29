@@ -10,15 +10,17 @@
   --ch-card-border: #27272a;
   --ch-fg: #f4f4f5;
   --ch-muted: #a1a1aa;
-  --ch-accent: #38bdf8;
+  --ch-accent: #f59e0b;
+  --ch-accent-hover: #fbbf24;
   --ch-accent-fg: #09090b;
   --ch-success: #34d399;
-  --ch-warn: #fbbf24;
+  --ch-warn: #fb923c;
   --ch-err: #f87171;
-  --bar-weights: #38bdf8;
+  --bar-weights: #5898dc;
   --bar-kv: #a78bfa;
   --bar-overhead: #52525b;
   --bar-ram: #34d399;
+  --bar-sys-ram: #6b8299;
 }
 
 :root[data-theme="light"] {
@@ -30,15 +32,17 @@
   --ch-card-border: #dce2ec;
   --ch-fg: #141a24;
   --ch-muted: #5c687c;
-  --ch-accent: #2563eb;
+  --ch-accent: #d97706;
+  --ch-accent-hover: #b45309;
   --ch-accent-fg: #ffffff;
   --ch-success: #059669;
-  --ch-warn: #d97706;
+  --ch-warn: #ea580c;
   --ch-err: #dc2626;
   --bar-weights: #2563eb;
   --bar-kv: #9333ea;
   --bar-overhead: #94a3b8;
   --bar-ram: #0d9488;
+  --bar-sys-ram: #64748b;
 }
 
 :root[data-theme="catppuccin"] {
@@ -59,6 +63,7 @@
   --bar-kv: #cba6f7;
   --bar-overhead: #6c7086;
   --bar-ram: #94e2d5;
+  --bar-sys-ram: #7f91a8;
 }
 
 :root[data-theme="tokyo-night"] {
@@ -79,6 +84,7 @@
   --bar-kv: #bb9af7;
   --bar-overhead: #565f89;
   --bar-ram: #73daca;
+  --bar-sys-ram: #6f82a3;
 }
 
 :root[data-theme="nord"] {
@@ -99,6 +105,7 @@
   --bar-kv: #b48ead;
   --bar-overhead: #6c7a96;
   --bar-ram: #a3be8c;
+  --bar-sys-ram: #7b8ea6;
 }
 
 body {
@@ -126,16 +133,16 @@ pre {
   border-color: var(--ch-accent);
 }
 
-/* Apollo-style restrained cards: crisp surface + 2px left accent stripe, minimal color wash */
+/* Apollo-style restrained cards: crisp surface + 2px left role stripe when pinned, neutral when unpinned */
 .ch-role-card {
   background-color: var(--ch-card);
   border: 1px solid var(--ch-card-border);
-  border-left: 2px solid var(--role-color, var(--ch-accent));
+  border-left: 2px solid var(--role-color, var(--ch-card-border));
   transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
 }
 
 .ch-role-card:hover {
-  border-color: var(--role-color, var(--ch-accent));
+  border-color: var(--role-color, color-mix(in srgb, var(--ch-accent) 65%, var(--ch-card-border)));
 }
 
 .ch-surface {
@@ -172,10 +179,11 @@ pre {
   background-color: var(--ch-accent);
   border: 1px solid var(--ch-accent);
   color: var(--ch-accent-fg);
-  transition: opacity 120ms ease;
+  transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
 }
 .ch-btn-primary:hover {
-  opacity: 0.9;
+  background-color: var(--ch-accent-hover, color-mix(in srgb, var(--ch-accent) 88%, white));
+  border-color: var(--ch-accent-hover, color-mix(in srgb, var(--ch-accent) 88%, white));
 }
 
 .ch-btn-running {

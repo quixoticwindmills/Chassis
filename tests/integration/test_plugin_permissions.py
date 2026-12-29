@@ -80,7 +80,7 @@ def test_plugin_scoped_permissions_proxy_and_sandboxed_iframe(tmp_path: Path) ->
                     mount_mode="sandboxed_iframe",
                 ),
                 runtime=PluginRuntimeConfig(upstream_url="http://127.0.0.1:9999"),
-                permissions=["slots:read"],
+                permissions=["configs:read"],
             )
             r_tp = client.post("/api/v1/plugins", json=third_party.model_dump(mode="json"))
             assert r_tp.status_code == 201
@@ -91,7 +91,7 @@ def test_plugin_scoped_permissions_proxy_and_sandboxed_iframe(tmp_path: Path) ->
             r_forbid_lease = client.post(
                 "/api/v1/leases",
                 headers={"Authorization": f"Bearer {canary_token}"},
-                json={"mode": "router_exclusive", "target_slot_id": "nonexistent"},
+                json={"mode": "router_exclusive", "target_config_id": "nonexistent"},
             )
             assert r_forbid_lease.status_code == 403
 
@@ -103,9 +103,9 @@ def test_plugin_scoped_permissions_proxy_and_sandboxed_iframe(tmp_path: Path) ->
             )
             assert r_forbid_power.status_code == 403
 
-            # - Chariot (has slots:read) CAN read GET /api/v1/slots
+            # - Chariot (has configs:read) CAN read GET /api/v1/configs
             r_ok_slots = client.get(
-                "/api/v1/slots",
+                "/api/v1/configs",
                 headers={"Authorization": f"Bearer {chariot_token}"},
             )
             assert r_ok_slots.status_code == 200

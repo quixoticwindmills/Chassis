@@ -57,7 +57,7 @@ def render_readiness_checklist(hw: HardwareProfile) -> str:
             lines.append(f"  ✓ Kernel P2P     : UNLOCKED / READY ({len(hw.p2p_links)} pair(s) OK, module={mod_type})")
         else:
             lines.append(
-                f"  ⚠ Kernel P2P     : LOCKED / UNAVAILABLE (module={mod_type}) — multi-GPU slots will auto-gate P2P"
+                f"  ⚠ Kernel P2P     : LOCKED / UNAVAILABLE (module={mod_type}) — multi-GPU configs will auto-gate P2P"
             )
             lines.append(f"      Unlock instructions: {KERNEL_P2P_UNLOCK_URL}")
     elif len(hw.gpus) == 1:

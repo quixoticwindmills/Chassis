@@ -65,7 +65,7 @@ def _generate_segment(index: int, seed: int) -> str:
         )
     elif lang == "rust":
         code = (
-            f"fn slot_{tag}(cap: usize) -> usize {{\n"
+            f"fn config_{tag}(cap: usize) -> usize {{\n"
             f"    cap.saturating_sub({metric_a}).saturating_add({(h[15] % 64) + 1})\n"
             f"}}"
         )

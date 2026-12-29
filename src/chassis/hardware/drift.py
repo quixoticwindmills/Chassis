@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from chassis.core.config_store import ConfigStore
-from chassis.core.models import HardwareProfile, SlotConfig
+from chassis.core.models import HardwareProfile, RunConfig
 
 
 @dataclass
@@ -16,7 +16,7 @@ class HardwareDriftReport:
     gpus_removed: list[str] = field(default_factory=list)
     pci_bus_shifts: dict[str, tuple[str, str]] = field(default_factory=dict)
     p2p_changed: tuple[bool, bool] | None = None
-    affected_slots: dict[str, list[str]] = field(default_factory=dict)
+    affected_configs: dict[str, list[str]] = field(default_factory=dict)
 
 
 def _rekey_pool_map(values: dict[str, int], remap: dict[str, str]) -> dict[str, int]:
@@ -27,15 +27,15 @@ def _rekey_pool_map(values: dict[str, int], remap: dict[str, str]) -> dict[str, 
 def detect_hardware_drift(
     previous: HardwareProfile | None,
     current: HardwareProfile,
-    slots: list[SlotConfig],
-) -> tuple[HardwareDriftReport, list[SlotConfig]]:
-    """Compare live hardware against saved hardware.json and flag affected slots.
+    configs: list[RunConfig],
+) -> tuple[HardwareDriftReport, list[RunConfig]]:
+    """Compare live hardware against saved hardware.json and flag affected configs.
 
-    Returns `(report, mutated_slots)` where `mutated_slots` are slots updated in memory
+    Returns `(report, mutated_configs)` where `mutated_configs` are configs updated in memory
     (caller persists them via ConfigStore).
     """
     report = HardwareDriftReport()
-    mutated_slots: list[SlotConfig] = []
+    mutated_configs: list[RunConfig] = []
 
     current_by_uuid = {g.gpu_uuid: g for g in current.gpus}
 
@@ -66,25 +66,25 @@ def detect_hardware_drift(
             report.p2p_changed = (previous.p2p_ready, current.p2p_ready)
             report.drifted = True
 
-    # Evaluate every slot against the live hardware profile & global drift events
-    for slot in slots:
-        if slot.status == "disabled":
+    # Evaluate every config against the live hardware profile & global drift events
+    for config in configs:
+        if config.status == "disabled":
             continue
 
         reasons: list[str] = []
-        slot_changed = False
+        config_changed = False
 
-        if report.driver_changed is not None and slot.placement.gpus:
+        if report.driver_changed is not None and config.placement.gpus:
             old_drv, new_drv = report.driver_changed
             reasons.append(f"driver_version_changed:{old_drv}->{new_drv}")
 
-        if report.p2p_changed is not None and len(slot.placement.gpus) > 1:
+        if report.p2p_changed is not None and len(config.placement.gpus) > 1:
             old_p2p, new_p2p = report.p2p_changed
             reasons.append(f"p2p_status_changed:{old_p2p}->{new_p2p}")
 
         pool_remap: dict[str, str] = {}
         live_bindings = []
-        for binding in slot.placement.gpus:
+        for binding in config.placement.gpus:
             live_gpu = current_by_uuid.get(binding.gpu_uuid)
             if live_gpu is None:
                 reasons.append(f"gpu_missing:{binding.gpu_uuid}")
@@ -96,7 +96,7 @@ def detect_hardware_drift(
                     f"pci_bus_shifted:{binding.gpu_uuid}:{binding.pci_bus_id}->{live_gpu.pci_bus_id}"
                 )
                 binding.pci_bus_id = live_gpu.pci_bus_id
-                slot_changed = True
+                config_changed = True
                 report.drifted = True
 
             if binding.pool != live_gpu.pool:
@@ -105,23 +105,23 @@ def detect_hardware_drift(
                 )
                 pool_remap[binding.pool] = live_gpu.pool
                 binding.pool = live_gpu.pool
-                slot_changed = True
+                config_changed = True
                 report.drifted = True
 
             live_bindings.append(live_gpu)
 
         if pool_remap:
-            if slot.placement.calibrated_capacities_mib:
-                slot.placement.calibrated_capacities_mib = _rekey_pool_map(
-                    slot.placement.calibrated_capacities_mib, pool_remap
+            if config.placement.calibrated_capacities_mib:
+                config.placement.calibrated_capacities_mib = _rekey_pool_map(
+                    config.placement.calibrated_capacities_mib, pool_remap
                 )
-            if slot.placement.observed_peak_mib:
-                slot.placement.observed_peak_mib = _rekey_pool_map(
-                    slot.placement.observed_peak_mib, pool_remap
+            if config.placement.observed_peak_mib:
+                config.placement.observed_peak_mib = _rekey_pool_map(
+                    config.placement.observed_peak_mib, pool_remap
                 )
 
         for live_gpu in live_bindings:
-            calibrated = slot.placement.calibrated_capacities_mib.get(live_gpu.pool)
+            calibrated = config.placement.calibrated_capacities_mib.get(live_gpu.pool)
             if calibrated is not None and calibrated > live_gpu.vram_usable_mib:
                 reasons.append(
                     f"vram_usable_below_calibrated:{live_gpu.pool}:"
@@ -130,28 +130,28 @@ def detect_hardware_drift(
                 report.drifted = True
 
         if reasons:
-            report.affected_slots[slot.slot_id] = reasons
-            merged_reasons = list(dict.fromkeys([*slot.drift_reasons, *reasons]))
-            if slot.status != "needs_recalibration" or merged_reasons != slot.drift_reasons:
-                slot.status = "needs_recalibration"
-                slot.drift_reasons = merged_reasons
-                slot_changed = True
-            if slot_changed:
-                mutated_slots.append(slot)
+            report.affected_configs[config.config_id] = reasons
+            merged_reasons = list(dict.fromkeys([*config.drift_reasons, *reasons]))
+            if config.status != "needs_recalibration" or merged_reasons != config.drift_reasons:
+                config.status = "needs_recalibration"
+                config.drift_reasons = merged_reasons
+                config_changed = True
+            if config_changed:
+                mutated_configs.append(config)
 
-    return report, mutated_slots
+    return report, mutated_configs
 
 
 def reconcile_hardware_drift(
     store: ConfigStore,
     current: HardwareProfile,
 ) -> HardwareDriftReport:
-    """Load saved hardware.json + slots, detect drift, flag affected slots, and save hardware.json."""
+    """Load saved hardware.json + configs, detect drift, flag affected configs, and save hardware.json."""
     previous = store.load_hardware()
-    slots = store.list_slots()
-    report, mutated_slots = detect_hardware_drift(previous, current, slots)
+    configs = store.list_configs()
+    report, mutated_configs = detect_hardware_drift(previous, current, configs)
 
-    for slot in mutated_slots:
-        store.save_slot(slot)
+    for config in mutated_configs:
+        store.save_config(config)
     store.save_hardware(current)
     return report

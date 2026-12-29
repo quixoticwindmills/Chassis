@@ -17,10 +17,10 @@ from chassis.core.models import (
     HostMemoryInfo,
     KvQuant,
     ModelArtifact,
-    SlotConfig,
-    SlotGpuBinding,
-    SlotPlacement,
-    SlotRuntime,
+    RunConfig,
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
 )
 from chassis.core.workspace import Workspace
 from chassis.engines.base import EngineAdapter
@@ -128,17 +128,17 @@ async def test_all_engine_adapters_unified_contract(tmp_path: Path, component_id
         size_bytes=1024,
         sha256="a" * 64,
     )
-    slot = SlotConfig(
-        slot_id="contract-slot",
+    slot = RunConfig(
+        config_id="contract-slot",
         artifact_id=artifact.artifact_id,
         engine_component=component_id,
-        placement=SlotPlacement(
+        placement=ConfigPlacement(
             gpus=[
-                SlotGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid="GPU-3090"),
-                SlotGpuBinding(pool="gpu1", pci_bus_id="0000:0a:00.0", gpu_uuid="GPU-5090"),
+                ConfigGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid="GPU-3090"),
+                ConfigGpuBinding(pool="gpu1", pci_bus_id="0000:0a:00.0", gpu_uuid="GPU-5090"),
             ]
         ),
-        runtime=SlotRuntime(
+        runtime=ConfigRuntime(
             n_ctx=32768,
             parallel=2,
             kv_quant=KvQuant(k="int8", v="int8"),
@@ -148,7 +148,7 @@ async def test_all_engine_adapters_unified_contract(tmp_path: Path, component_id
 
     synth_dir = tmp_path / "synth"
     spec = adapter.build_launch_spec(
-        slot=slot,
+        config=slot,
         artifact=artifact,
         binary_path=fake_bin,
         port=18080,
@@ -289,17 +289,17 @@ async def test_basalt_ampere_predicate_and_strict_v010_schema(tmp_path: Path) ->
         size_bytes=2048,
         sha256="b" * 64,
     )
-    slot = SlotConfig(
-        slot_id="qwen4-basalt-ampere",
+    slot = RunConfig(
+        config_id="qwen4-basalt-ampere",
         artifact_id=artifact.artifact_id,
         engine_component="strata:basalt-ampere",
         reasoning_mode="high",
         sampler=SamplerSettings(temperature=0.6, top_p=0.95, repeat_penalty=1.05),
-        placement=SlotPlacement(
-            gpus=[SlotGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid="GPU-3090")],
+        placement=ConfigPlacement(
+            gpus=[ConfigGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid="GPU-3090")],
             offload_strategy="moe_ram_offload",
         ),
-        runtime=SlotRuntime(
+        runtime=ConfigRuntime(
             n_ctx=65536,
             parallel=4,
             kv_quant=KvQuant(k="k8v4", v="k8v4"),
@@ -315,7 +315,7 @@ async def test_basalt_ampere_predicate_and_strict_v010_schema(tmp_path: Path) ->
     )
 
     spec = basalt_amp.build_launch_spec(
-        slot=slot,
+        config=slot,
         artifact=artifact,
         binary_path=tmp_path / "basalt",
         port=18090,
@@ -349,7 +349,7 @@ async def test_basalt_ampere_predicate_and_strict_v010_schema(tmp_path: Path) ->
 
     # Verify Blackwell strata:basalt enforces the exact same strict v0.10.0 schema & forbidden keys
     bw_spec = basalt_bw.build_launch_spec(
-        slot=slot.model_copy(update={"engine_component": "strata:basalt"}),
+        config=slot.model_copy(update={"engine_component": "strata:basalt"}),
         artifact=artifact,
         binary_path=tmp_path / "basalt",
         port=18091,

@@ -20,12 +20,11 @@ from chassis.core.models import (
     RolesConfig,
     SamplerSettings,
     SettingsConfig,
-    SlotConfig,
-    SlotGpuBinding,
-    SlotPlacement,
-    SlotRuntime,
+    RunConfig,
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
     UpstreamLock,
-    VirtualAlias,
 )
 from chassis.core.workspace import Workspace, WorkspaceError
 from chassis.daemon.app import create_app
@@ -115,26 +114,23 @@ def test_vllm_baseline_launch_spec_and_router_lora_and_sampler_compilation(tmp_p
     lora_dir = tmp_path / "coding-peft"
     lora_dir.mkdir()
 
-    slot = SlotConfig(
-        slot_id="qwen3-vllm",
+    slot = RunConfig(
+        config_id="qwen3-vllm",
         artifact_id=artifact.artifact_id,
         engine_component="vllm:baseline",
         sampler=SamplerSettings(temperature=0.6, top_p=0.95),
-        placement=SlotPlacement(
+        placement=ConfigPlacement(
             gpus=[
-                SlotGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid="GPU-3090"),
-                SlotGpuBinding(pool="gpu1", pci_bus_id="0000:0a:00.0", gpu_uuid="GPU-5090"),
+                ConfigGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid="GPU-3090"),
+                ConfigGpuBinding(pool="gpu1", pci_bus_id="0000:0a:00.0", gpu_uuid="GPU-5090"),
             ]
         ),
-        runtime=SlotRuntime(
+        runtime=ConfigRuntime(
             n_ctx=32768,
             parallel=8,
             kv_quant=KvQuant(k="q8_0", v="q8_0"),  # Must alias safely to "auto" on vLLM!
             loaded_loras=[LoadedLora(id=0, lora_id="coding-lora", default_scale=1.0)],
         ),
-        virtual_aliases=[
-            VirtualAlias(alias_id="qwen3-vllm:coding", set_params={"lora_id": "coding-lora"}),
-        ],
     )
 
     venv_py = ws.venvs_dir / "vllm_baseline" / "v1" / "bin" / "python"
@@ -142,7 +138,7 @@ def test_vllm_baseline_launch_spec_and_router_lora_and_sampler_compilation(tmp_p
     venv_py.write_text("#!/bin/sh\n", encoding="utf-8")
 
     spec = adapter.build_launch_spec(
-        slot=slot,
+        config=slot,
         artifact=artifact,
         binary_path=venv_py,
         port=18090,
@@ -164,14 +160,11 @@ def test_vllm_baseline_launch_spec_and_router_lora_and_sampler_compilation(tmp_p
     assert spec.env_overrides.get("NCCL_P2P_DISABLE") == "1"
     assert str(ws.venvs_dir / "vllm_baseline" / "v1") in spec.ro_bind_paths
 
-    # Router compilation rewrites model_name-routed LoRA alias + forwards vLLM sampler defaults
-    compiled = compile_llama_swap_config(workspace=ws, hw=hw, slots=[slot], roles=RolesConfig(), registry=reg)
-    filters = compiled.config["models"]["qwen3-vllm"]["filters"]
-    set_params = filters["setParamsByID"]
-    assert set_params["qwen3-vllm:coding"]["model"] == "coding-lora"
-    assert set_params["qwen3-vllm:coding"]["temperature"] == 0.6
-    assert filters["setParams"]["temperature"] == 0.6
-    assert "qwen3-vllm" not in set_params
+    # Router compilation forwards vLLM sampler defaults; model_name LoRA routing uses the config ID
+    compiled = compile_llama_swap_config(workspace=ws, hw=hw, configs=[slot], roles=RolesConfig(), registry=reg)
+    entry = compiled.config["models"]["qwen3-vllm"]
+    assert entry["useModelName"] == "qwen3-vllm"
+    assert entry["filters"]["setParams"]["temperature"] == 0.6
     # Exclusive GPU pool default claims full usable pool ceiling per bound GPU
     caps = compiled.config["models"]["qwen3-vllm"]["capacities"]
     assert caps["gpu0"] == hw.gpus[0].vram_usable_mib
@@ -344,24 +337,24 @@ def test_symlink_preserving_venv_confinement_and_per_slot_compiler_resilience(tm
 
     # Per-slot compiler resilience: missing custom engine skips only that slot with a warning
     hw = _make_heterogeneous_hw()
-    healthy_slot = SlotConfig(
-        slot_id="healthy",
+    healthy_slot = RunConfig(
+        config_id="healthy",
         artifact_id="sha256:a",
         engine_component="llama.cpp:baseline",
-        placement=SlotPlacement(
-            gpus=[SlotGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid="GPU-3090")]
+        placement=ConfigPlacement(
+            gpus=[ConfigGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid="GPU-3090")]
         ),
     )
-    broken_slot = SlotConfig(
-        slot_id="broken",
+    broken_slot = RunConfig(
+        config_id="broken",
         artifact_id="sha256:b",
         engine_component="custom:deleted_engine",
-        placement=SlotPlacement(
-            gpus=[SlotGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid="GPU-3090")]
+        placement=ConfigPlacement(
+            gpus=[ConfigGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid="GPU-3090")]
         ),
     )
     compiled = compile_llama_swap_config(
-        workspace=ws, hw=hw, slots=[healthy_slot, broken_slot], roles=RolesConfig()
+        workspace=ws, hw=hw, configs=[healthy_slot, broken_slot], roles=RolesConfig()
     )
     assert "healthy" in compiled.config["models"]
     assert "broken" not in compiled.config["models"]

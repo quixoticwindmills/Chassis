@@ -17,7 +17,7 @@ import type {
   EngineSummary,
   MatrixRow,
   ModelFamily,
-  SlotConfig,
+  RunConfig,
   StagedCandidate,
   UpdatesPayload,
 } from "../types/chassis";
@@ -31,14 +31,14 @@ interface EnginesPageProps {
   updates: UpdatesPayload | null;
   engines: EngineSummary[];
   families: ModelFamily[];
-  slots: SlotConfig[];
+  configs: RunConfig[];
   matrixRows: MatrixRow[];
   selectedEngineId: string | null;
   onSelectEngine: (component: string | null) => void;
   onOpenModelsForEngine: (component: string) => void;
   onOpenBenchmarksForEngine: (component: string) => void;
   onOpenVariant: (familyId: string, artifactId: string) => void;
-  onInspectSlot: (slotId: string, tab: "overview" | "modify") => void;
+  onInspectConfig: (configId: string, tab: "overview" | "modify") => void;
   onRefreshAll: () => Promise<void>;
   onToast: (msg: string) => void;
 }
@@ -61,14 +61,14 @@ export function EnginesPage({
   updates,
   engines,
   families,
-  slots,
+  configs,
   matrixRows,
   selectedEngineId,
   onSelectEngine,
   onOpenModelsForEngine,
   onOpenBenchmarksForEngine,
   onOpenVariant,
-  onInspectSlot,
+  onInspectConfig,
   onRefreshAll,
   onToast,
 }: EnginesPageProps) {
@@ -417,9 +417,9 @@ export function EnginesPage({
             .map((v) => ({ family: fam, variant: v })),
         )
       : [];
-    const assocSlots = !isRouter
-      ? slots.filter((s) => s.engine_component === selectedEngineId)
-      : slots;
+    const assocConfigs = !isRouter
+      ? configs.filter((s) => s.engine_component === selectedEngineId)
+      : configs;
 
     return (
       <div className="space-y-6">
@@ -823,7 +823,7 @@ export function EnginesPage({
                   </thead>
                   <tbody>
                     {assocVariants.map(({ family, variant }) => {
-                      const usedCount = assocSlots.filter(
+                      const usedCount = assocConfigs.filter(
                         (s) => s.artifact_id === variant.artifact_id,
                       ).length;
                       return (
@@ -848,21 +848,21 @@ export function EnginesPage({
           </section>
         )}
 
-        {/* Associated Launch Configs */}
-        {assocSlots.length > 0 && (
+        {/* Associated Configs */}
+        {assocConfigs.length > 0 && (
           <section className="space-y-2.5">
-            <h2 className="text-sm font-semibold">Launch Configs ({assocSlots.length})</h2>
+            <h2 className="text-sm font-semibold">Configs ({assocConfigs.length})</h2>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3 text-xs">
-              {assocSlots.map((s) => (
+              {assocConfigs.map((s) => (
                 <button
-                  key={s.slot_id}
+                  key={s.config_id}
                   type="button"
-                  onClick={() => onInspectSlot(s.slot_id, "overview")}
+                  onClick={() => onInspectConfig(s.config_id, "overview")}
                   className="ch-card ch-card-interactive rounded-xl p-3.5 text-left flex items-center justify-between gap-2"
                 >
                   <div className="min-w-0">
-                    <div className="font-semibold truncate">{s.display_name || s.slot_id}</div>
-                    <div className="font-mono text-[var(--ch-muted)] mt-0.5">{s.slot_id}</div>
+                    <div className="font-semibold truncate">{s.display_name || s.config_id}</div>
+                    <div className="font-mono text-[var(--ch-muted)] mt-0.5">{s.config_id}</div>
                   </div>
                   <ChevronRight className="w-4 h-4 text-[var(--ch-muted)] shrink-0" />
                 </button>
@@ -972,7 +972,7 @@ export function EnginesPage({
                     ).length,
                   0,
                 );
-                const cfgCount = slots.filter((s) => s.engine_component === eng.id).length;
+                const cfgCount = configs.filter((s) => s.engine_component === eng.id).length;
 
                 return (
                   <div

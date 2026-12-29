@@ -197,7 +197,7 @@ class ServingSpec(BaseModel):
     exclusive_gpu_pool_default: bool = False
     upstream_model_name: str | None = None
     requires_integer_cuda_mask: bool = False
-    lora_capability: Literal["none", "per_request", "stateful_exclusive", "static_slot_only"] = "none"
+    lora_capability: Literal["none", "per_request", "stateful_exclusive", "static_config_only"] = "none"
     lora_routing_mode: Literal["llama_cpp_id", "model_name", "static_config", "none"] = "none"
 
 

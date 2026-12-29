@@ -16,9 +16,9 @@ from chassis.core.models import (
     HardwareProfile,
     HostMemoryInfo,
     ModelArtifact,
-    SlotConfig,
-    SlotPlacement,
-    SlotRuntime,
+    RunConfig,
+    ConfigPlacement,
+    ConfigRuntime,
 )
 from chassis.engines.declarative import DeclarativeEngineAdapter
 from chassis.engines.manifest import EngineManifest
@@ -72,15 +72,15 @@ def test_override_map_beats_static_launch_env(tmp_path: Path) -> None:
         path=str(art_path),
         size_bytes=4,
     )
-    slot = SlotConfig(
-        slot_id="s1",
+    slot = RunConfig(
+        config_id="s1",
         artifact_id=art.artifact_id,
         engine_component="llama.cpp:env-test",
-        placement=SlotPlacement(gpus=[]),
-        runtime=SlotRuntime(engine_config_overrides={"my_flag": False}),
+        placement=ConfigPlacement(gpus=[]),
+        runtime=ConfigRuntime(engine_config_overrides={"my_flag": False}),
     )
     spec = adapter.build_launch_spec(
-        slot=slot,
+        config=slot,
         artifact=art,
         binary_path=tmp_path / "bin",
         hw=_hw_3090(),
@@ -119,7 +119,7 @@ def test_bench_show_and_compare_cli(tmp_path: Path) -> None:
     conn = sqlite3.connect(str(db_path))
     conn.executescript(
         """
-        CREATE TABLE benchmark_runs (run_id TEXT PRIMARY KEY, slot_id TEXT, mode TEXT, status TEXT);
+        CREATE TABLE benchmark_runs (run_id TEXT PRIMARY KEY, config_id TEXT, mode TEXT, status TEXT);
         CREATE TABLE benchmark_trials (
             trial_id TEXT PRIMARY KEY, run_id TEXT, seq INTEGER, status TEXT,
             prompt_fill_tokens INTEGER, client_decode_tps REAL, engine_decode_tps REAL,

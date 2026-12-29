@@ -5,8 +5,8 @@ import type {
   MemorySimulation,
   ModelArtifact,
   ModelFamily,
-  RoleDefinition,
-  SlotConfig,
+  ApiRole,
+  RunConfig,
 } from "../types/chassis";
 
 export function fmtGiB(mib: number): string {
@@ -36,18 +36,36 @@ export function tempLabel(tempC: number | null | undefined, warnC: number, critC
   return "Cool";
 }
 
-export function findRole(roles: RoleDefinition[], roleId: string | null | undefined): RoleDefinition {
+export const ROLE_PALETTE = [
+  "#38bdf8",
+  "#818cf8",
+  "#a78bfa",
+  "#2dd4bf",
+  "#f472b6",
+  "#22d3ee",
+  "#a3e635",
+  "#fb7185",
+] as const;
+
+export function findRoleByTag(roles: ApiRole[], tag: string): ApiRole | undefined {
+  const norm = tag.trim().toLowerCase();
+  if (!norm) return undefined;
+  return roles.find((r) => r.id.toLowerCase() === norm);
+}
+
+export function findApiRole(roles: ApiRole[], roleId: string | null | undefined): ApiRole {
   const found = roles.find((r) => r.id === roleId);
   return (
     found ?? {
       id: "unassigned",
       label: "Unassigned",
       color: "#94a3b8",
-      api_exposed: false,
-      desc: "Launch configs not yet assigned to a role",
+      desc: "Configs not yet pinned to an API Role",
+      config_id: null,
     }
   );
 }
+export const findRole = findApiRole;
 
 export function kvBitsForQuant(quantName: string, engine?: EngineSummary): number {
   const key = quantName.trim().toLowerCase();
@@ -101,7 +119,7 @@ export function hfExtensionsFromEngines(engines: EngineSummary[]): string[] {
 
 export function estimateClientMemory(
   artifact: ModelArtifact | undefined,
-  slot: SlotConfig,
+  config: RunConfig,
   poolVramMib: number,
   targetRamMib: number,
   engine?: EngineSummary,
@@ -119,9 +137,9 @@ export function estimateClientMemory(
     nLayer *
     nHeadKv *
     headDim *
-    ((kvBitsForQuant(slot.runtime.kv_quant.k, engine) + kvBitsForQuant(slot.runtime.kv_quant.v, engine)) / 8.0);
+    ((kvBitsForQuant(config.runtime.kv_quant.k, engine) + kvBitsForQuant(config.runtime.kv_quant.v, engine)) / 8.0);
 
-  const nCtx = Math.max(1, Math.round(slot.runtime.n_ctx));
+  const nCtx = Math.max(1, Math.round(config.runtime.n_ctx));
   let effTokens = nCtx;
   const rawRatio = artifact?.metadata?.effective_kv_ratio;
   const rawSwa = artifact?.metadata?.sliding_window;
@@ -132,14 +150,14 @@ export function estimateClientMemory(
     }
   }
 
-  const parallel = Math.max(1, Math.round(slot.runtime.parallel));
+  const parallel = Math.max(1, Math.round(config.runtime.parallel));
   const kvCacheMib = Math.max(
     1,
     Math.round((kvBytesPerToken * effTokens * parallel) / (1024 * 1024)),
   );
   const computeOverheadMib = Math.max(512, Math.min(2048, Math.round(weightsMib * 0.05) + 384));
 
-  const offload = slot.placement.offload_strategy;
+  const offload = config.placement.offload_strategy;
   let vramWeights = weightsMib;
   let estimatedVram: number;
   let estimatedRam: number;

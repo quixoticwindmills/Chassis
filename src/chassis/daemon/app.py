@@ -22,6 +22,7 @@ from fastapi.staticfiles import StaticFiles
 from chassis import __version__
 from chassis.bench.runner import BenchmarkRunner
 from chassis.core.config_store import ConfigStore
+from chassis.core.migration import migrate_workspace_v2
 from chassis.core.models import EphemeralWorkerRecord, HardwareProfile, LeaseRecord, SettingsConfig
 from chassis.core.network import format_http_url
 from chassis.core.proc import is_pid_alive, read_process_cmdline
@@ -41,7 +42,7 @@ from chassis.daemon.routes import plugins as plugins_routes
 from chassis.daemon.routes import provenance as provenance_routes
 from chassis.daemon.routes import roles as roles_routes
 from chassis.daemon.routes import router as router_routes
-from chassis.daemon.routes import slots as slots_routes
+from chassis.daemon.routes import configs as configs_routes
 from chassis.daemon.routes import system as system_routes
 from chassis.daemon.routes import updates as updates_routes
 from chassis.daemon.routes import ws as ws_routes
@@ -180,6 +181,7 @@ class DaemonState:
         self.nvml_backend = nvml_backend
         self.stream_hub = StreamHub()
         self._config_validator_override = config_validator
+        self._prev_router_model_states: dict[str, str] = {}
 
         self.router_lifecycle = RouterLifecycleManager(workspace, settings)
         base_url = router_base_url or format_http_url(settings.router_host, settings.router_port)
@@ -288,7 +290,7 @@ class DaemonState:
             settings,
             nvml_backend=nvml_backend,
             config_store=self.config_store,
-            active_slot_ids_provider=self._running_slot_ids,
+            active_config_ids_provider=self._running_config_ids,
             on_tick=self._on_telemetry_tick,
         )
 
@@ -350,10 +352,10 @@ class DaemonState:
             self.registry.reload(allow_python_hooks=new_settings.allow_engine_python_hooks)
             self.artifact_registry.refresh_detectors(self.registry)
 
-    def _running_slot_ids(self) -> set[str]:
+    def _running_config_ids(self) -> set[str]:
         return {
-            slot_id
-            for slot_id, st in self.router_client.state.model_states.items()
+            config_id
+            for config_id, st in self.router_client.state.model_states.items()
             if st.lower() in {"ready", "running", "starting"}
         }
 
@@ -371,10 +373,35 @@ class DaemonState:
         )
 
     async def _on_router_event(self, event: RouterEvent) -> None:
-        # If boot recovery left paused slots dirty because llama-swap wasn't listening yet, replay now
-        if self.recovery.load().paused_slots and not self.lease_manager.list_leases():
+        # If boot recovery left paused configs dirty because llama-swap wasn't listening yet, replay now
+        if self.recovery.load().paused_configs and not self.lease_manager.list_leases():
             with contextlib.suppress(Exception):
-                await self.recovery.replay(router_resumer=self._resume_journal_slots)
+                await self.recovery.replay(router_resumer=self._resume_journal_configs)
+        if event.event_type in ("ProcessStateChange", "modelStatus"):
+            from chassis.daemon.routes.router import apply_config_power
+
+            pairs: list[tuple[str, str]] = []
+            data = event.data if isinstance(event.data, dict) else {}
+            inner = data.get("data")
+            if isinstance(inner, list):
+                for item in inner:
+                    if isinstance(item, dict) and item.get("id") and item.get("state"):
+                        pairs.append((str(item["id"]), str(item["state"])))
+            elif isinstance(data.get("data"), dict):
+                pass  # handled by single-model extraction below
+            if not pairs and isinstance(inner, dict) and (inner.get("model") or inner.get("id")):
+                pairs.append((str(inner.get("model") or inner.get("id")), str(inner.get("state") or inner.get("status"))))
+            if not pairs:
+                model_id = data.get("model") or data.get("id")
+                state = data.get("state") or data.get("status")
+                if model_id is not None and state is not None:
+                    pairs.append((str(model_id), str(state)))
+            for config_id, new_state in pairs:
+                prev_state = self._prev_router_model_states.get(config_id)
+                self._prev_router_model_states[config_id] = new_state
+                if new_state in {"starting", "ready"} and prev_state != new_state and prev_state != "starting":
+                    with contextlib.suppress(Exception):
+                        await apply_config_power(self, config_id)
         await self.stream_hub.broadcast(
             {
                 "type": "router_event",
@@ -384,12 +411,12 @@ class DaemonState:
             }
         )
 
-    async def _resume_journal_slots(self, slots: list[str]) -> None:
-        if "*" in slots:
+    async def _resume_journal_configs(self, configs: list[str]) -> None:
+        if "*" in configs:
             await self.router_client.resume_all()
         else:
-            for slot_id in slots:
-                await self.router_client.resume_slot(slot_id)
+            for config_id in configs:
+                await self.router_client.resume_config(config_id)
 
     def lookup_plugin_token(self, presented_token: str) -> tuple[str, set[str]] | set[str] | None:
         """Constant-time plugin Bearer token lookup returning `(actor, scopes)` via hmac.compare_digest."""
@@ -435,6 +462,7 @@ class DaemonState:
         start_router_sse: bool = True,
     ) -> None:
         self.workspace.ensure_layout()
+        migrate_workspace_v2(self.workspace)
         await self.db.open()
         await self.db.migrate()
 
@@ -447,14 +475,14 @@ class DaemonState:
                 category="drift",
                 actor="daemon",
                 action="boot_hardware_drift",
-                details={"affected_slots": self.boot_drift_report.affected_slots},
+                details={"affected_configs": self.boot_drift_report.affected_configs},
             )
 
-        # 2. Ensure sibling llama-swap is up (if configured) before replaying paused-slot recovery
+        # 2. Ensure sibling llama-swap is up (if configured) before replaying paused-config recovery
         if start_router_sse and settings.auto_start_router:
             try:
                 proc_info = await asyncio.to_thread(self.router_service.ensure_running)
-                if proc_info is not None and proc_info.running and self.recovery.load().paused_slots:
+                if proc_info is not None and proc_info.running and self.recovery.load().paused_configs:
                     # Wait briefly for newly started llama-swap to bind its HTTP socket before replaying
                     for _ in range(30):
                         if await self.router_client.health():
@@ -508,7 +536,7 @@ class DaemonState:
 
         self.boot_recovery_report = await self.recovery.replay(
             power_restorer=_restore_power,
-            router_resumer=self._resume_journal_slots,
+            router_resumer=self._resume_journal_configs,
             auth_restorer=_restore_auth,
             lease_cleaner=_clean_orphaned_lease,
             ephemeral_worker_cleaner=_clean_ephemeral_worker,
@@ -604,7 +632,7 @@ def create_app(
 
     app.include_router(hardware_routes.router)
     app.include_router(engines_routes.router)
-    app.include_router(slots_routes.router)
+    app.include_router(configs_routes.router)
     app.include_router(roles_routes.router)
     app.include_router(router_routes.router)
     app.include_router(library_routes.router)

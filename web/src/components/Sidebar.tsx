@@ -2,6 +2,7 @@ import {
   Activity,
   Box,
   Gauge,
+  Globe,
   LayoutGrid,
   PanelLeftClose,
   PanelLeftOpen,
@@ -28,6 +29,7 @@ const MAIN_ITEMS: { id: CoreTab; label: string; icon: typeof LayoutGrid; showRun
   { id: "engines", label: "Engines", icon: Zap },
   { id: "benchmarks", label: "Benchmarks", icon: Gauge },
   { id: "rig", label: "Rig", icon: Activity },
+  { id: "network", label: "Network", icon: Globe },
 ];
 
 export function Sidebar({

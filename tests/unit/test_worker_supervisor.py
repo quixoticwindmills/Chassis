@@ -26,10 +26,10 @@ from chassis.core.models import (
     HostMemoryInfo,
     LoadedLora,
     ModelArtifact,
-    SlotConfig,
-    SlotGpuBinding,
-    SlotPlacement,
-    SlotRuntime,
+    RunConfig,
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
 )
 from chassis.core.workspace import Workspace
 from chassis.engines.base import LaunchSpec
@@ -40,7 +40,7 @@ from chassis.worker.containment_windows import WindowsContainmentHandle, spawn_w
 from chassis.worker.supervisor import (
     WorkerSpecFile,
     build_worker_env,
-    resolve_slot_launch_assets,
+    resolve_config_launch_assets,
     spawn_ephemeral_worker,
 )
 from tests.fakes.gguf_builder import write_synthetic_gguf
@@ -82,11 +82,11 @@ def _free_port() -> int:
 def test_cpu_only_slot_sets_empty_cuda_visible_devices(tmp_path: Path) -> None:
     ws = Workspace(tmp_path / "ws")
     ws.ensure_layout()
-    slot = SlotConfig(
-        slot_id="cpu-slot",
+    slot = RunConfig(
+        config_id="cpu-slot",
         artifact_id="sha256:cpu",
         engine_component="llama.cpp:baseline",
-        placement=SlotPlacement(gpus=[]),
+        placement=ConfigPlacement(gpus=[]),
     )
     env = build_worker_env(slot, _hw(), ws, LaunchSpec(argv=["true"]))
     assert env["CUDA_VISIBLE_DEVICES"] == ""
@@ -99,20 +99,20 @@ def test_cpu_only_slot_sets_empty_cuda_visible_devices(tmp_path: Path) -> None:
 def test_extra_env_cannot_clobber_protected_keys(tmp_path: Path, protected_key: str) -> None:
     ws = Workspace(tmp_path / "ws")
     ws.ensure_layout()
-    slot = SlotConfig(
-        slot_id="prot-slot",
+    slot = RunConfig(
+        config_id="prot-slot",
         artifact_id="sha256:prot",
         engine_component="llama.cpp:baseline",
-        placement=SlotPlacement(
+        placement=ConfigPlacement(
             gpus=[
-                SlotGpuBinding(
+                ConfigGpuBinding(
                     pool="gpu0",
                     pci_bus_id="0000:01:00.0",
                     gpu_uuid="GPU-11111111-2222-3333-4444-555555555555",
                 )
             ]
         ),
-        runtime=SlotRuntime(extra_env={protected_key: "tampered"}),
+        runtime=ConfigRuntime(extra_env={protected_key: "tampered"}),
     )
     with pytest.raises(ValueError, match="Protected worker environment variable"):
         build_worker_env(slot, _hw(), ws, LaunchSpec(argv=["true"]))
@@ -121,21 +121,21 @@ def test_extra_env_cannot_clobber_protected_keys(tmp_path: Path, protected_key: 
 def test_tokenizers_parallelism_allowed_and_secret_keys_rejected(tmp_path: Path) -> None:
     ws = Workspace(tmp_path / "ws")
     ws.ensure_layout()
-    good_slot = SlotConfig(
-        slot_id="tok-slot",
+    good_slot = RunConfig(
+        config_id="tok-slot",
         artifact_id="sha256:tok",
         engine_component="llama.cpp:baseline",
-        runtime=SlotRuntime(extra_env={"TOKENIZERS_PARALLELISM": "false"}),
+        runtime=ConfigRuntime(extra_env={"TOKENIZERS_PARALLELISM": "false"}),
     )
     env = build_worker_env(good_slot, _hw(), ws, LaunchSpec(argv=["true"]))
     assert env["TOKENIZERS_PARALLELISM"] == "false"
 
     for bad_key in ("HF_TOKEN", "SESSION_COOKIE", "MY_API_KEY_V2", "DB_PASS_HASH"):
-        bad_slot = SlotConfig(
-            slot_id="bad-slot",
+        bad_slot = RunConfig(
+            config_id="bad-slot",
             artifact_id="sha256:bad",
             engine_component="llama.cpp:baseline",
-            runtime=SlotRuntime(extra_env={bad_key: "secret-value"}),
+            runtime=ConfigRuntime(extra_env={bad_key: "secret-value"}),
         )
         with pytest.raises(ValueError, match="Disallowed worker environment variable"):
             build_worker_env(bad_slot, _hw(), ws, LaunchSpec(argv=["true"]))
@@ -151,16 +151,16 @@ def test_missing_lora_raises_file_not_found(tmp_path: Path) -> None:
     gguf = write_synthetic_gguf(tmp_path / "base.gguf", {"general.architecture": "llama"})
     artifact = inspect_gguf_artifact(gguf)
 
-    slot = SlotConfig(
-        slot_id="lora-missing",
+    slot = RunConfig(
+        config_id="lora-missing",
         artifact_id=artifact.artifact_id,
         engine_component="llama.cpp:baseline",
-        runtime=SlotRuntime(
+        runtime=ConfigRuntime(
             loaded_loras=[LoadedLora(id=0, lora_id="does-not-exist", scale=1.0)]
         ),
     )
     with pytest.raises(FileNotFoundError, match="does-not-exist"):
-        resolve_slot_launch_assets(
+        resolve_config_launch_assets(
             slot,
             artifact,
             config_store=store,
@@ -184,15 +184,15 @@ def test_resolve_slot_launch_assets_finds_existing_lora(tmp_path: Path) -> None:
         size_bytes=123,
         sha256="123",
     )
-    slot = SlotConfig(
-        slot_id="lora-ok",
+    slot = RunConfig(
+        config_id="lora-ok",
         artifact_id=artifact.artifact_id,
         engine_component="llama.cpp:baseline",
-        runtime=SlotRuntime(
+        runtime=ConfigRuntime(
             loaded_loras=[LoadedLora(id=2, lora_id="adapter-a", scale=0.5)]
         ),
     )
-    tpl, loras, mmproj = resolve_slot_launch_assets(
+    tpl, loras, mmproj = resolve_config_launch_assets(
         slot,
         artifact,
         config_store=store,
@@ -296,7 +296,7 @@ def test_windows_assign_failure_terminates_process() -> None:
         spawn_windows_contained(
             ["true"],
             env={},
-            slot_id="s1",
+            config_id="s1",
             port=8080,
             win32_backend=_FailingAssignBackend(),
         )
@@ -313,7 +313,7 @@ def test_worker_stop_cmd_is_idempotent_on_missing_event() -> None:
         "chassis.cli.worker_cmds.signal_windows_worker_stop",
         side_effect=FileNotFoundError("event not found"),
     ):
-        res = runner.invoke(app, ["_worker-stop", "--slot", "gone", "--port", "9999"])
+        res = runner.invoke(app, ["_worker-stop", "--config", "gone", "--port", "9999"])
     assert res.exit_code == 0
 
 
@@ -338,14 +338,14 @@ async def test_spawn_ephemeral_worker_lifecycle(tmp_path: Path) -> None:
 
     gguf = write_synthetic_gguf(tmp_path / "eph.gguf", {"general.architecture": "llama"})
     artifact = inspect_gguf_artifact(gguf)
-    slot = SlotConfig(
-        slot_id="eph-slot",
+    slot = RunConfig(
+        config_id="eph-slot",
         artifact_id=artifact.artifact_id,
         engine_component="llama.cpp:baseline",
         sandbox_profile="direct",
     )
     spec = WorkerSpecFile(
-        slot=slot,
+        config=slot,
         artifact=artifact,
         binary_path=str(wrapper),
         prefer_systemd=False,

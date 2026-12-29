@@ -34,7 +34,7 @@ class UpdateAssessRequest(BaseModel):
     binary_relpath: str
     expected_sha256: str | None = None
     platform: str = "linux-amd64"
-    canary_slot_id: str | None = None
+    canary_config_id: str | None = None
 
 
 class UpdatePromoteRequest(BaseModel):
@@ -80,10 +80,10 @@ async def assess_component_update(
     request: Request,
 ) -> dict[str, Any]:
     state = request.app.state.chassis
-    canary_slot = state.config_store.load_slot(body.canary_slot_id) if body.canary_slot_id else None
+    canary_config = state.config_store.load_config(body.canary_config_id) if body.canary_config_id else None
     canary_art = (
-        state.artifact_registry.get_artifact(canary_slot.artifact_id)
-        if canary_slot is not None
+        state.artifact_registry.get_artifact(canary_config.artifact_id)
+        if canary_config is not None
         else None
     )
     try:
@@ -95,7 +95,7 @@ async def assess_component_update(
             hw=state.hardware,
             expected_sha256=body.expected_sha256,
             platform_label=body.platform,
-            canary_slot=canary_slot,
+            canary_config=canary_config,
             canary_artifact=canary_art,
         )
     except (KeyError, ValueError, FileNotFoundError) as exc:

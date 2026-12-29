@@ -91,6 +91,8 @@ export interface LiveGpuTelemetry {
   power_w: number | null;
   power_limit_w: number | null;
   throttle_mask: number;
+  gpu_util_pct?: number | null;
+  mem_util_pct?: number | null;
 }
 
 export interface LiveHostTelemetry {
@@ -99,14 +101,6 @@ export interface LiveHostTelemetry {
   ram_available_mib: number;
   swap_used_mib: number;
   cpu_pct: number;
-}
-
-export interface RoleDefinition {
-  id: string;
-  label: string;
-  color: string;
-  api_exposed: boolean;
-  desc: string;
 }
 
 export interface PowerProfile {
@@ -134,6 +128,9 @@ export interface SettingsConfig {
   allowed_lan_hosts: string[];
   tailscale_enabled: boolean;
   tailscale_hostname: string | null;
+  require_local_auth?: boolean;
+  require_remote_auth?: boolean;
+  router_auth_enabled?: boolean | null;
   display_gpu_headroom_mib: number;
   headless_gpu_headroom_mib: number;
   host_ram_reserve_mib: number;
@@ -147,7 +144,6 @@ export interface SettingsConfig {
   ui_theme: string;
   temp_warn_c: number;
   temp_crit_c: number;
-  role_definitions: RoleDefinition[];
   selected_engines?: string[];
   pending_downloads?: PendingDownload[];
   vram_drift_threshold_pct: number;
@@ -226,70 +222,76 @@ export interface SamplerSettings {
   seed: number | null;
 }
 
-export interface VirtualAlias {
-  alias_id: string;
-  strip_params?: string[];
-  set_params: Record<string, unknown>;
+export type ProtocolType = "openai" | "anthropic";
+export type SandboxProfile = "direct" | "linux_bwrap_offline";
+export type ConfigStatus = "ready" | "uncalibrated" | "needs_recalibration" | "disabled";
+export type OffloadStrategy = "vram_only" | "moe_ram_offload" | "tiered_ssd_offload";
+
+export interface ConfigScheduling {
+  evict_cost: number;
+  ttl_seconds: number;
+  preload: boolean;
+}
+export interface ConfigGpuBinding { pool: string; pci_bus_id: string; gpu_uuid: string; }
+export interface ConfigPlacement {
+  gpus: ConfigGpuBinding[];
+  offload_strategy: OffloadStrategy;
+  calibration_margin_pct: number;
+  observed_peak_mib: Record<string, number>;
+  calibrated_capacities_mib: Record<string, number>;
+}
+export interface ConfigRuntime {
+  n_ctx: number;
+  parallel: number;
+  kv_quant: { k: string; v: string };
+  chat_template_id: string | null;
+  enable_vision: boolean;
+  mmproj_path: string | null;
+  enable_drafter?: boolean;
+  drafter_path?: string | null;
+  quality_shortcuts: string[];
+  strip_params: string[];
+  loaded_loras: { id: number; lora_id: string; default_scale: number }[];
+  extra_args: string[];
+  engine_config_overrides: Record<string, unknown>;
+  extra_env: Record<string, string>;
 }
 
-export interface SlotConfig {
+export interface RunConfig {
   schema_version: number;
-  slot_id: string;
+  config_id: string;
   display_name: string | null;
   enabled: boolean;
   starred: boolean;
-  role_id: string | null;
+  expose_in_api: boolean;
+  tags: string[];
   reasoning_mode: string;
   sampler: SamplerSettings;
-  status: "ready" | "uncalibrated" | "needs_recalibration" | "disabled";
+  power_profile: string | null;
+  power_limits_w: Record<string, number>;
+  status: ConfigStatus;
   artifact_id: string;
   engine_component: string;
-  protocols: ("openai" | "anthropic")[];
-  sandbox_profile: "direct" | "linux_bwrap_offline";
-  scheduling: {
-    evict_cost: number;
-    ttl_seconds: number;
-    preload: boolean;
-  };
-  placement: {
-    gpus: { pool: string; pci_bus_id: string; gpu_uuid: string }[];
-    offload_strategy: "vram_only" | "moe_ram_offload" | "tiered_ssd_offload";
-    calibration_margin_pct: number;
-    observed_peak_mib: Record<string, number>;
-    calibrated_capacities_mib: Record<string, number>;
-  };
-  runtime: {
-    n_ctx: number;
-    parallel: number;
-    kv_quant: { k: string; v: string };
-    chat_template_id: string | null;
-    enable_vision: boolean;
-    mmproj_path: string | null;
-    enable_drafter?: boolean;
-    drafter_path?: string | null;
-    quality_shortcuts: string[];
-    strip_params: string[];
-    loaded_loras: { id: number; lora_id: string; default_scale: number }[];
-    extra_args: string[];
-    engine_config_overrides: Record<string, unknown>;
-    extra_env: Record<string, string>;
-  };
-  virtual_aliases?: VirtualAlias[];
+  protocols: ProtocolType[];
+  sandbox_profile: SandboxProfile;
+  scheduling: ConfigScheduling;
+  placement: ConfigPlacement;
+  runtime: ConfigRuntime;
   drift_reasons: string[];
   tight_headroom_warning: boolean;
 }
 
-export interface RigMode {
+export interface ApiRole {
+  id: string;
   label: string;
-  power_profile: string | null;
-  disable_ttl_eviction: boolean;
-  roles: Record<string, string>;
+  color: string;
+  desc: string;
+  config_id: string | null;
 }
 
 export interface RolesConfig {
-  schema_version: number;
-  active_mode: string;
-  modes: Record<string, RigMode>;
+  schema_version: 2;
+  roles: ApiRole[];
 }
 
 export interface RouterStatus {
@@ -304,6 +306,8 @@ export interface RouterStatus {
     connected: boolean;
     in_flight_requests: number;
     model_states: Record<string, string>;
+    paused_all?: boolean;
+    paused_models?: string[];
     last_stats?: Record<string, unknown> | null;
   };
   pending_staged: boolean;
@@ -424,7 +428,7 @@ export interface DownloadJob {
 }
 
 export interface VramDriftAlert {
-  slot_id?: string;
+  config_id?: string;
   gpu_uuid?: string;
   pool?: string;
   expected_mib?: number;
@@ -594,15 +598,33 @@ export interface SystemStatus {
     gpus_removed?: string[];
     pci_bus_shifts?: Record<string, [string, string]>;
     p2p_changed?: [boolean, boolean] | null;
-    affected_slots?: Record<string, string[]> | string[];
+    affected_configs?: Record<string, string[]> | string[];
   } | null;
   boot_recovery: {
     was_dirty: boolean;
     restored_power?: string[];
-    resumed_slots?: string[];
+    resumed_configs?: string[];
     cleaned_leases?: string[];
   } | null;
   egress_proxy_url: string | null;
+}
+
+export interface NetworkAuthKeyInfo {
+  index: number;
+  hash_prefix: string;
+  is_internal_admin: boolean;
+}
+
+export interface NetworkAuthStatus {
+  admin_token_configured: boolean;
+  daemon_token_configured: boolean;
+  require_remote_auth: boolean;
+  require_local_auth: boolean;
+  router_auth_enabled: boolean;
+  router_auth_setting: boolean | null;
+  router_auth_file_exists: boolean;
+  router_keys: NetworkAuthKeyInfo[];
+  local_ips: string[];
 }
 
 export type CoreTab =
@@ -611,5 +633,6 @@ export type CoreTab =
   | "engines"
   | "benchmarks"
   | "rig"
+  | "network"
   | "settings"
   | `plugin:${string}`;

@@ -26,23 +26,22 @@ import type {
   RolesConfig,
   RouterStatus,
   SettingsConfig,
-  SlotConfig,
+  RunConfig,
 } from "../types/chassis";
 import {
   compatibleEnginesForFormat,
   estimateClientMemory,
-  findRole,
   fmtBytesGiB,
   fmtCtx,
   fmtGiB,
   hfFileUrl,
   hfRepoUrl,
 } from "../utils/format";
-import { SlotCard } from "../components/SlotCard";
+import { ConfigCard } from "../components/ConfigCard";
 
 interface ModelsPageProps {
   families: ModelFamily[];
-  slots: SlotConfig[];
+  configs: RunConfig[];
   engines: EngineSummary[];
   templates: ChatTemplateRecord[];
   loras: LoraRecord[];
@@ -60,23 +59,22 @@ interface ModelsPageProps {
   onClearEngineFilter: () => void;
   onRefreshAll: () => Promise<void>;
   onCreateConfigForVariant: (family: ModelFamily, variant: ModelArtifact) => Promise<void>;
-  onInspectSlot: (slotId: string, tab: "overview" | "modify") => void;
-  onToggleStar: (slot: SlotConfig) => void;
-  onDuplicateSlot: (slot: SlotConfig) => void;
-  onToggleLaunch: (slot: SlotConfig, currentlyLoaded: boolean) => void;
+  onInspectConfig: (configId: string, tab: "overview" | "modify") => void;
+  onToggleStar: (config: RunConfig) => void;
+  onDuplicateConfig: (config: RunConfig) => void;
+  onToggleLaunch: (config: RunConfig, currentlyLoaded: boolean) => void;
   onOpenBenchmarksForFamily: (familyName: string) => void;
   onToast: (msg: string) => void;
 }
 
 export function ModelsPage({
   families,
-  slots,
+  configs,
   engines,
   templates,
   loras,
   matrixRows,
   hardware,
-  settings,
   roles,
   routerStatus,
   wsDownloads,
@@ -88,9 +86,9 @@ export function ModelsPage({
   onClearEngineFilter,
   onRefreshAll,
   onCreateConfigForVariant,
-  onInspectSlot,
+  onInspectConfig,
   onToggleStar,
-  onDuplicateSlot,
+  onDuplicateConfig,
   onToggleLaunch,
   onOpenBenchmarksForFamily,
   onToast,
@@ -311,8 +309,7 @@ export function ModelsPage({
 
   const gpus = hardware?.gpus ?? [];
   const targetRam = hardware?.host_memory.ram_usable_mib ?? 65536;
-  const activeMode = roles?.active_mode ?? "daily_driver";
-  const activePins = roles?.modes[activeMode]?.roles ?? {};
+  const apiRoles = roles?.roles ?? [];
   const modelStates = routerStatus?.live.model_states ?? {};
 
   const handleScan = async () => {
@@ -694,7 +691,7 @@ export function ModelsPage({
 
   // ==================== LEVEL 3: VARIANT DETAIL PAGE ====================
   if (activeFamily && activeVariant) {
-    const varSlots = slots.filter((s) => s.artifact_id === activeVariant.artifact_id);
+    const varConfigs = configs.filter((s) => s.artifact_id === activeVariant.artifact_id);
     const varBench = matrixRows.filter(
       (r) => r.artifact_sha256 === activeVariant.sha256 || r.model === activeVariant.name,
     );
@@ -770,7 +767,7 @@ export function ModelsPage({
             className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium ch-btn-primary"
           >
             <Plus className="w-3.5 h-3.5" />
-            Create Launch Config
+            Create Config
           </button>
         </div>
 
@@ -871,10 +868,10 @@ export function ModelsPage({
           </div>
         </div>
 
-        {/* Saved Launch Configs for this exact Variant */}
+        {/* Saved Configs for this exact Variant */}
         <section className="space-y-3">
           <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold">Saved Launch Configs ({varSlots.length})</h2>
+            <h2 className="text-sm font-semibold">Saved Configs ({varConfigs.length})</h2>
             <button
               type="button"
               onClick={() => onCreateConfigForVariant(activeFamily, activeVariant)}
@@ -884,51 +881,52 @@ export function ModelsPage({
               + Create Config
             </button>
           </div>
-          {varSlots.length === 0 ? (
+          {varConfigs.length === 0 ? (
             <div className="ch-surface rounded-xl p-6 text-center text-xs text-[var(--ch-muted)]">
-              No saved Launch Configs for this quant yet.
+              No saved Configs for this quant yet.
             </div>
           ) : (
             <div className="grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] gap-3.5">
-              {varSlots.map((slot) => {
-                const role = findRole(settings.role_definitions, slot.role_id);
+              {varConfigs.map((config) => {
                 const poolVram =
-                  slot.placement.gpus.reduce((acc, b) => {
+                  config.placement.gpus.reduce((acc, b) => {
                     const g = gpus.find((x) => x.pool === b.pool || x.gpu_uuid === b.gpu_uuid);
                     return acc + (g?.vram_usable_mib ?? 24576);
                   }, 0) ||
                   gpus[0]?.vram_usable_mib ||
                   24576;
-                const st = modelStates[slot.slot_id];
-                const isLoaded = st === "ready" || st === "running" || st === "starting";
+                const st = modelStates[config.config_id];
+                const isLoaded = st === "ready" || st === "running";
+                const isLoading = st === "starting" || st === "loading";
                 const matchingBench = matrixRows.filter(
                   (r) =>
                     r.source !== "community" &&
-                    r.engine === slot.engine_component &&
+                    r.engine === config.engine_component &&
                     (activeVariant.sha256 ? r.artifact_sha256 === activeVariant.sha256 : true),
                 );
                 const measuredDecodeTps = matchingBench.length
                   ? Math.max(...matchingBench.map((r) => Number(r.decode_tps ?? 0)))
                   : null;
                 return (
-                  <SlotCard
-                    key={slot.slot_id}
-                    slot={slot}
-                    role={role}
+                  <ConfigCard
+                    key={config.config_id}
+                    config={config}
+                    pinnedRoles={apiRoles.filter((r) => r.config_id === config.config_id)}
+                    allRoles={apiRoles}
                     artifact={activeVariant}
                     memorySim={estimateClientMemory(
                       activeVariant,
-                      slot,
+                      config,
                       poolVram,
                       targetRam,
-                      engines.find((e) => e.id === slot.engine_component),
+                      engines.find((e) => e.id === config.engine_component),
                     )}
                     isLoaded={isLoaded}
-                    isPinnedRole={Boolean(role.api_exposed && activePins[role.id] === slot.slot_id)}
+                    isLoading={isLoading}
                     measuredDecodeTps={measuredDecodeTps}
-                    onInspect={onInspectSlot}
+                    onInspect={onInspectConfig}
                     onToggleStar={onToggleStar}
-                    onDuplicate={onDuplicateSlot}
+                    onDuplicate={onDuplicateConfig}
                     onToggleLaunch={onToggleLaunch}
                   />
                 );
@@ -1066,7 +1064,7 @@ export function ModelsPage({
                 {activeFamily.variants.map((v) => {
                   const compatibleEngines = compatibleEnginesForFormat(v.format, engines);
                   const best = bestPerfForArtifact(v);
-                  const cfgCount = slots.filter((s) => s.artifact_id === v.artifact_id).length;
+                  const cfgCount = configs.filter((s) => s.artifact_id === v.artifact_id).length;
                   const fUrl = hfFileUrl(activeFamily.hf_repo, v.name);
                   return (
                     <tr
@@ -1246,7 +1244,7 @@ export function ModelsPage({
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Models</h1>
           <p className="text-xs text-[var(--ch-muted)] mt-0.5">
-            Model Families grouped via <code>config/model_families.json</code> — click a family to
+            Model Families inferred from artifact headers and HF metadata (or <code>config/model_families.json</code> when present) — click a family to
             inspect quants, engines, and saved configs.
           </p>
         </div>
@@ -1311,7 +1309,7 @@ export function ModelsPage({
       ) : (
         <div className="space-y-2.5">
           {visibleFamilies.map((fam) => {
-            const cfgCount = slots.filter((s) =>
+            const cfgCount = configs.filter((s) =>
               fam.variants.some((v) => v.artifact_id === s.artifact_id),
             ).length;
             const famPerfs = fam.variants

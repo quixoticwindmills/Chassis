@@ -26,10 +26,10 @@ from chassis.core.models import (
     HostMemoryInfo,
     ModelArtifact,
     SettingsConfig,
-    SlotConfig,
-    SlotGpuBinding,
-    SlotPlacement,
-    SlotRuntime,
+    RunConfig,
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
     UpstreamLock,
 )
 from chassis.core.recovery import RecoveryJournalManager
@@ -95,16 +95,16 @@ def test_router_service_fallback_estimates_computes_vram_and_moe_ram(tmp_path: P
         n_head_kv=4,
         head_dim=128,
     )
-    slot = SlotConfig(
-        slot_id="qwen3-moe",
+    slot = RunConfig(
+        config_id="qwen3-moe",
         status="uncalibrated",
         artifact_id=art.artifact_id,
         engine_component="llama.cpp:baseline",
-        placement=SlotPlacement(
-            gpus=[SlotGpuBinding(pool="gpu0", pci_bus_id="0000:01:00.0", gpu_uuid="GPU-1111")],
+        placement=ConfigPlacement(
+            gpus=[ConfigGpuBinding(pool="gpu0", pci_bus_id="0000:01:00.0", gpu_uuid="GPU-1111")],
             offload_strategy="moe_ram_offload",
         ),
-        runtime=SlotRuntime(
+        runtime=ConfigRuntime(
             n_ctx=16384,
             parallel=1,
             engine_config_overrides={"moe_ram_mib": 6144},
@@ -203,7 +203,7 @@ def test_cli_bench_share_exports_with_tuple_artifact_map(tmp_path: Path) -> None
                 run_id="run-1",
                 mode="target_ctx",
                 profile_name="quick",
-                slot_id="slot-a",
+                config_id="slot-a",
                 artifact_sha256="deadbeef1234",
                 config={},
                 status="completed",
@@ -353,8 +353,8 @@ async def test_sanity_gate_respects_slot_reasoning_mode() -> None:
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        slot = SlotConfig(
-            slot_id="non-thinking",
+        slot = RunConfig(
+            config_id="non-thinking",
             artifact_id="art-1",
             engine_component="llama.cpp:baseline",
             reasoning_mode="off",
@@ -362,7 +362,7 @@ async def test_sanity_gate_respects_slot_reasoning_mode() -> None:
         res = await run_sanity_gate(
             base_url=f"http://127.0.0.1:{port}",
             model="non-thinking",
-            slot=slot,
+            config=slot,
         )
         assert res.passed is True
         assert seen_payloads[0]["max_tokens"] == 48
@@ -478,18 +478,18 @@ async def test_telemetry_vram_drift_uses_compute_process_vram(tmp_path: Path) ->
     ws.ensure_layout()
     store = ConfigStore(ws)
 
-    slot = SlotConfig(
-        slot_id="calibrated-slot",
+    slot = RunConfig(
+        config_id="calibrated-slot",
         status="ready",
         artifact_id="art-1",
         engine_component="llama.cpp:baseline",
-        placement=SlotPlacement(
-            gpus=[SlotGpuBinding(pool="gpu0", pci_bus_id="0000:01:00.0", gpu_uuid="GPU-1111")],
+        placement=ConfigPlacement(
+            gpus=[ConfigGpuBinding(pool="gpu0", pci_bus_id="0000:01:00.0", gpu_uuid="GPU-1111")],
             observed_peak_mib={"gpu0": 10000},
             calibrated_capacities_mib={"gpu0": 11200},
         ),
     )
-    store.save_slot(slot)
+    store.save_config(slot)
 
     mib = 1024 * 1024
 
@@ -533,7 +533,7 @@ async def test_telemetry_vram_drift_uses_compute_process_vram(tmp_path: Path) ->
             SettingsConfig(vram_drift_threshold_pct=10.0),
             nvml_backend=fake,
             config_store=store,
-            active_slot_ids_provider=lambda: {"calibrated-slot"},
+            active_config_ids_provider=lambda: {"calibrated-slot"},
         )
         snap1 = await collector.sample_once(now_ts=1700000000)
         assert snap1.vram_drift_alerts == []
@@ -550,10 +550,10 @@ def test_config_store_slot_path_and_plugin_load_resilience(tmp_path: Path) -> No
     ws.ensure_layout()
     store = ConfigStore(ws)
 
-    # Colons remain permitted in slot_id while traversal is rejected
-    assert store.slot_path("qwen3:coding").name == "qwen3:coding.yaml"
+    # Colons remain permitted in config_id while traversal is rejected
+    assert store.config_path("qwen3:coding").name == "qwen3:coding.yaml"
     with pytest.raises(ValueError):
-        store.slot_path("../escape")
+        store.config_path("../escape")
 
     # One invalid plugin manifest id must not crash PluginManager.load_all()
     (ws.plugins_dir / "bad.json").write_text(

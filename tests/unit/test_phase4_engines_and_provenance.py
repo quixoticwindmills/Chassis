@@ -19,12 +19,11 @@ from chassis.core.models import (
     ComponentLock,
     KvQuant,
     SamplerSettings,
-    SlotConfig,
-    SlotGpuBinding,
-    SlotPlacement,
-    SlotRuntime,
+    RunConfig,
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
     UpstreamLock,
-    VirtualAlias,
 )
 from chassis.core.workspace import Workspace
 from chassis.daemon.app import create_app
@@ -395,17 +394,17 @@ def test_provenance_records_sampler_reasoning_companions_local_bin_and_content_s
         )
     )
 
-    slot = SlotConfig(
-        slot_id="prov-slot",
+    slot = RunConfig(
+        config_id="prov-slot",
         status="ready",
         artifact_id=art.artifact_id,
         engine_component="llama.cpp:baseline",
         reasoning_mode="high",
         sampler=SamplerSettings(temperature=0.6, top_p=0.95),
-        placement=SlotPlacement(
-            gpus=[SlotGpuBinding(pool="gpu0", pci_bus_id=hw.gpus[0].pci_bus_id, gpu_uuid=hw.gpus[0].gpu_uuid)],
+        placement=ConfigPlacement(
+            gpus=[ConfigGpuBinding(pool="gpu0", pci_bus_id=hw.gpus[0].pci_bus_id, gpu_uuid=hw.gpus[0].gpu_uuid)],
         ),
-        runtime=SlotRuntime(
+        runtime=ConfigRuntime(
             n_ctx=8192,
             parallel=1,
             kv_quant=KvQuant(k="q8_0", v="q8_0"),
@@ -413,18 +412,11 @@ def test_provenance_records_sampler_reasoning_companions_local_bin_and_content_s
             drafter_path="/models/drafter.gguf",
             strip_params=["frequency_penalty"],
         ),
-        virtual_aliases=[
-            VirtualAlias(
-                alias_id="prov-alias",
-                strip_params=["top_p"],  # ignored on VirtualAlias; must NOT appear in runtime.strip_params
-                set_params={"temperature": 0.2},
-            )
-        ],
     )
-    store.save_slot(slot)
+    store.save_config(slot)
 
     snap = resolve_provenance_snapshot(
-        "prov-alias",
+        "prov-slot",
         workspace=ws,
         config_store=store,
         artifact_registry=art_reg,

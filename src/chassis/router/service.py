@@ -10,7 +10,7 @@ from typing import Any
 
 from chassis.bench.estimator import compute_calibrated_capacity_mib, estimate_memory_footprint
 from chassis.core.config_store import ConfigStore
-from chassis.core.models import HardwareProfile, ModelArtifact, SlotConfig
+from chassis.core.models import HardwareProfile, ModelArtifact, RunConfig
 from chassis.core.workspace import Workspace
 from chassis.engines.registry import EngineRegistry
 from chassis.router.client import RouterClient
@@ -73,7 +73,7 @@ class RouterService:
 
     def _compute_fallback_estimates(
         self,
-        slots: list[SlotConfig],
+        configs: list[RunConfig],
         hw: HardwareProfile,
         artifacts_by_id: dict[str, ModelArtifact],
     ) -> dict[str, dict[str, int]]:
@@ -83,33 +83,33 @@ class RouterService:
         pool_vram = {g.pool: g.vram_usable_mib for g in hw.gpus}
         target_ram_mib = hw.host_memory.ram_usable_mib or hw.host_memory.ram_total_mib or 32768
 
-        for slot in slots:
-            if not slot.enabled or slot.status in ("disabled", "ready"):
+        for config in configs:
+            if not config.enabled or config.status in ("disabled", "ready"):
                 continue
-            art = artifacts_by_id.get(slot.artifact_id)
+            art = artifacts_by_id.get(config.artifact_id)
             if art is None:
                 continue
             try:
                 exclusive_gpu_pool = False
                 try:
-                    manifest = self.registry.get_manifest(slot.engine_component)
+                    manifest = self.registry.get_manifest(config.engine_component)
                     exclusive_gpu_pool = bool(manifest.serving.exclusive_gpu_pool_default)
                 except KeyError:
                     pass
 
-                slot_vram = 0
-                for pg in slot.placement.gpus:
-                    slot_vram += (
+                config_vram = 0
+                for pg in config.placement.gpus:
+                    config_vram += (
                         uuid_vram.get(pg.gpu_uuid, 0)
                         or pci_vram.get(pg.pci_bus_id, 0)
                         or pool_vram.get(pg.pool, 0)
                     )
-                if slot.placement.gpus:
-                    target_vram_mib = slot_vram or sum(g.vram_usable_mib for g in hw.gpus) or 24576
+                if config.placement.gpus:
+                    target_vram_mib = config_vram or sum(g.vram_usable_mib for g in hw.gpus) or 24576
                 else:
                     target_vram_mib = 0
 
-                raw_moe = slot.runtime.engine_config_overrides.get("moe_ram_mib")
+                raw_moe = config.runtime.engine_config_overrides.get("moe_ram_mib")
                 moe_ram_mib = (
                     int(raw_moe)
                     if isinstance(raw_moe, (int, float)) and raw_moe > 0
@@ -118,20 +118,20 @@ class RouterService:
 
                 est = estimate_memory_footprint(
                     artifact=art,
-                    n_ctx=slot.runtime.n_ctx,
-                    parallel=slot.runtime.parallel,
-                    kv_quant=slot.runtime.kv_quant,
-                    offload_strategy=slot.placement.offload_strategy,
+                    n_ctx=config.runtime.n_ctx,
+                    parallel=config.runtime.parallel,
+                    kv_quant=config.runtime.kv_quant,
+                    offload_strategy=config.placement.offload_strategy,
                     target_vram_mib=target_vram_mib,
                     target_ram_mib=target_ram_mib,
                     moe_ram_mib=moe_ram_mib,
-                    engine_component=slot.engine_component,
+                    engine_component=config.engine_component,
                     registry=self.registry,
                 )
                 caps: dict[str, int] = {}
-                if slot.placement.gpus and est.estimated_vram_mib > 0:
-                    per_gpu = max(1, int(est.estimated_vram_mib / len(slot.placement.gpus)))
-                    for g in slot.placement.gpus:
+                if config.placement.gpus and est.estimated_vram_mib > 0:
+                    per_gpu = max(1, int(est.estimated_vram_mib / len(config.placement.gpus)))
+                    for g in config.placement.gpus:
                         ceiling = pool_vram.get(g.pool) or uuid_vram.get(g.gpu_uuid) or per_gpu
                         if exclusive_gpu_pool and ceiling > 0:
                             caps[g.pool] = ceiling
@@ -139,24 +139,24 @@ class RouterService:
                             budget = compute_calibrated_capacity_mib(
                                 per_gpu,
                                 max(ceiling, 1),
-                                margin_pct=slot.placement.calibration_margin_pct,
+                                margin_pct=config.placement.calibration_margin_pct,
                             )
                             caps[g.pool] = budget.calibrated_mib
                 if est.estimated_ram_mib > 0 and (
-                    slot.placement.offload_strategy != "vram_only" or not slot.placement.gpus
+                    config.placement.offload_strategy != "vram_only" or not config.placement.gpus
                 ):
                     ram_budget = compute_calibrated_capacity_mib(
                         int(est.estimated_ram_mib),
                         max(target_ram_mib, 1),
-                        margin_pct=slot.placement.calibration_margin_pct,
+                        margin_pct=config.placement.calibration_margin_pct,
                     )
                     caps["ram"] = ram_budget.calibrated_mib
                 if caps:
-                    estimates[slot.slot_id] = caps
+                    estimates[config.config_id] = caps
             except Exception:
                 logger.warning(
-                    "Failed to compute fallback memory estimate for slot %s",
-                    slot.slot_id,
+                    "Failed to compute fallback memory estimate for config %s",
+                    config.config_id,
                     exc_info=True,
                 )
                 continue
@@ -173,19 +173,19 @@ class RouterService:
         """Compile canonical llama-swap.yaml, validate in a worker thread, and stage/promote."""
         async with self._lock:
             settings = self.config_store.load_settings()
-            slots = self.config_store.list_slots()
+            configs = self.config_store.list_configs()
             roles = self.config_store.load_roles()
             hw = hw_override or self.hw_provider()
             artifacts_by_id = self.artifacts_provider()
             merged_extra = extra_models
             if merged_extra is None and self.extra_models_provider is not None:
                 merged_extra = self.extra_models_provider() or None
-            fallback_estimates = self._compute_fallback_estimates(slots, hw, artifacts_by_id)
+            fallback_estimates = self._compute_fallback_estimates(configs, hw, artifacts_by_id)
 
             compiled = compile_llama_swap_config(
                 workspace=self.workspace,
                 hw=hw,
-                slots=slots,
+                configs=configs,
                 roles=roles,
                 settings=settings,
                 registry=self.registry,

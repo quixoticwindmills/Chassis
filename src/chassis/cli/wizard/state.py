@@ -23,15 +23,14 @@ from chassis.cli.wizard.installer import (
 )
 from chassis.core.config_store import ConfigStore, read_yaml
 from chassis.core.models import (
+    ApiRole,
     ComponentLock,
     HardwareProfile,
     PendingDownload,
     PowerProfile,
-    RigMode,
-    RoleDefinition,
     RolesConfig,
     SandboxProfile,
-    _default_role_definitions,
+    default_api_roles,
 )
 from chassis.core.secrets import SecretsStore
 from chassis.core.workspace import Workspace
@@ -177,7 +176,7 @@ class WizardConfig(BaseModel):
     chassis_home: str | None = None
     external_model_roots: list[str] = Field(default_factory=list)
     hf_token: str | None = None
-    role_definitions: list[RoleDefinition] = Field(default_factory=_default_role_definitions)
+    roles: list[ApiRole] = Field(default_factory=default_api_roles)
     selected_engines: list[str] = Field(default_factory=lambda: ["llama.cpp:baseline"])
     local_binaries: dict[str, str] = Field(default_factory=dict)
     selected_starter_model: str = "skip"  # legacy single-select; merged with selected_starter_models
@@ -439,8 +438,6 @@ async def apply_wizard_config(
         settings.power_profiles = list(cfg.power_profiles)
     elif cfg.power_enabled and hw.gpus:
         settings.power_profiles = build_default_power_profiles(hw)
-    if cfg.role_definitions:
-        settings.role_definitions = list(cfg.role_definitions)
     if cfg.selected_engines:
         settings.selected_engines = list(cfg.selected_engines)
 
@@ -511,23 +508,9 @@ async def apply_wizard_config(
             f"tailscale serve --bg --https=8443 http://127.0.0.1:{settings.router_port}",
         ]
 
-    # 6. Default Named Rig Operating Modes (roles.yaml) if missing
+    # 6. Flat v2 roles.yaml (starter API roles) if missing
     if not ws.roles_yaml.exists():
-        store.save_roles(
-            RolesConfig(
-                active_mode="daily_driver",
-                modes={
-                    "daily_driver": RigMode(label="Daily Driver", power_profile="balanced", roles={}),
-                    "max_throughput": RigMode(label="Max Perf", power_profile="max_perf", roles={}),
-                    "eval_mode": RigMode(
-                        label="Eval Mode",
-                        power_profile="balanced",
-                        disable_ttl_eviction=True,
-                        roles={},
-                    ),
-                },
-            )
-        )
+        store.save_roles(RolesConfig(roles=list(cfg.roles) if cfg.roles else default_api_roles()))
 
     # 7. Persist local binary paths into upstream.lock.json & run gated doctor() checks
     lock = store.load_upstream_lock()
@@ -683,8 +666,8 @@ async def apply_wizard_config(
         scanned_artifacts=len(scanned),
         scanned_media_companions=len(media_companions),
         hf_token_saved=hf_saved,
-        role_ids=[r.id for r in settings.role_definitions],
-        api_role_ids=[r.id for r in settings.role_definitions if r.api_exposed],
+        role_ids=[r.id for r in cfg.roles],
+        api_role_ids=[r.id for r in cfg.roles],
         selected_engines=list(cfg.selected_engines),
         detected_binaries=recorded_bins,
         doctor_results=doctor_results,

@@ -9,15 +9,14 @@ from chassis.core.config_store import ConfigStore
 from chassis.core.models import (
     LoadedLora,
     ModelArtifact,
-    SlotConfig,
-    SlotRuntime,
-    VirtualAlias,
+    RunConfig,
+    ConfigRuntime,
 )
 from chassis.core.workspace import Workspace
 from chassis.engines.registry import build_registry
 from chassis.library.artifacts import ArtifactRegistry
 from chassis.library.hf_downloader import load_starter_models
-from chassis.library.loras import LoraRegistry, is_lora_compatible, validate_slot_lora_binding
+from chassis.library.loras import LoraRegistry, is_lora_compatible, validate_config_lora_binding
 from tests.fakes.gguf_builder import write_synthetic_gguf
 
 
@@ -97,16 +96,15 @@ def test_lora_registry_gguf_and_peft_compatibility_filtering(tmp_path: Path) -> 
     assert "gguf" in (reason_peft or "").lower()
 
     # Validate slot binding rejects incompatible LoRAs
-    slot = SlotConfig(
-        slot_id="s1",
+    slot = RunConfig(
+        config_id="s1",
         artifact_id=qwen_artifact.artifact_id,
         engine_component="llama.cpp:baseline",
-        runtime=SlotRuntime(
+        runtime=ConfigRuntime(
             loaded_loras=[LoadedLora(id=0, lora_id="llama-style-v1", default_scale=0.0)]
         ),
-        virtual_aliases=[VirtualAlias(alias_id="s1:lora", set_params={"lora": [{"id": 0, "scale": 1.0}]})],
     )
-    errs = validate_slot_lora_binding(
+    errs = validate_config_lora_binding(
         slot,
         qwen_artifact,
         llama_adapter,

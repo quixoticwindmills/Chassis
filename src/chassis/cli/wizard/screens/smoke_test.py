@@ -29,8 +29,8 @@ class SmokeTestScreen(Screen[None]):
     def _render_review_text(self) -> str:
         cfg = self.app.wizard_config  # type: ignore[attr-defined]
         hw = self.app.hardware  # type: ignore[attr-defined]
-        api_roles = [r.id for r in cfg.role_definitions if r.api_exposed]
-        org_roles = [r.id for r in cfg.role_definitions if not r.api_exposed]
+        api_roles = [r.id for r in cfg.roles]
+        org_roles: list[str] = []
 
         starters = cfg.effective_starter_models()
         customs = cfg.effective_custom_hf_urls()

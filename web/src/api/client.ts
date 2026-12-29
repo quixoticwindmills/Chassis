@@ -16,11 +16,13 @@ import type {
   MemorySimulation,
   ModelArtifact,
   ModelFamily,
+  NetworkAuthStatus,
   PluginDescriptor,
   RolesConfig,
   RouterStatus,
   SettingsConfig,
-  SlotConfig,
+  ApiRole,
+  RunConfig,
   SystemStatus,
   UpdatesPayload,
 } from "../types/chassis";
@@ -111,7 +113,7 @@ export const api = {
     req<{
       hardware: HardwareProfile;
       drifted: boolean;
-      affected_slots: Record<string, string[]> | string[];
+      affected_configs: Record<string, string[]> | string[];
     }>("/api/v1/hardware/rescan", { method: "POST" }),
   getSettings: () => req<SettingsConfig>("/api/v1/settings"),
   saveSettings: (s: SettingsConfig) =>
@@ -122,31 +124,41 @@ export const api = {
       `/api/v1/audit?limit=${limit}${category ? `&category=${encodeURIComponent(category)}` : ""}`,
     ),
 
-  getSlots: () => req<SlotConfig[]>("/api/v1/slots"),
-  createSlot: (slot: SlotConfig) =>
-    req<SlotConfig>("/api/v1/slots", { method: "POST", body: JSON.stringify(slot) }),
-  updateSlot: (slotId: string, slot: SlotConfig) =>
-    req<SlotConfig>(`/api/v1/slots/${encodeURIComponent(slotId)}`, {
+  getConfigs: () => req<RunConfig[]>("/api/v1/configs"),
+  getConfig: (configId: string) =>
+    req<RunConfig>(`/api/v1/configs/${encodeURIComponent(configId)}`),
+  createConfig: (config: RunConfig) =>
+    req<RunConfig>("/api/v1/configs", { method: "POST", body: JSON.stringify(config) }),
+  updateConfig: (configId: string, config: RunConfig) =>
+    req<RunConfig>(`/api/v1/configs/${encodeURIComponent(configId)}`, {
       method: "PUT",
-      body: JSON.stringify(slot),
+      body: JSON.stringify(config),
     }),
-  deleteSlot: (slotId: string) =>
-    req<{ deleted: boolean }>(`/api/v1/slots/${encodeURIComponent(slotId)}`, {
-      method: "DELETE",
-    }),
-  recalibrateSlot: (slotId: string) =>
-    req<{ slot_id: string; run_id: string; status: string }>(
-      `/api/v1/slots/${encodeURIComponent(slotId)}/recalibrate`,
+  deleteConfig: (configId: string) =>
+    req<{ deleted: boolean; config_id: string; unpinned_roles: string[] }>(
+      `/api/v1/configs/${encodeURIComponent(configId)}`,
+      { method: "DELETE" },
+    ),
+  recalibrateConfig: (configId: string) =>
+    req<{ config_id: string; run_id: string; status: string }>(
+      `/api/v1/configs/${encodeURIComponent(configId)}/recalibrate`,
       { method: "POST" },
     ),
 
   getRoles: () => req<RolesConfig>("/api/v1/roles"),
   updateRoles: (roles: RolesConfig) =>
     req<RolesConfig>("/api/v1/roles", { method: "PUT", body: JSON.stringify(roles) }),
-  activateMode: (modeId: string) =>
-    req<{ active_mode: string; live_switched: boolean; recompiled: boolean }>(
-      `/api/v1/modes/${encodeURIComponent(modeId)}/activate`,
-      { method: "POST" },
+  createRole: (role: ApiRole) =>
+    req<ApiRole>("/api/v1/roles", { method: "POST", body: JSON.stringify(role) }),
+  updateRole: (roleId: string, role: ApiRole) =>
+    req<ApiRole>(`/api/v1/roles/${encodeURIComponent(roleId)}`, {
+      method: "PUT",
+      body: JSON.stringify(role),
+    }),
+  deleteRole: (roleId: string) =>
+    req<{ deleted: boolean; role_id: string }>(
+      `/api/v1/roles/${encodeURIComponent(roleId)}`,
+      { method: "DELETE" },
     ),
 
   getRouterStatus: () => req<RouterStatus>("/api/v1/router/status"),
@@ -155,15 +167,15 @@ export const api = {
       "/api/v1/router/apply",
       { method: "POST", body: JSON.stringify({ force }) },
     ),
-  pauseRouter: (slotId?: string) =>
+  pauseRouter: (configId?: string) =>
     req<{ paused: string[] }>("/api/v1/router/pause", {
       method: "POST",
-      body: JSON.stringify({ slot_id: slotId ?? null }),
+      body: JSON.stringify({ config_id: configId ?? null }),
     }),
-  resumeRouter: (slotId?: string) =>
+  resumeRouter: (configId?: string) =>
     req<{ resumed: string[] }>("/api/v1/router/resume", {
       method: "POST",
-      body: JSON.stringify({ slot_id: slotId ?? null }),
+      body: JSON.stringify({ config_id: configId ?? null }),
     }),
   chatTest: (payload: {
     model: string;
@@ -178,10 +190,32 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  warmSlot: (slotId: string) =>
-    req<{ slot_id: string; warmed: boolean; status_code: number }>(
-      `/api/v1/router/slots/${encodeURIComponent(slotId)}/warm`,
+  warmConfig: (configId: string) =>
+    req<{ config_id: string; warmed: boolean; status_code: number }>(
+      `/api/v1/router/configs/${encodeURIComponent(configId)}/warm`,
       { method: "POST" },
+    ),
+  warmRole: (roleId: string) =>
+    req<{ config_id: string; warmed: boolean; status_code: number }>(
+      `/api/v1/router/roles/${encodeURIComponent(roleId)}/warm`,
+      { method: "POST" },
+    ),
+
+  getNetworkAuth: () => req<NetworkAuthStatus>("/api/v1/network/auth"),
+  updateAdminToken: (payload: { token?: string | null; generate?: boolean; clear?: boolean }) =>
+    req<{ admin_token_configured: boolean; token: string | null }>("/api/v1/network/admin-token", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+  createRouterApiKey: (key?: string | null) =>
+    req<{ key: string; hash_prefix: string }>("/api/v1/network/router-keys", {
+      method: "POST",
+      body: JSON.stringify({ key: key ?? null }),
+    }),
+  deleteRouterApiKey: (hashPrefix: string) =>
+    req<{ deleted: string; remaining_count: number }>(
+      `/api/v1/network/router-keys/${encodeURIComponent(hashPrefix)}`,
+      { method: "DELETE" },
     ),
 
   getArtifacts: () => req<{ artifacts: ModelArtifact[] }>("/api/v1/artifacts"),
@@ -428,7 +462,7 @@ export const api = {
       binary_relpath: string;
       expected_sha256?: string | null;
       platform?: string;
-      canary_slot_id?: string | null;
+      canary_config_id?: string | null;
     },
   ) =>
     req<{
@@ -477,7 +511,7 @@ export const api = {
       body: JSON.stringify(row),
     }),
   startBenchmarkRun: (
-    slot_id: string,
+    config_id: string,
     profile_name = "quick",
     mode = "target_ctx",
     speed_floor_tps?: number | null,
@@ -485,7 +519,7 @@ export const api = {
     req<{ run_id: string; status: string }>("/api/v1/benchmarks/runs", {
       method: "POST",
       body: JSON.stringify({
-        slot_id,
+        config_id,
         profile_name,
         mode,
         ...(speed_floor_tps != null ? { speed_floor_tps } : {}),
@@ -498,7 +532,7 @@ export const api = {
         status: string;
         mode: string;
         profile_name: string;
-        slot_id: string | null;
+        config_id: string | null;
         created_at: string;
         updated_at: string;
       }[]
@@ -548,7 +582,7 @@ export const api = {
   getLeases: () => req<{ leases: Record<string, unknown>[] }>("/api/v1/leases"),
   acquireLease: (payload: {
     mode?: "router_exclusive" | "ephemeral_worker";
-    target_slot_id: string;
+    target_config_id: string;
     ttl_seconds?: number;
     restrict_router_auth?: boolean;
     power_limits_w?: Record<string, number> | null;

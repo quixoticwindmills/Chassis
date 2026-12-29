@@ -17,14 +17,13 @@ from fastapi.testclient import TestClient
 
 from chassis.core.config_store import ConfigStore
 from chassis.core.models import (
-    RigMode,
+    ApiRole,
     RolesConfig,
     SettingsConfig,
-    SlotConfig,
-    SlotGpuBinding,
-    SlotPlacement,
-    SlotRuntime,
-    VirtualAlias,
+    RunConfig,
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
 )
 from chassis.core.workspace import Workspace
 from chassis.daemon.app import create_app
@@ -86,15 +85,15 @@ async def test_decoupled_router_role_resolution_staged_reload_and_daemon_restart
     nvml = make_heterogeneous_dual_nvml()
     fake_swap_bin = _make_fake_llama_swap_bin(tmp_path)
 
-    # Create initial slot + VirtualAlias + RoleAlias modes
-    slot1 = SlotConfig(
-        slot_id="qwen4-35b-gpu1",
+    # Create initial config + VirtualAlias + RoleAlias modes
+    slot1 = RunConfig(
+        config_id="qwen4-35b-gpu1",
         status="ready",
         artifact_id="sha256:qwen4",
         engine_component="llama.cpp:baseline",
-        placement=SlotPlacement(
+        placement=ConfigPlacement(
             gpus=[
-                SlotGpuBinding(
+                ConfigGpuBinding(
                     pool="gpu1",
                     pci_bus_id=nvml.gpus[1].pci_bus_id,
                     gpu_uuid=nvml.gpus[1].uuid,
@@ -102,29 +101,13 @@ async def test_decoupled_router_role_resolution_staged_reload_and_daemon_restart
             ],
             calibrated_capacities_mib={"gpu1": 22000},
         ),
-        runtime=SlotRuntime(strip_params=["top_p"]),
-        virtual_aliases=[
-            VirtualAlias(
-                alias_id="qwen4-35b:coding",
-                set_params={
-                    "chat_template_kwargs": {"enable_thinking": True},
-                    "lora": [{"id": 0, "scale": 0.85}],
-                },
-            ),
-            VirtualAlias(
-                alias_id="qwen4-35b:thinking",
-                set_params={"chat_template_kwargs": {"enable_thinking": True, "preserve_thinking": True}},
-            ),
-        ],
+        runtime=ConfigRuntime(strip_params=["top_p"]),
     )
-    roles = RolesConfig(
-        active_mode="daily_driver",
-        modes={
-            "daily_driver": RigMode(label="Daily", roles={"coder": "qwen4-35b:coding", "default": "qwen4-35b:thinking"}),
-            "max_throughput": RigMode(label="Max", roles={"coder": "qwen4-35b:thinking", "default": "qwen4-35b:coding"}),
-        },
-    )
-    store.save_slot(slot1)
+    roles = RolesConfig(roles=[
+        ApiRole(id="coder", label="Coder", config_id="qwen4-35b-gpu1"),
+        ApiRole(id="default", label="Default", config_id=None),
+    ])
+    store.save_config(slot1)
     store.save_roles(roles)
 
     # Compile initial config & launch decoupled sibling FakeLlamaSwap
@@ -132,7 +115,7 @@ async def test_decoupled_router_role_resolution_staged_reload_and_daemon_restart
 
     hw = probe_hardware(nvml_backend=nvml)
     store.save_hardware(hw)
-    compiled = compile_llama_swap_config(workspace=ws, hw=hw, slots=[slot1], roles=roles)
+    compiled = compile_llama_swap_config(workspace=ws, hw=hw, configs=[slot1], roles=roles)
     ws.llama_swap_yaml.write_text(compiled.yaml_text, encoding="utf-8")
 
     lifecycle = RouterLifecycleManager(ws, store.load_settings())
@@ -169,25 +152,27 @@ async def test_decoupled_router_role_resolution_staged_reload_and_daemon_restart
             )
             assert r.status_code == 200
             body = r.json()
-            assert body["resolved_slot"] == "qwen4-35b-gpu1"
+            assert body["resolved_config"] == "qwen4-35b-gpu1"
             assert "top_p" not in body["rewritten_payload"]
-            assert body["rewritten_payload"]["chat_template_kwargs"] == {"enable_thinking": True}
-            assert body["rewritten_payload"]["lora"] == [{"id": 0, "scale": 0.85}]
+            assert body["rewritten_payload"]["model"] == "qwen4-35b-gpu1"
 
-            # 2. Verify live mode switch via Daemon API (`POST /api/v1/modes/max_throughput/activate`)
+            # 2. Re-pinning the API Role via PUT /api/v1/roles/{id} recompiles the pin
             transport1 = httpx.ASGITransport(app=app1)
             async with httpx.AsyncClient(
                 transport=transport1, base_url="http://127.0.0.1:8420"
             ) as daemon_http:
-                m_resp = await daemon_http.post("/api/v1/modes/max_throughput/activate")
+                m_resp = await daemon_http.put(
+                    "/api/v1/roles/coder",
+                    json={"id": "coder", "label": "Coder", "config_id": "qwen4-35b-gpu1"},
+                )
                 assert m_resp.status_code == 200
-                assert m_resp.json()["live_switched"] is True
+                assert m_resp.json()["config_id"] == "qwen4-35b-gpu1"
 
             r2 = await router_http.post(
                 f"http://127.0.0.1:{router_port}/v1/chat/completions",
                 json={"model": "coder", "messages": [{"role": "user", "content": "hi"}]},
             )
-            assert r2.json()["rewritten_payload"]["chat_template_kwargs"]["preserve_thinking"] is True
+            assert r2.json()["resolved_config"] == "qwen4-35b-gpu1"
 
             # 3. Verify staged reload deferral while an in-flight SSE stream is running,
             #    AND auto-promotion as soon as the stream completes!
@@ -218,9 +203,9 @@ async def test_decoupled_router_role_resolution_staged_reload_and_daemon_restart
                 await asyncio.sleep(0.02)
             assert app1.state.chassis.router_client.state.in_flight_requests > 0
 
-            # Modify slot and apply while stream is active -> MUST stage in pending.yaml!
+            # Modify config and apply while stream is active -> MUST stage in pending.yaml!
             slot1.scheduling.ttl_seconds = 1234
-            store.save_slot(slot1)
+            store.save_config(slot1)
             async with httpx.AsyncClient(
                 transport=transport1, base_url="http://127.0.0.1:8420"
             ) as daemon_http:

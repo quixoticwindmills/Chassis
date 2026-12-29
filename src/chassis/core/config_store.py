@@ -19,7 +19,7 @@ from chassis.core.models import (
     ModelFamiliesConfig,
     RolesConfig,
     SettingsConfig,
-    SlotConfig,
+    RunConfig,
     UpstreamLock,
 )
 from chassis.core.paths import safe_resolve_under
@@ -100,7 +100,7 @@ class ConfigStore:
 
     def __init__(self, workspace: Workspace) -> None:
         self.workspace = workspace
-        self.corrupt_slots: dict[str, str] = {}
+        self.corrupt_configs: dict[str, str] = {}
         self._settings_cache_key: tuple[int, int] | None = None
         self._settings_cache_val: SettingsConfig | None = None
 
@@ -136,43 +136,43 @@ class ConfigStore:
         self._settings_cache_key = None
         self._settings_cache_val = None
 
-    # Slots (config/slots.d/<slot_id>.yaml)
-    def slot_path(self, slot_id: str) -> Path:
-        safe_id = slot_id.strip()
+    # Configs (config/configs.d/<config_id>.yaml)
+    def config_path(self, config_id: str) -> Path:
+        safe_id = config_id.strip()
         if not safe_id or "/" in safe_id or "\\" in safe_id or ".." in safe_id or "\x00" in safe_id:
-            raise ValueError(f"Invalid slot_id: {slot_id!r}")
-        return safe_resolve_under(self.workspace.slots_dir, f"{safe_id}.yaml", allow_self=False)
+            raise ValueError(f"Invalid config_id: {config_id!r}")
+        return safe_resolve_under(self.workspace.configs_dir, f"{safe_id}.yaml", allow_self=False)
 
-    def list_slots(self) -> list[SlotConfig]:
-        self.corrupt_slots = {}
-        slots_dir = self.workspace.slots_dir
-        if not slots_dir.exists():
+    def list_configs(self) -> list[RunConfig]:
+        self.corrupt_configs = {}
+        configs_dir = self.workspace.configs_dir
+        if not configs_dir.exists():
             return []
-        slots: list[SlotConfig] = []
-        for yaml_file in sorted(slots_dir.glob("*.yaml")):
+        configs: list[RunConfig] = []
+        for yaml_file in sorted(configs_dir.glob("*.yaml")):
             try:
-                slots.append(SlotConfig.model_validate(read_yaml(yaml_file)))
+                configs.append(RunConfig.model_validate(read_yaml(yaml_file)))
             except (ValidationError, yaml.YAMLError, OSError) as exc:
-                self.corrupt_slots[yaml_file.name] = str(exc)
+                self.corrupt_configs[yaml_file.name] = str(exc)
                 logger.warning(
-                    "Skipping corrupt slot file",
-                    extra={"slot_file": yaml_file.name, "error": str(exc)},
+                    "Skipping corrupt config file",
+                    extra={"config_file": yaml_file.name, "error": str(exc)},
                 )
-        return slots
+        return configs
 
-    def load_slot(self, slot_id: str) -> SlotConfig | None:
-        path = self.slot_path(slot_id)
+    def load_config(self, config_id: str) -> RunConfig | None:
+        path = self.config_path(config_id)
         if not path.exists():
             return None
-        return SlotConfig.model_validate(read_yaml(path))
+        return RunConfig.model_validate(read_yaml(path))
 
-    def save_slot(self, slot: SlotConfig) -> Path:
-        path = self.slot_path(slot.slot_id)
-        atomic_write_yaml(path, slot.model_dump(mode="json"))
+    def save_config(self, config: RunConfig) -> Path:
+        path = self.config_path(config.config_id)
+        atomic_write_yaml(path, config.model_dump(mode="json"))
         return path
 
-    def delete_slot(self, slot_id: str) -> bool:
-        path = self.slot_path(slot_id)
+    def delete_config(self, config_id: str) -> bool:
+        path = self.config_path(config_id)
         if path.exists():
             path.unlink()
             return True
@@ -207,3 +207,27 @@ class ConfigStore:
 
     def save_model_families(self, families: ModelFamiliesConfig) -> None:
         atomic_write_json(self.workspace.model_families_json, families.model_dump(mode="json"))
+
+
+def ensure_role_tag_on_config(
+    store: ConfigStore,
+    role_id: str,
+    config_id: str | None,
+) -> bool:
+    """Ensure ``role_id`` is present in ``config.tags`` when pinned to ``config_id``.
+
+    Existing tags are never removed when a role is later unpinned or swapped so
+    previously pinned configs remain easy to track as candidates for that role.
+    Returns True if the config file was modified and saved.
+    """
+    if not config_id:
+        return False
+    tag = role_id.strip()
+    if not tag:
+        return False
+    config = store.load_config(config_id)
+    if config is None or tag in config.tags:
+        return False
+    config.tags.append(tag)
+    store.save_config(config)
+    return True

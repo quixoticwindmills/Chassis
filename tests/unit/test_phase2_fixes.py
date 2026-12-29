@@ -23,10 +23,10 @@ from chassis.core.models import (
     ModelArtifact,
     RolesConfig,
     SettingsConfig,
-    SlotConfig,
-    SlotGpuBinding,
-    SlotPlacement,
-    SlotRuntime,
+    RunConfig,
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
 )
 from chassis.core.secrets import SecretsStore, apply_owner_only_acl, hash_api_key
 from chassis.core.workspace import Workspace
@@ -54,13 +54,13 @@ def _hw() -> HardwareProfile:
     )
 
 
-def _slot(parallel: int = 1) -> SlotConfig:
-    return SlotConfig(
-        slot_id="slot-a", status="ready", artifact_id="sha256:abc",
+def _slot(parallel: int = 1) -> RunConfig:
+    return RunConfig(
+        config_id="slot-a", status="ready", artifact_id="sha256:abc",
         engine_component="llama.cpp:baseline",
-        placement=SlotPlacement(gpus=[SlotGpuBinding(pool="gpu0", pci_bus_id="0000:01:00.0", gpu_uuid="GPU-0")],
+        placement=ConfigPlacement(gpus=[ConfigGpuBinding(pool="gpu0", pci_bus_id="0000:01:00.0", gpu_uuid="GPU-0")],
                                 calibrated_capacities_mib={"gpu0": 12000}),
-        runtime=SlotRuntime(parallel=parallel),
+        runtime=ConfigRuntime(parallel=parallel),
     )
 
 
@@ -135,7 +135,7 @@ def test_stop_event_name_nonce(tmp_path: Path) -> None:
 def test_compiler_windows_cmd_and_cmdstop_share_nonce(tmp_path: Path) -> None:
     ws = _ws(tmp_path)
     compiled = compile_llama_swap_config(
-        workspace=ws, hw=_hw(), slots=[_slot()], roles=RolesConfig(),
+        workspace=ws, hw=_hw(), configs=[_slot()], roles=RolesConfig(),
         target_os="nt", worker_nonces={"slot-a": "deadbeef"},
     )
     entry = yaml.safe_load(compiled.yaml_text)["models"]["slot-a"]
@@ -143,7 +143,7 @@ def test_compiler_windows_cmd_and_cmdstop_share_nonce(tmp_path: Path) -> None:
     assert "_worker " in entry["cmd"] and "_worker-stop" in entry["cmdStop"]
     # POSIX: no nonce on either.
     compiled_posix = compile_llama_swap_config(
-        workspace=ws, hw=_hw(), slots=[_slot()], roles=RolesConfig(), target_os="posix")
+        workspace=ws, hw=_hw(), configs=[_slot()], roles=RolesConfig(), target_os="posix")
     posix_entry = yaml.safe_load(compiled_posix.yaml_text)["models"]["slot-a"]
     assert "--nonce" not in posix_entry["cmd"] and "cmdStop" not in posix_entry
 
@@ -217,14 +217,14 @@ async def test_probe_dynamic_kv_drives_parallel_concurrency() -> None:
     async def evaluator(n_ctx: int) -> ProbeStepMeasurement:
         return ProbeStepMeasurement(n_ctx=n_ctx, succeeded=True, peak_vram_by_pool={"gpu0": 1000})
 
-    result = await run_max_context_probe(slot=slot, artifact=artifact, hw=_hw(),
+    result = await run_max_context_probe(config=slot, artifact=artifact, hw=_hw(),
                                          evaluator=evaluator, dynamic_kv_allocation=True,
                                          concurrent_fill=fill)
     assert result.concurrency == 4
     assert fills and len(fills) % 4 == 0
 
     fills.clear()
-    result2 = await run_max_context_probe(slot=_slot(parallel=4), artifact=artifact, hw=_hw(),
+    result2 = await run_max_context_probe(config=_slot(parallel=4), artifact=artifact, hw=_hw(),
                                           evaluator=evaluator, dynamic_kv_allocation=False,
                                           concurrent_fill=fill)
     assert result2.concurrency == 1 and fills == []

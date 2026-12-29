@@ -36,14 +36,14 @@ async def test_replay_reaps_ephemeral_workers_first(tmp_path: Path) -> None:
     mgr = RecoveryJournalManager(ws)
     mgr.record_ephemeral_worker("w1", pid=4242, port=18080, gpu_uuids=["GPU-1"])
     mgr.record_power_baseline("0000:0a:00.0", 350)
-    mgr.record_paused_slots(["slot-a"])
+    mgr.record_paused_configs(["slot-a"])
     mgr.record_lease(LeaseRecord(lease_id="lease-1", mode="router_exclusive", owner="x",
                                  expires_at="2026-12-21T12:00:00Z"))
     order: list[str] = []
     async def worker_cleaner(rec: EphemeralWorkerRecord) -> None: order.append(f"worker:{rec.worker_id}")
     async def power(pci: str, watts: int) -> None: order.append("power")
     async def auth(path: Path) -> None: order.append("auth")
-    async def resume(slots: list[str]) -> None: order.append("resume")
+    async def resume(configs: list[str]) -> None: order.append("resume")
     async def lease(lease: LeaseRecord) -> None: order.append("lease")
     report = await mgr.replay(power_restorer=power, router_resumer=resume, auth_restorer=auth,
                               lease_cleaner=lease, ephemeral_worker_cleaner=worker_cleaner)

@@ -23,9 +23,9 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from chassis.core.models import (
-    SlotConfig,
-    SlotGpuBinding,
-    SlotPlacement,
+    ConfigGpuBinding,
+    ConfigPlacement,
+    RunConfig,
 )
 from chassis.core.secrets import SecretsStore
 from chassis.core.workspace import Workspace
@@ -106,13 +106,13 @@ async def run_hil_smoke(*, run_bwrap_check: bool = True) -> int:
         secrets = SecretsStore(ws)
         secrets.set_secret("CHASSIS_ADMIN_TOKEN", "chs_hil_secret_should_not_leak")
         secrets.set_secret("HF_TOKEN", "hf_hil_secret_should_not_leak")
-        slot = SlotConfig(
-            slot_id="hil-test-slot",
+        config = RunConfig(
+            config_id="hil-test-slot",
             artifact_id="sha256:0000",
             engine_component="llama.cpp:baseline",
-            placement=SlotPlacement(
+            placement=ConfigPlacement(
                 gpus=[
-                    SlotGpuBinding(
+                    ConfigGpuBinding(
                         pool=hw.gpus[0].pool,
                         pci_bus_id=hw.gpus[0].pci_bus_id,
                         gpu_uuid=hw.gpus[0].gpu_uuid,
@@ -122,7 +122,7 @@ async def run_hil_smoke(*, run_bwrap_check: bool = True) -> int:
         )
         env = build_worker_env(
             workspace=ws,
-            slot=slot,
+            config=config,
             hw=hw,
             launch_spec=LaunchSpec(argv=["/bin/true"]),
             requires_integer_cuda_mask=False,

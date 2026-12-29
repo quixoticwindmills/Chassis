@@ -13,10 +13,10 @@ from chassis.core.models import (
     PluginRuntimeConfig,
     PluginUiConfig,
     PowerProfile,
-    RigMode,
+    ApiRole,
     RolesConfig,
     SettingsConfig,
-    SlotConfig,
+    RunConfig,
 )
 from chassis.core.workspace import Workspace
 from chassis.daemon.app import create_app
@@ -37,7 +37,7 @@ def test_plugin_tokens_persist_across_restarts_and_comfyui_evict_cost(tmp_path: 
         version="1.0.0",
         ui=PluginUiConfig(tab_label="Persist", route="/plugins/persist-test/"),
         runtime=PluginRuntimeConfig(upstream_url="http://127.0.0.1:9199"),
-        permissions=["slots:read"],
+        permissions=["configs:read"],
     )
     loaded1 = pm1.register_manifest(manifest, persist=True)
     tok_file = ws.config_dir / "plugin_tokens.json"
@@ -51,7 +51,7 @@ def test_plugin_tokens_persist_across_restarts_and_comfyui_evict_cost(tmp_path: 
     reloaded = pm2.load_all()
     assert len(reloaded) == 1
     assert reloaded[0].token == loaded1.token
-    assert tokens2[loaded1.token] == {"slots:read"}
+    assert tokens2[loaded1.token] == {"configs:read"}
 
     # ComfyUI router config emits snake_case `evict_cost`
     cfg = build_comfyui_router_model_config(comfyui_cmd="python main.py --port ${PORT}", evict_cost=7)
@@ -71,15 +71,7 @@ def test_settings_hot_reload_rig_mode_power_profile_and_missing_bench_binary(tmp
             ]
         )
     )
-    store.save_roles(
-        RolesConfig(
-            active_mode="daily",
-            modes={
-                "daily": RigMode(label="Daily", power_profile="max"),
-                "quiet": RigMode(label="Quiet", power_profile="eco"),
-            },
-        )
-    )
+    store.save_roles(RolesConfig(roles=[ApiRole(id="chatting", label="Chatting", config_id=None)]))
 
     gguf = write_synthetic_gguf(ws.models_dir / "demo.gguf", {"general.architecture": "llama"})
     assert gguf.is_file()
@@ -102,24 +94,24 @@ def test_settings_hot_reload_rig_mode_power_profile_and_missing_bench_binary(tmp
         assert "custom.example.org" in app.state.chassis.egress_watchdog.allowlist
         assert app.state.chassis.telemetry.settings.temp_warn_c == 70
 
-        # 2. Activating Rig Mode applies its configured power_profile
-        r_mode = client.post("/api/v1/modes/quiet/activate")
+        # 2. Activating a power profile applies it (no Rig Modes in v2)
+        r_mode = client.post("/api/v1/power/profiles/eco/activate")
         assert r_mode.status_code == 200
-        assert r_mode.json()["power_profile_applied"] == "eco"
+        assert r_mode.json()["active_power_profile"] == "eco"
         assert store.load_settings().active_power_profile == "eco"
 
         # 3. POST /api/v1/benchmarks/runs rejects missing engine binary with 409 (no orphan DB row!)
         scanned = client.post("/api/v1/artifacts/scan").json()["artifacts"]
         assert len(scanned) == 1
-        slot = SlotConfig(
-            slot_id="no-bin-slot",
+        config = RunConfig(
+            config_id="no-bin-config",
             artifact_id=scanned[0]["artifact_id"],
             engine_component="llama.cpp:baseline",
         )
-        assert client.post("/api/v1/slots", json=slot.model_dump(mode="json")).status_code == 201
+        assert client.post("/api/v1/configs", json=config.model_dump(mode="json")).status_code == 201
         r_bench = client.post(
             "/api/v1/benchmarks/runs",
-            json={"slot_id": "no-bin-slot", "mode": "target_ctx", "profile_name": "quick"},
+            json={"config_id": "no-bin-config", "mode": "target_ctx", "profile_name": "quick"},
         )
         assert r_bench.status_code == 409
         assert client.get("/api/v1/benchmarks/runs").json() == []

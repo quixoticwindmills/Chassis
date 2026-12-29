@@ -21,14 +21,13 @@ from chassis.core.models import (
     ModelArtifact,
     PluginManifest,
     PowerProfile,
-    RigMode,
+    ApiRole,
     RolesConfig,
     SettingsConfig,
-    SlotConfig,
-    SlotGpuBinding,
-    SlotPlacement,
-    SlotScheduling,
-    VirtualAlias,
+    RunConfig,
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigScheduling,
     utc_now_iso,
 )
 from chassis.core.recovery import RecoveryJournalManager
@@ -139,12 +138,12 @@ async def test_update_manager_baseline_passed_query_and_staged_candidates(
     hw = probe_hardware(nvml_backend=nvml)
     gpu0 = hw.gpus[0]
 
-    slot = SlotConfig(
-        slot_id="slot-a",
+    config = RunConfig(
+        config_id="config-a",
         artifact_id="art-a",
         engine_component="llama.cpp:baseline",
-        placement=SlotPlacement(
-            gpus=[SlotGpuBinding(pool=gpu0.pool, pci_bus_id=gpu0.pci_bus_id, gpu_uuid=gpu0.gpu_uuid)]
+        placement=ConfigPlacement(
+            gpus=[ConfigGpuBinding(pool=gpu0.pool, pci_bus_id=gpu0.pci_bus_id, gpu_uuid=gpu0.gpu_uuid)]
         ),
     )
     art = ModelArtifact(
@@ -176,7 +175,7 @@ async def test_update_manager_baseline_passed_query_and_staged_candidates(
             profile_name="quick",
             artifact_sha256="abc123",
             config={"trials": []},
-            slot_id="slot-a",
+            config_id="config-a",
         )
         await bench_repo.create_trial(
             trial_id="t-1",
@@ -214,7 +213,7 @@ async def test_update_manager_baseline_passed_query_and_staged_candidates(
             source=str(cand_bin),
             binary_relpath="llama-server",
             hw=hw,
-            canary_slot=slot,
+            canary_config=config,
             canary_artifact=art,
         )
         assert seen_baseline == [pytest.approx(88.5)]
@@ -235,15 +234,15 @@ async def test_canary_respects_active_lease_conflict(tmp_path: Path) -> None:
     hw = probe_hardware(nvml_backend=nvml)
     gpu0 = hw.gpus[0]
 
-    slot = SlotConfig(
-        slot_id="slot-canary",
+    config = RunConfig(
+        config_id="config-canary",
         artifact_id="art-1",
         engine_component="llama.cpp:baseline",
-        placement=SlotPlacement(
-            gpus=[SlotGpuBinding(pool=gpu0.pool, pci_bus_id=gpu0.pci_bus_id, gpu_uuid=gpu0.gpu_uuid)]
+        placement=ConfigPlacement(
+            gpus=[ConfigGpuBinding(pool=gpu0.pool, pci_bus_id=gpu0.pci_bus_id, gpu_uuid=gpu0.gpu_uuid)]
         ),
     )
-    store.save_slot(slot)
+    store.save_config(config)
     art = ModelArtifact(
         artifact_id="art-1",
         name="demo.gguf",
@@ -262,7 +261,7 @@ async def test_canary_respects_active_lease_conflict(tmp_path: Path) -> None:
         async def pause_slot(self, sid: str) -> None:
             return None
 
-        async def unload_slot(self, sid: str) -> None:
+        async def unload_config(self, sid: str) -> None:
             return None
 
         async def resume_slot(self, sid: str) -> None:
@@ -286,14 +285,14 @@ async def test_canary_respects_active_lease_conflict(tmp_path: Path) -> None:
         await lm.acquire(
             owner="plugin:chariot",
             mode="router_exclusive",
-            target_slot_id="slot-canary",
+            target_config_id="config-canary",
             ttl_seconds=120,
         )
 
         with pytest.raises(LeaseConflictError):
             await run_engine_canary(
                 workspace=ws,
-                slot=slot,
+                config=config,
                 artifact=art,
                 adapter=reg.get("llama.cpp:baseline"),
                 candidate_binary=stub_bin,
@@ -323,23 +322,21 @@ def test_vllm_use_model_name_and_fallback_pool_key(tmp_path: Path) -> None:
         size_bytes=4 * 1024**3,
         sha256="b" * 64,
     )
-    slot = SlotConfig(
-        slot_id="qwen3-vllm-plain",
+    config = RunConfig(
+        config_id="qwen3-vllm-plain",
         status="uncalibrated",
         artifact_id=art.artifact_id,
         engine_component="vllm:baseline",
-        placement=SlotPlacement(
-            gpus=[SlotGpuBinding(pool=gpu0.pool, pci_bus_id=gpu0.pci_bus_id, gpu_uuid=gpu0.gpu_uuid)]
+        placement=ConfigPlacement(
+            gpus=[ConfigGpuBinding(pool=gpu0.pool, pci_bus_id=gpu0.pci_bus_id, gpu_uuid=gpu0.gpu_uuid)]
         ),
-        virtual_aliases=[
-            VirtualAlias(alias_id="qwen3-vllm-think", set_params={"temperature": 0.7})
-        ],
+
     )
     reg = build_registry(ws)
     compiled = compile_llama_swap_config(
         workspace=ws,
         hw=hw,
-        slots=[slot],
+        configs=[config],
         roles=RolesConfig(),
         settings=SettingsConfig(),
         registry=reg,
@@ -360,9 +357,9 @@ def test_vllm_use_model_name_and_fallback_pool_key(tmp_path: Path) -> None:
         hw_provider=lambda: hw,
         artifacts_provider=lambda: [art],
     )
-    fallback = svc._compute_fallback_estimates([slot], hw, {art.artifact_id: art})
-    assert gpu0.pool in fallback[slot.slot_id]
-    assert fallback[slot.slot_id][gpu0.pool] == gpu0.vram_usable_mib
+    fallback = svc._compute_fallback_estimates([config], hw, {art.artifact_id: art})
+    assert gpu0.pool in fallback[config.config_id]
+    assert fallback[config.config_id][gpu0.pool] == gpu0.vram_usable_mib
 
 
 def test_plugin_scope_enforcement_lease_ownership_and_icon_allowlist(tmp_path: Path) -> None:
@@ -377,13 +374,7 @@ def test_plugin_scope_enforcement_lease_ownership_and_icon_allowlist(tmp_path: P
     )
     store.save_settings(settings)
 
-    roles = RolesConfig(
-        active_mode="daily_driver",
-        modes={
-            "daily_driver": RigMode(label="Daily", power_profile=None, roles={}),
-            "eco_mode": RigMode(label="Eco Mode", power_profile="eco", roles={}),
-        },
-    )
+    roles = RolesConfig(roles=[ApiRole(id="chatting", label="Chatting", config_id=None)])
     store.save_roles(roles)
 
     secrets = SecretsStore(ws)
@@ -392,15 +383,15 @@ def test_plugin_scope_enforcement_lease_ownership_and_icon_allowlist(tmp_path: P
     nvml = make_single_3090_nvml()
     hw = probe_hardware(nvml_backend=nvml)
     gpu0 = hw.gpus[0]
-    store.save_slot(
-        SlotConfig(
-            slot_id="slot-1",
+    store.save_config(
+        RunConfig(
+            config_id="config-1",
             artifact_id="art-1",
             engine_component="llama.cpp:baseline",
-            placement=SlotPlacement(
-                gpus=[SlotGpuBinding(pool=gpu0.pool, pci_bus_id=gpu0.pci_bus_id, gpu_uuid=gpu0.gpu_uuid)]
+            placement=ConfigPlacement(
+                gpus=[ConfigGpuBinding(pool=gpu0.pool, pci_bus_id=gpu0.pci_bus_id, gpu_uuid=gpu0.gpu_uuid)]
             ),
-            scheduling=SlotScheduling(ttl_seconds=60),
+            scheduling=ConfigScheduling(ttl_seconds=60),
         )
     )
 
@@ -463,21 +454,21 @@ def test_plugin_scope_enforcement_lease_ownership_and_icon_allowlist(tmp_path: P
         hdr_a = {"Authorization": f"Bearer {tok_a}"}
         hdr_b = {"Authorization": f"Bearer {tok_b}"}
 
-        # 3. Plugin A without power:write MUST get 403 activating eco_mode and NOT mutate roles.yaml
-        mode_resp = client.post("/api/v1/modes/eco_mode/activate", headers=hdr_a)
+        # 3. Plugin A without power:write MUST get 403 activating a power profile
+        mode_resp = client.post("/api/v1/power/profiles/eco/activate", headers=hdr_a)
         assert mode_resp.status_code == 403
-        assert store.load_roles().active_mode == "daily_driver"
+        assert store.load_settings().active_power_profile is None
 
         # 4. Plugin A acquires lease; Plugin B gets 403 renewing or releasing it
         acq = client.post(
             "/api/v1/leases",
-            json={"mode": "router_exclusive", "target_slot_id": "slot-1", "ttl_seconds": 300},
+            json={"mode": "router_exclusive", "target_config_id": "config-1", "ttl_seconds": 300},
             headers=hdr_a,
         )
         assert acq.status_code == 201
         acq_data = acq.json()
         lease_id = acq_data["lease_id"]
-        # Warning surfaced because slot ttl_seconds=60 < lease ttl_seconds=300
+        # Warning surfaced because config ttl_seconds=60 < lease ttl_seconds=300
         assert acq_data.get("warnings")
 
         assert client.post(f"/api/v1/leases/{lease_id}/renew", json={"extend_seconds": 60}, headers=hdr_b).status_code == 403
@@ -504,13 +495,13 @@ async def test_lease_restrict_router_auth_requires_auth_file(tmp_path: Path) -> 
     nvml = make_single_3090_nvml()
     hw = probe_hardware(nvml_backend=nvml)
     gpu0 = hw.gpus[0]
-    store.save_slot(
-        SlotConfig(
-            slot_id="slot-auth",
+    store.save_config(
+        RunConfig(
+            config_id="config-auth",
             artifact_id="art-1",
             engine_component="llama.cpp:baseline",
-            placement=SlotPlacement(
-                gpus=[SlotGpuBinding(pool=gpu0.pool, pci_bus_id=gpu0.pci_bus_id, gpu_uuid=gpu0.gpu_uuid)]
+            placement=ConfigPlacement(
+                gpus=[ConfigGpuBinding(pool=gpu0.pool, pci_bus_id=gpu0.pci_bus_id, gpu_uuid=gpu0.gpu_uuid)]
             ),
         )
     )
@@ -532,31 +523,31 @@ async def test_lease_restrict_router_auth_requires_auth_file(tmp_path: Path) -> 
             await lm.acquire(
                 owner="plugin:chariot",
                 mode="router_exclusive",
-                target_slot_id="slot-auth",
+                target_config_id="config-auth",
                 restrict_router_auth=True,
             )
 
 
 def test_multislot_vram_drift_sums_baselines_with_process_vram() -> None:
-    """Co-loaded multi-slot GPUs must sum baselines even when process_vram_by_uuid is present."""
+    """Co-loaded multi-config GPUs must sum baselines even when process_vram_by_uuid is present."""
     gpu_uuid = "GPU-aaaa-bbbb"
-    slot_a = SlotConfig(
-        slot_id="slot-a",
+    slot_a = RunConfig(
+        config_id="config-a",
         status="ready",
         artifact_id="a",
         engine_component="llama.cpp:baseline",
-        placement=SlotPlacement(
-            gpus=[SlotGpuBinding(pool="gpu0", pci_bus_id="0000:01:00.0", gpu_uuid=gpu_uuid)],
+        placement=ConfigPlacement(
+            gpus=[ConfigGpuBinding(pool="gpu0", pci_bus_id="0000:01:00.0", gpu_uuid=gpu_uuid)],
             observed_peak_mib={"gpu0": 8000},
         ),
     )
-    slot_b = SlotConfig(
-        slot_id="slot-b",
+    slot_b = RunConfig(
+        config_id="config-b",
         status="ready",
         artifact_id="b",
         engine_component="llama.cpp:baseline",
-        placement=SlotPlacement(
-            gpus=[SlotGpuBinding(pool="gpu0", pci_bus_id="0000:01:00.0", gpu_uuid=gpu_uuid)],
+        placement=ConfigPlacement(
+            gpus=[ConfigGpuBinding(pool="gpu0", pci_bus_id="0000:01:00.0", gpu_uuid=gpu_uuid)],
             observed_peak_mib={"gpu0": 8000},
         ),
     )
@@ -567,13 +558,13 @@ def test_multislot_vram_drift_sums_baselines_with_process_vram() -> None:
         vram_used_mib=16200,
         vram_total_mib=24576,
     )
-    # Combined observed VRAM = 15800 MiB across both co-loaded slots (vs combined baseline 16000 MiB)
+    # Combined observed VRAM = 15800 MiB across both co-loaded configs (vs combined baseline 16000 MiB)
     alerts = detect_vram_drift(
         slot_a,
         [sample],
         threshold_pct=15.0,
         process_vram_by_uuid={gpu_uuid: 15800},
-        active_slots_on_gpu=[slot_a, slot_b],
+        active_configs_on_gpu=[slot_a, slot_b],
     )
     assert alerts == []
 
@@ -585,21 +576,21 @@ async def test_recovery_replay_preserves_entries_without_restorer(tmp_path: Path
     ws.ensure_layout()
     rec = RecoveryJournalManager(ws)
     rec.record_power_baseline("0000:01:00.0", 300)
-    rec.record_paused_slots(["slot-1"])
+    rec.record_paused_configs(["config-1"])
 
     resumed: list[str] = []
 
-    async def _resume(slots: list[str]) -> None:
-        resumed.extend(slots)
+    async def _resume(configs: list[str]) -> None:
+        resumed.extend(configs)
 
     report = await rec.replay(power_restorer=None, router_resumer=_resume)
-    assert resumed == ["slot-1"]
-    assert report.resumed_slots == ["slot-1"]
+    assert resumed == ["config-1"]
+    assert report.resumed_configs == ["config-1"]
     assert report.restored_power_limits == {}
     # Power baseline MUST remain dirty in journal!
     remaining = rec.load()
     assert remaining.baseline_power_limits_w == {"0000:01:00.0": 300}
-    assert remaining.paused_slots == []
+    assert remaining.paused_configs == []
 
 
 def test_caching_log_rotation_systemd_quoting_xet_and_packaged_helper(tmp_path: Path) -> None:

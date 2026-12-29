@@ -1116,7 +1116,7 @@
             "none",
             "per_request",
             "stateful_exclusive",
-            "static_slot_only"
+            "static_config_only"
           ],
           "title": "Lora Capability",
           "type": "string"

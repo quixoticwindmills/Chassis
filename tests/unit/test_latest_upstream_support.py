@@ -16,10 +16,10 @@ from chassis.core.models import (
     HardwareProfile,
     HostMemoryInfo,
     ModelArtifact,
-    SlotConfig,
-    SlotGpuBinding,
-    SlotPlacement,
-    SlotRuntime,
+    RunConfig,
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
 )
 from chassis.core.workspace import Workspace
 from chassis.engines.provisioner import _match_release_asset, _resolve_release_asset_sha256
@@ -211,12 +211,12 @@ def test_latest_v120_and_llamampere_v094_launch_flags(tmp_path: Path) -> None:
         n_ctx_train=131072,
     )
 
-    base_slot = SlotConfig(
-        slot_id="base-1",
+    base_slot = RunConfig(
+        config_id="base-1",
         artifact_id=art.artifact_id,
         engine_component="llama.cpp:baseline",
-        placement=SlotPlacement(gpus=[SlotGpuBinding(pool="gpu0", pci_bus_id="0000:01:00.0", gpu_uuid="GPU-0")]),
-        runtime=SlotRuntime(
+        placement=ConfigPlacement(gpus=[ConfigGpuBinding(pool="gpu0", pci_bus_id="0000:01:00.0", gpu_uuid="GPU-0")]),
+        runtime=ConfigRuntime(
             n_ctx=8192,
             parallel=1,
             engine_config_overrides={"no_chat_input_special": True, "no_webui": True},
@@ -238,12 +238,12 @@ def test_latest_v120_and_llamampere_v094_launch_flags(tmp_path: Path) -> None:
         "cpu_moe": True,
         "loop_effort_map": "low=1,high=4",
     }
-    amp_slot = SlotConfig(
-        slot_id="amp-1",
+    amp_slot = RunConfig(
+        config_id="amp-1",
         artifact_id=art.artifact_id,
         engine_component="llama.cpp:llamAmpere",
-        placement=SlotPlacement(gpus=[SlotGpuBinding(pool="gpu0", pci_bus_id="0000:01:00.0", gpu_uuid="GPU-0")]),
-        runtime=SlotRuntime(n_ctx=32768, parallel=1, engine_config_overrides=amp_overrides),
+        placement=ConfigPlacement(gpus=[ConfigGpuBinding(pool="gpu0", pci_bus_id="0000:01:00.0", gpu_uuid="GPU-0")]),
+        runtime=ConfigRuntime(n_ctx=32768, parallel=1, engine_config_overrides=amp_overrides),
     )
     amp_spec = reg.get("llama.cpp:llamAmpere").build_launch_spec(amp_slot, art, bin_path, 8091, hw, synth_dir, None, {})
     for expected in (

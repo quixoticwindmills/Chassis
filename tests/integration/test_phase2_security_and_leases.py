@@ -12,9 +12,9 @@ from chassis.core.config_store import ConfigStore
 from chassis.core.models import (
     RolesConfig,
     SettingsConfig,
-    SlotConfig,
-    SlotGpuBinding,
-    SlotPlacement,
+    RunConfig,
+    ConfigGpuBinding,
+    ConfigPlacement,
 )
 from chassis.core.recovery import RecoveryJournalManager
 from chassis.core.secrets import SecretsStore, hash_api_key
@@ -36,13 +36,13 @@ class _StubRouter:
         self.paused: list[str] = []
         self.resumed: list[str] = []
 
-    async def pause_slot(self, sid: str) -> None:
+    async def pause_config(self, sid: str) -> None:
         self.paused.append(sid)
 
-    async def resume_slot(self, sid: str) -> None:
+    async def resume_config(self, sid: str) -> None:
         self.resumed.append(sid)
 
-    async def unload_slot(self, sid: str) -> None:
+    async def unload_config(self, sid: str) -> None:
         pass
 
     async def running_models(self) -> dict:
@@ -70,17 +70,17 @@ def _setup(tmp_path: Path):
     secrets = SecretsStore(ws)
     orig, _ = secrets.add_router_api_key("chs_original_key")
     hw = probe_hardware(nvml_backend=make_single_3090_nvml())
-    slots = []
-    for sid in ("slot-a", "slot-b"):
-        slot = SlotConfig(slot_id=sid, status="ready", artifact_id="sha256:abc",
+    configs = []
+    for sid in ("config-a", "config-b"):
+        config = RunConfig(config_id=sid, status="ready", artifact_id="sha256:abc",
                           engine_component="llama.cpp:baseline",
-                          placement=SlotPlacement(
-                              gpus=[SlotGpuBinding(pool="gpu0", pci_bus_id=hw.gpus[0].pci_bus_id,
+                          placement=ConfigPlacement(
+                              gpus=[ConfigGpuBinding(pool="gpu0", pci_bus_id=hw.gpus[0].pci_bus_id,
                                                    gpu_uuid=hw.gpus[0].gpu_uuid)],
                               calibrated_capacities_mib={"gpu0": 10000}))
-        store.save_slot(slot)
-        slots.append(slot)
-    compiled = compile_llama_swap_config(workspace=ws, hw=hw, slots=slots, roles=RolesConfig(), auth_enabled=True)
+        store.save_config(config)
+        configs.append(config)
+    compiled = compile_llama_swap_config(workspace=ws, hw=hw, configs=configs, roles=RolesConfig(), auth_enabled=True)
     ws.llama_swap_yaml.write_text(compiled.yaml_text, encoding="utf-8")
     return ws, store, secrets, hw, orig
 
@@ -92,14 +92,14 @@ async def test_router_exclusive_preserves_admin_and_restores_on_release(tmp_path
     mgr = _make_lease_manager(ws, store, secrets, hw, router)
     recovery = RecoveryJournalManager(ws)
 
-    lease = await mgr.acquire(mode="router_exclusive", owner="plugin:x", target_slot_id="slot-a",
+    lease = await mgr.acquire(mode="router_exclusive", owner="plugin:x", target_config_id="config-a",
                               ttl_seconds=60, restrict_router_auth=True)
     admin = secrets.get_router_admin_token()
     assert admin
     keys = secrets.load_auth_keys()
     assert hash_api_key(admin) in keys and hash_api_key(lease["scoped_router_api_key"]) in keys
     assert hash_api_key(orig) not in keys
-    assert lease["paused_slots"] == ["slot-b"]
+    assert lease["paused_configs"] == ["config-b"]
     # RouterClient bound to the manager's admin provider sends the admin Bearer.
     assert RouterClient(base_url=router.base_url, admin_token_provider=router.admin_token_provider)._headers() == {
         "Authorization": f"Bearer {admin}"}
@@ -107,8 +107,8 @@ async def test_router_exclusive_preserves_admin_and_restores_on_release(tmp_path
     assert await mgr.release(lease["lease_id"]) is True
     assert secrets.verify_router_api_key(orig) is True
     assert hash_api_key(admin) in secrets.load_auth_keys()  # admin survives restore
-    assert router.resumed == ["slot-b"]
-    assert recovery.load().paused_slots == [] and recovery.load().is_dirty() is False
+    assert router.resumed == ["config-b"]
+    assert recovery.load().paused_configs == [] and recovery.load().is_dirty() is False
 
 
 @pytest.mark.asyncio
@@ -116,22 +116,22 @@ async def test_router_exclusive_crash_replay_restores_auth_and_paused(tmp_path: 
     ws, store, secrets, hw, orig = _setup(tmp_path)
     router = _StubRouter()
     mgr = _make_lease_manager(ws, store, secrets, hw, router)
-    await mgr.acquire(mode="router_exclusive", owner="plugin:x", target_slot_id="slot-a",
+    await mgr.acquire(mode="router_exclusive", owner="plugin:x", target_config_id="config-a",
                       ttl_seconds=60, restrict_router_auth=True)
     recovery = RecoveryJournalManager(ws)
     journal = recovery.load()
-    assert journal.paused_slots == ["slot-b"] and journal.auth_yaml_backup_path
+    assert journal.paused_configs == ["config-b"] and journal.auth_yaml_backup_path
 
     resumed: list[str] = []
-    async def _resume(slots: list[str]) -> None:
-        resumed.append(list(slots))
+    async def _resume(configs: list[str]) -> None:
+        resumed.append(list(configs))
     async def _restore(path: Path) -> None:
         assert secrets.restore_auth_yaml(path) is True
 
     async def _clean(lease) -> None:
         pass
     report = await recovery.replay(router_resumer=_resume, auth_restorer=_restore, lease_cleaner=_clean)
-    assert report.resumed_slots == ["slot-b"] and report.auth_restored is True
+    assert report.resumed_configs == ["config-b"] and report.auth_restored is True
     assert secrets.verify_router_api_key(orig) is True
     assert recovery.load().is_dirty() is False
 

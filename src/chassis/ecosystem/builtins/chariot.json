@@ -15,7 +15,7 @@
     "managed_cmd": null
   },
   "permissions": [
-    "slots:read",
+    "configs:read",
     "roles:read",
     "leases:read",
     "leases:write",

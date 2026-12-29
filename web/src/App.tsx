@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, onAuthRequired, setAdminToken } from "./api/client";
 import { useTelemetryStream } from "./api/useTelemetryStream";
 import { CommandPalette } from "./components/CommandPalette";
@@ -6,11 +6,12 @@ import { Header } from "./components/Header";
 import { QuickConnectModal } from "./components/QuickConnectModal";
 import { ServingDrawer } from "./components/ServingDrawer";
 import { Sidebar } from "./components/Sidebar";
-import { SlotInspector } from "./components/SlotInspector";
+import { ConfigInspector } from "./components/ConfigInspector";
 import { BenchmarksPage } from "./pages/BenchmarksPage";
 import { EnginesPage } from "./pages/EnginesPage";
 import { LaunchpadPage } from "./pages/LaunchpadPage";
 import { ModelsPage } from "./pages/ModelsPage";
+import { NetworkPage } from "./pages/NetworkPage";
 import { PluginHostPage } from "./pages/PluginHostPage";
 import { RigPage } from "./pages/RigPage";
 import { SettingsPage } from "./pages/SettingsPage";
@@ -29,7 +30,7 @@ import type {
   RolesConfig,
   RouterStatus,
   SettingsConfig,
-  SlotConfig,
+  RunConfig,
   SystemStatus,
   ThemeId,
   UpdatesPayload,
@@ -67,15 +68,6 @@ const DEFAULT_SETTINGS: SettingsConfig = {
   ui_theme: "dark",
   temp_warn_c: 65,
   temp_crit_c: 80,
-  role_definitions: [
-    { id: "chatting", label: "Chatting", color: "#38bdf8", api_exposed: true, desc: "Everyday conversation & Q&A" },
-    { id: "coding", label: "Coding", color: "#60a5fa", api_exposed: true, desc: "Code generation & harnesses" },
-    { id: "research", label: "Research", color: "#f472b6", api_exposed: true, desc: "Deep synthesis & document reading" },
-    { id: "creative", label: "Creative", color: "#f59e0b", api_exposed: true, desc: "Long-form prose & editing" },
-    { id: "planning", label: "Planning", color: "#a78bfa", api_exposed: true, desc: "Deep reasoning & architecture" },
-    { id: "fast", label: "Fast", color: "#2dd4bf", api_exposed: true, desc: "Low-latency utility & routing" },
-    { id: "experimental", label: "Experimental", color: "#94a3b8", api_exposed: false, desc: "A/B sandbox configs" },
-  ],
   vram_drift_threshold_pct: 10,
 };
 
@@ -90,7 +82,7 @@ export function App() {
   const [hardware, setHardware] = useState<HardwareProfile | null>(null);
   const [settings, setSettings] = useState<SettingsConfig>(DEFAULT_SETTINGS);
   const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null);
-  const [slots, setSlots] = useState<SlotConfig[]>([]);
+  const [configs, setConfigs] = useState<RunConfig[]>([]);
   const [roles, setRoles] = useState<RolesConfig | null>(null);
   const [routerStatus, setRouterStatus] = useState<RouterStatus | null>(null);
   const [artifacts, setArtifacts] = useState<ModelArtifact[]>([]);
@@ -113,7 +105,7 @@ export function App() {
   const [benchFamilyFilter, setBenchFamilyFilter] = useState<string>("all");
 
   // Drawers & modals
-  const [inspectorSlotId, setInspectorSlotId] = useState<string | null>(null);
+  const [inspectorConfigId, setInspectorConfigId] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<"overview" | "modify" | "test" | "connect">("overview");
   const [navCollapsed, setNavCollapsed] = useState(false);
   const [servingOpen, setServingOpen] = useState(() =>
@@ -138,7 +130,7 @@ export function App() {
       api.getHardware(),
       api.getSettings(),
       api.getSystemStatus(),
-      api.getSlots(),
+      api.getConfigs(),
       api.getRoles(),
       api.getRouterStatus(),
       api.getArtifacts(),
@@ -161,7 +153,7 @@ export function App() {
       }
     }
     if (results[2].status === "fulfilled") setSystemStatus(results[2].value);
-    if (results[3].status === "fulfilled") setSlots(results[3].value);
+    if (results[3].status === "fulfilled") setConfigs(results[3].value);
     if (results[4].status === "fulfilled") setRoles(results[4].value);
     if (results[5].status === "fulfilled") setRouterStatus(results[5].value);
     if (results[6].status === "fulfilled") setArtifacts(results[6].value.artifacts ?? []);
@@ -208,7 +200,7 @@ export function App() {
         setCmdkOpen((o) => !o);
       } else if (e.key === "Escape") {
         setCmdkOpen(false);
-        setInspectorSlotId(null);
+        setInspectorConfigId(null);
         setConnectOpen(false);
       }
     };
@@ -216,16 +208,28 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  const [launchingConfigIds, setLaunchingConfigIds] = useState<string[]>([]);
+
+  const baseLive = stream.routerLive ?? routerStatus?.live ?? null;
+  const mergedModelStates: Record<string, string> = { ...(baseLive?.model_states ?? {}) };
+  for (const sid of launchingConfigIds) {
+    const cur = mergedModelStates[sid];
+    if (cur !== "ready" && cur !== "running") {
+      mergedModelStates[sid] = "loading";
+    }
+  }
   const mergedRouterStatus: RouterStatus | null = routerStatus
     ? {
         ...routerStatus,
-        live: stream.routerLive ?? routerStatus.live,
+        live: baseLive
+          ? { ...baseLive, model_states: mergedModelStates }
+          : routerStatus.live,
         pending_staged: stream.pendingStaged ?? routerStatus.pending_staged,
       }
     : null;
 
   const runningCount = Object.values(mergedRouterStatus?.live.model_states ?? {}).filter(
-    (st) => st === "ready" || st === "running" || st === "starting",
+    (st) => st === "ready" || st === "running",
   ).length;
 
   const handleSaveSettings = async (next: SettingsConfig) => {
@@ -243,50 +247,58 @@ export function App() {
     api.saveSettings(updated).catch(() => {});
   };
 
-  const handleSaveSlot = async (updated: SlotConfig) => {
-    const saved = await api.updateSlot(updated.slot_id, updated);
-    setSlots((prev) => prev.map((s) => (s.slot_id === saved.slot_id ? saved : s)));
+  const handleSaveConfig = async (updated: RunConfig) => {
+    const saved = await api.updateConfig(updated.config_id, updated);
+    setConfigs((prev) => prev.map((s) => (s.config_id === saved.config_id ? saved : s)));
+    if (!saved.enabled || saved.status === "disabled") {
+      try { const fresh = await api.getRoles(); setRoles(fresh); }
+      catch { setRoles((prev) => prev ? { ...prev, roles: prev.roles.map((r) => (r.config_id === saved.config_id ? { ...r, config_id: null } : r)) } : prev); }
+    }
     await api.applyRouterConfig(false).catch(() => {});
     const rs = await api.getRouterStatus().catch(() => null);
     if (rs) setRouterStatus(rs);
   };
 
-  const handleToggleStar = async (slot: SlotConfig) => {
-    const updated = { ...slot, starred: !slot.starred };
-    setSlots((prev) => prev.map((s) => (s.slot_id === slot.slot_id ? updated : s)));
+  const handleToggleStar = async (config: RunConfig) => {
+    const updated = { ...config, starred: !config.starred };
+    setConfigs((prev) => prev.map((s) => (s.config_id === config.config_id ? updated : s)));
     try {
-      await api.updateSlot(slot.slot_id, updated);
+      await api.updateConfig(config.config_id, updated);
     } catch {
       await loadAll();
     }
   };
 
-  const handleDuplicateSlot = async (slot: SlotConfig) => {
+  const handleDuplicateConfig = async (config: RunConfig) => {
     const suffix = Math.floor(Math.random() * 90 + 10);
-    const copy: SlotConfig = {
-      ...structuredClone(slot),
-      slot_id: `${slot.slot_id}-copy-${suffix}`,
-      display_name: `${slot.display_name || slot.slot_id} (Copy)`,
+    const copy: RunConfig = {
+      ...structuredClone(config),
+      config_id: `${config.config_id}-copy-${suffix}`,
+      display_name: `${config.display_name || config.config_id} (Copy)`,
       starred: false,
       status: "uncalibrated",
     };
     try {
-      const created = await api.createSlot(copy);
-      setSlots((prev) => [...prev, created]);
-      setInspectorSlotId(created.slot_id);
+      const created = await api.createConfig(copy);
+      setConfigs((prev) => [...prev, created]);
+      setInspectorConfigId(created.config_id);
       setInspectorTab("modify");
-      showToast(`Duplicated ${slot.display_name || slot.slot_id}`);
+      showToast(`Duplicated ${config.display_name || config.config_id}`);
     } catch (err) {
       showToast(`Duplicate failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
-  const handleDeleteSlot = async (slotId: string) => {
+  const handleDeleteConfig = async (configId: string) => {
     try {
-      await api.deleteSlot(slotId);
-      setSlots((prev) => prev.filter((s) => s.slot_id !== slotId));
-      setInspectorSlotId(null);
-      showToast(`Deleted ${slotId}`);
+      const res = await api.deleteConfig(configId);
+      setConfigs((prev) => prev.filter((s) => s.config_id !== configId));
+      if (res.unpinned_roles?.length) {
+        setRoles((prev) => prev ? { ...prev, roles: prev.roles.map((r) => (res.unpinned_roles.includes(r.id) ? { ...r, config_id: null } : r)) } : prev);
+        void refreshRouterStatus();
+      }
+      setInspectorConfigId(null);
+      showToast(res.unpinned_roles?.length ? `Deleted ${configId} (unpinned: ${res.unpinned_roles.join(", ")})` : `Deleted ${configId}`);
     } catch (err) {
       showToast(`Delete failed: ${err instanceof Error ? err.message : String(err)}`);
     }
@@ -307,13 +319,16 @@ export function App() {
       .replace(/[^a-z0-9._-]+/g, "-")
       .slice(0, 64);
     const suffix = Math.floor(Math.random() * 90 + 10);
-    const newSlot: SlotConfig = {
-      schema_version: 1,
-      slot_id: `${slug}-${suffix}`,
+    const newConfig: RunConfig = {
+      schema_version: 2,
+      config_id: `${slug}-${suffix}`,
       display_name: `${family.name} · ${variant.quant || variant.format.toUpperCase()}`,
       enabled: true,
       starred: false,
-      role_id: settings.role_definitions[0]?.id ?? null,
+      expose_in_api: false,
+      tags: [],
+      power_profile: null,
+      power_limits_w: {},
       reasoning_mode: "off",
       sampler: {
         temperature: 0.6,
@@ -359,17 +374,17 @@ export function App() {
     };
 
     try {
-      const created = await api.createSlot(newSlot);
-      setSlots((prev) => [...prev, created]);
-      setInspectorSlotId(created.slot_id);
+      const created = await api.createConfig(newConfig);
+      setConfigs((prev) => [...prev, created]);
+      setInspectorConfigId(created.config_id);
       setInspectorTab("modify");
-      showToast(`Created Launch Config ${created.display_name}`);
+      showToast(`Created Config ${created.display_name}`);
     } catch (err) {
       showToast(`Create failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
-  const handleApplyRecipeAsSlot = async (
+  const handleApplyRecipeAsConfig = async (
     recipe: ChassisRecipe,
     variant: ModelArtifact,
     family?: ModelFamily,
@@ -380,19 +395,22 @@ export function App() {
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-|-$/g, "");
     const suffix = Math.random().toString(36).slice(2, 6);
-    const slotId = `${baseName || "model"}-recipe-${suffix}`;
+    const configId = `${baseName || "model"}-recipe-${suffix}`;
     const offloadRaw = recipe.offload_strategy;
-    const offload: SlotConfig["placement"]["offload_strategy"] =
+    const offload: RunConfig["placement"]["offload_strategy"] =
       offloadRaw === "moe_ram_offload" || offloadRaw === "tiered_ssd_offload"
         ? offloadRaw
         : "vram_only";
-    const newSlot: SlotConfig = {
-      schema_version: 1,
-      slot_id: slotId,
+    const newConfig: RunConfig = {
+      schema_version: 2,
+      config_id: configId,
       display_name: `${family?.name ?? variant.name} (${recipe.n_ctx >= 1024 ? `${Math.round(recipe.n_ctx / 1024)}K` : recipe.n_ctx} recipe)`,
       enabled: true,
       starred: false,
-      role_id: null,
+      expose_in_api: false,
+      tags: [],
+      power_profile: null,
+      power_limits_w: {},
       reasoning_mode: "medium",
       sampler: {
         temperature: null,
@@ -439,72 +457,132 @@ export function App() {
       drift_reasons: [],
       tight_headroom_warning: false,
     };
-    const created = await api.createSlot(newSlot);
-    setSlots((prev) => [...prev, created]);
-    setInspectorSlotId(created.slot_id);
+    const created = await api.createConfig(newConfig);
+    setConfigs((prev) => [...prev, created]);
+    setInspectorConfigId(created.config_id);
     setInspectorTab("modify");
-    showToast(`Applied benchmark recipe as slot ${created.slot_id}`);
+    showToast(`Applied benchmark recipe as Config ${created.config_id}`);
   };
 
-  const handlePinToRole = async (roleId: string, slotId: string) => {
-    const baseRoles: RolesConfig = roles ?? {
-      schema_version: 1,
-      active_mode: "daily_driver",
-      modes: {
-        daily_driver: {
-          label: "Daily Driver",
-          power_profile: null,
-          disable_ttl_eviction: false,
-          roles: {},
-        },
-      },
-    };
-    const modeId = baseRoles.active_mode;
-    const mode = baseRoles.modes[modeId] ?? {
-      label: modeId,
-      power_profile: null,
-      disable_ttl_eviction: false,
-      roles: {},
-    };
-    const next: RolesConfig = {
-      ...baseRoles,
-      modes: {
-        ...baseRoles.modes,
-        [modeId]: { ...mode, roles: { ...mode.roles, [roleId]: slotId } },
-      },
-    };
-    const saved = await api.updateRoles(next);
-    setRoles(saved);
+  const applyAutoRoleTagLocally = (roleId: string, configId: string | null) => {
+    if (!configId) return;
+    setConfigs((prev) =>
+      prev.map((c) =>
+        c.config_id === configId && !(c.tags ?? []).includes(roleId)
+          ? { ...c, tags: [...(c.tags ?? []), roleId] }
+          : c,
+      ),
+    );
+  };
+
+  const handlePinToRole = async (roleId: string, configId: string) => {
+    const role = roles?.roles.find((r) => r.id === roleId);
+    if (!role) return;
+    const saved = await api.updateRole(roleId, { ...role, config_id: configId });
+    setRoles((prev) => prev ? { ...prev, roles: prev.roles.map((r) => (r.id === saved.id ? saved : r)) } : prev);
+    applyAutoRoleTagLocally(saved.id, saved.config_id);
     await api.applyRouterConfig(false).catch(() => {});
-    showToast(`Pinned ${slotId} as active ${roleId}`);
+    await refreshRouterStatus();
+    showToast(`Pinned ${configId} as ${roleId}`);
+  };
+  const handleUnpinRole = async (roleId: string) => {
+    const role = roles?.roles.find((r) => r.id === roleId);
+    if (!role) return;
+    const saved = await api.updateRole(roleId, { ...role, config_id: null });
+    setRoles((prev) => prev ? { ...prev, roles: prev.roles.map((r) => (r.id === saved.id ? saved : r)) } : prev);
+    await api.applyRouterConfig(false).catch(() => {});
+    await refreshRouterStatus();
+    showToast(`Unpinned ${roleId}`);
+  };
+  const handleCreateRole = async (role: import("./types/chassis").ApiRole) => {
+    try {
+      const saved = await api.createRole(role);
+      setRoles((prev) => prev ? { ...prev, roles: [...prev.roles, saved] } : { schema_version: 2, roles: [saved] });
+      applyAutoRoleTagLocally(saved.id, saved.config_id);
+      await api.applyRouterConfig(false).catch(() => {});
+      showToast(`Created API Role ${saved.id}`);
+    } catch (err) { showToast(`Create role failed: ${err instanceof Error ? err.message : String(err)}`); throw err; }
+  };
+  const handleUpdateRole = async (role: import("./types/chassis").ApiRole) => {
+    try {
+      const saved = await api.updateRole(role.id, role);
+      setRoles((prev) => prev ? { ...prev, roles: prev.roles.map((r) => (r.id === saved.id ? saved : r)) } : prev);
+      applyAutoRoleTagLocally(saved.id, saved.config_id);
+      await api.applyRouterConfig(false).catch(() => {});
+      showToast(`Updated API Role ${saved.id}`);
+    } catch (err) { showToast(`Update role failed: ${err instanceof Error ? err.message : String(err)}`); throw err; }
+  };
+  const handleDeleteRole = async (roleId: string) => {
+    try {
+      await api.deleteRole(roleId);
+      setRoles((prev) => prev ? { ...prev, roles: prev.roles.filter((r) => r.id !== roleId) } : prev);
+      await api.applyRouterConfig(false).catch(() => {});
+      showToast(`Deleted API Role ${roleId}`);
+    } catch (err) { showToast(`Delete role failed: ${err instanceof Error ? err.message : String(err)}`); throw err; }
+  };
+  const launchingConfigsRef = useRef<Set<string>>(new Set());
+
+  const refreshRouterStatus = async () => {
+    const rs = await api.getRouterStatus().catch(() => null);
+    if (rs) setRouterStatus(rs);
   };
 
-  const handleActivateMode = async (modeId: string) => {
+  const handleToggleLaunch = async (config: RunConfig, currentlyLoaded: boolean) => {
+    const label = config.display_name || config.config_id;
     try {
-      await api.activateMode(modeId);
-      setRoles((prev) => (prev ? { ...prev, active_mode: modeId } : prev));
-      showToast(`Switched Rig Mode to ${roles?.modes[modeId]?.label ?? modeId}`);
+      if (currentlyLoaded) {
+        await api.pauseRouter(config.config_id);
+        showToast(`Paused ${label}`);
+      } else {
+        if (launchingConfigsRef.current.has(config.config_id)) {
+          showToast(`Already loading ${label}...`);
+          return;
+        }
+        launchingConfigsRef.current.add(config.config_id);
+        setLaunchingConfigIds((prev) => (prev.includes(config.config_id) ? prev : [...prev, config.config_id]));
+        try {
+          showToast(`Loading ${label}...`);
+          await api.applyRouterConfig(false);
+          await api.resumeRouter(config.config_id).catch(() => {});
+          await api.warmConfig(config.config_id);
+          showToast(`Ready to serve ${label} on :${settings.router_port}`);
+        } finally {
+          launchingConfigsRef.current.delete(config.config_id);
+          setLaunchingConfigIds((prev) => prev.filter((id) => id !== config.config_id));
+        }
+      }
+      await refreshRouterStatus();
     } catch (err) {
-      showToast(`Mode switch failed: ${err instanceof Error ? err.message : String(err)}`);
+      showToast(`Router action failed: ${err instanceof Error ? err.message : String(err)}`);
+      await refreshRouterStatus();
     }
   };
 
-  const handleToggleLaunch = async (slot: SlotConfig, currentlyLoaded: boolean) => {
+  const handleToggleLaunchRole = async (role: import("./types/chassis").ApiRole, bound: RunConfig, currentlyLoaded: boolean) => {
+    const label = role.label || role.id;
     try {
       if (currentlyLoaded) {
-        await api.pauseRouter(slot.slot_id);
-        showToast(`Paused ${slot.display_name || slot.slot_id}`);
+        await api.pauseRouter(bound.config_id);
+        showToast(`Paused ${label}`);
       } else {
-        await api.resumeRouter(slot.slot_id).catch(() => {});
-        await api.applyRouterConfig(false).catch(() => {});
-        // Warm-load request via daemon-authenticated proxy endpoint
-        api.warmSlot(slot.slot_id).catch(() => {});
-        showToast(`Ready to serve ${slot.display_name || slot.slot_id} on :${settings.router_port}`);
+        if (launchingConfigsRef.current.has(bound.config_id)) { showToast(`Already loading ${label}...`); return; }
+        launchingConfigsRef.current.add(bound.config_id);
+        setLaunchingConfigIds((prev) => (prev.includes(bound.config_id) ? prev : [...prev, bound.config_id]));
+        try {
+          showToast(`Loading ${label}...`);
+          await api.applyRouterConfig(false);
+          await api.resumeRouter(bound.config_id).catch(() => {});
+          await api.warmRole(role.id);
+          showToast(`Ready to serve ${label} on :${settings.router_port}`);
+        } finally {
+          launchingConfigsRef.current.delete(bound.config_id);
+          setLaunchingConfigIds((prev) => prev.filter((id) => id !== bound.config_id));
+        }
       }
-      const rs = await api.getRouterStatus().catch(() => null);
-      if (rs) setRouterStatus(rs);
+      await refreshRouterStatus();
     } catch (err) {
       showToast(`Router action failed: ${err instanceof Error ? err.message : String(err)}`);
+      await refreshRouterStatus();
     }
   };
 
@@ -513,12 +591,12 @@ export function App() {
       const res = await api.rescanHardware();
       setHardware(res.hardware);
       await loadAll();
-      const affectedCount = Array.isArray(res.affected_slots)
-        ? res.affected_slots.length
-        : Object.keys(res.affected_slots ?? {}).length;
+      const affectedCount = Array.isArray(res.affected_configs)
+        ? res.affected_configs.length
+        : Object.keys(res.affected_configs ?? {}).length;
       showToast(
         res.drifted
-          ? `Hardware drift detected (${affectedCount} slot(s) flagged)`
+          ? `Hardware drift detected (${affectedCount} config(s) flagged)`
           : "Hardware rescanned — no drift",
       );
     } catch (err) {
@@ -536,16 +614,16 @@ export function App() {
     }
   };
 
-  const inspectedSlot = slots.find((s) => s.slot_id === inspectorSlotId) ?? null;
-  const inspectedArtifact = inspectedSlot
-    ? artifacts.find((a) => a.artifact_id === inspectedSlot.artifact_id)
+  const inspectedConfig = configs.find((s) => s.config_id === inspectorConfigId) ?? null;
+  const inspectedArtifact = inspectedConfig
+    ? artifacts.find((a) => a.artifact_id === inspectedConfig.artifact_id)
     : undefined;
-  const inspectedFamily = inspectedSlot
-    ? families.find((f) => f.variants.some((v) => v.artifact_id === inspectedSlot.artifact_id))
+  const inspectedFamily = inspectedConfig
+    ? families.find((f) => f.variants.some((v) => v.artifact_id === inspectedConfig.artifact_id))
     : undefined;
-  const inspectedLoaded = inspectedSlot
+  const inspectedLoaded = inspectedConfig
     ? ["ready", "running", "starting"].includes(
-        mergedRouterStatus?.live.model_states[inspectedSlot.slot_id] ?? "",
+        mergedRouterStatus?.live.model_states[inspectedConfig.config_id] ?? "",
       )
     : false;
 
@@ -559,10 +637,12 @@ export function App() {
         hardware={hardware}
         liveGpus={stream.gpus}
         liveHost={stream.host}
+        telemetryHistory={stream.history}
         settings={settings}
         routerStatus={mergedRouterStatus}
         runningCount={runningCount}
         pendingStaged={Boolean(mergedRouterStatus?.pending_staged)}
+        navCollapsed={navCollapsed}
         rightOpen={servingOpen}
         onOpenCommandPalette={() => setCmdkOpen(true)}
         onRefresh={() => {
@@ -571,10 +651,13 @@ export function App() {
         }}
         onToggleServing={() => setServingOpen((o) => !o)}
         onResumeRouter={async () => {
-          await api.resumeRouter().catch(() => {});
-          showToast("Router resumed");
-          const rs = await api.getRouterStatus().catch(() => null);
-          if (rs) setRouterStatus(rs);
+          try {
+            await api.resumeRouter();
+            showToast("Router resumed");
+          } catch (err) {
+            showToast(`Resume failed: ${err instanceof Error ? err.message : String(err)}`);
+          }
+          await refreshRouterStatus();
         }}
         onNavigate={(tab) => setActiveTab(tab)}
       />
@@ -666,7 +749,7 @@ export function App() {
           )}
           {activeTab === "launchpad" && (
             <LaunchpadPage
-              slots={slots}
+              configs={configs}
               artifacts={artifacts}
               engines={engines}
               hardware={hardware}
@@ -674,14 +757,20 @@ export function App() {
               roles={roles}
               routerStatus={mergedRouterStatus}
               matrixRows={matrixRows}
-              onActivateMode={handleActivateMode}
-              onInspectSlot={(id, tab) => {
-                setInspectorSlotId(id);
+              onCreateRole={handleCreateRole}
+              onUpdateRole={handleUpdateRole}
+              onDeleteRole={handleDeleteRole}
+              onInspectConfig={(id, tab) => {
+                setInspectorConfigId(id);
                 setInspectorTab(tab);
               }}
               onToggleStar={handleToggleStar}
-              onDuplicateSlot={handleDuplicateSlot}
+              onDuplicateConfig={handleDuplicateConfig}
               onToggleLaunch={handleToggleLaunch}
+              onToggleLaunchRole={handleToggleLaunchRole}
+              onPinToRole={handlePinToRole}
+              onUnpinRole={handleUnpinRole}
+              onToast={showToast}
               onGoToModels={() => {
                 setSelectedFamilyId(null);
                 setSelectedVariantId(null);
@@ -693,7 +782,7 @@ export function App() {
           {activeTab === "models" && (
             <ModelsPage
               families={families}
-              slots={slots}
+              configs={configs}
               engines={engines}
               templates={templates}
               loras={loras}
@@ -711,12 +800,12 @@ export function App() {
               onClearEngineFilter={() => setModelsEngineFilter("all")}
               onRefreshAll={loadAll}
               onCreateConfigForVariant={handleCreateConfigForVariant}
-              onInspectSlot={(id, tab) => {
-                setInspectorSlotId(id);
+              onInspectConfig={(id, tab) => {
+                setInspectorConfigId(id);
                 setInspectorTab(tab);
               }}
               onToggleStar={handleToggleStar}
-              onDuplicateSlot={handleDuplicateSlot}
+              onDuplicateConfig={handleDuplicateConfig}
               onToggleLaunch={handleToggleLaunch}
               onOpenBenchmarksForFamily={(famName) => {
                 setBenchFamilyFilter(famName);
@@ -732,7 +821,7 @@ export function App() {
               updates={updates}
               engines={engines}
               families={families}
-              slots={slots}
+              configs={configs}
               matrixRows={matrixRows}
               selectedEngineId={selectedEngineId}
               onSelectEngine={setSelectedEngineId}
@@ -752,8 +841,8 @@ export function App() {
                 setSelectedVariantId(artId);
                 setActiveTab("models");
               }}
-              onInspectSlot={(id, tab) => {
-                setInspectorSlotId(id);
+              onInspectConfig={(id, tab) => {
+                setInspectorConfigId(id);
                 setInspectorTab(tab);
               }}
               onRefreshAll={loadAll}
@@ -766,7 +855,7 @@ export function App() {
               rows={matrixRows}
               communityRows={communityRows}
               families={families}
-              slots={slots}
+              configs={configs}
               settings={settings}
               engineFilter={benchEngineFilter}
               familyFilter={benchFamilyFilter}
@@ -778,7 +867,7 @@ export function App() {
                 setSelectedVariantId(null);
                 setActiveTab("models");
               }}
-              onApplyRecipeAsSlot={handleApplyRecipeAsSlot}
+              onApplyRecipeAsConfig={handleApplyRecipeAsConfig}
               onRefreshAll={loadAll}
               onToast={showToast}
             />
@@ -789,13 +878,20 @@ export function App() {
               hardware={hardware}
               liveGpus={stream.gpus}
               liveHost={stream.host}
+              telemetryHistory={stream.history}
               settings={settings}
-              roles={roles}
               systemStatus={systemStatus}
               onRescanHardware={handleRescanHardware}
-              onActivateMode={handleActivateMode}
               onActivatePowerProfile={handleActivatePowerProfile}
               onGoToSettings={() => setActiveTab("settings")}
+            />
+          )}
+
+          {activeTab === "network" && (
+            <NetworkPage
+              settings={settings}
+              onSaveSettings={handleSaveSettings}
+              onToast={showToast}
             />
           )}
 
@@ -808,6 +904,7 @@ export function App() {
               onSaveSettings={handleSaveSettings}
               onThemeChange={handleThemeChange}
               onRescanHardware={handleRescanHardware}
+              onOpenNetwork={() => setActiveTab("network")}
               onToast={showToast}
             />
           )}
@@ -821,15 +918,14 @@ export function App() {
           open={servingOpen}
           routerStatus={mergedRouterStatus}
           roles={roles}
-          slots={slots}
+          configs={configs}
           settings={settings}
           systemStatus={systemStatus}
           onClose={() => setServingOpen(false)}
-          onActivateMode={handleActivateMode}
           onActivatePowerProfile={handleActivatePowerProfile}
-          onLoadSlot={(slot) => handleToggleLaunch(slot, false)}
-          onTestSlot={(slotId) => {
-            setInspectorSlotId(slotId);
+          onLoadConfig={(config) => handleToggleLaunch(config, false)}
+          onTestConfig={(configId) => {
+            setInspectorConfigId(configId);
             setInspectorTab("test");
           }}
           onOpenConnect={() => setConnectOpen(true)}
@@ -843,23 +939,38 @@ export function App() {
             }
           }}
           onPauseAll={async () => {
-            await api.pauseRouter().catch(() => {});
-            showToast("Router paused");
+            try {
+              await api.pauseRouter();
+              showToast("Router paused");
+            } catch (err) {
+              showToast(`Pause failed: ${err instanceof Error ? err.message : String(err)}`);
+            }
+            await refreshRouterStatus();
           }}
           onResumeAll={async () => {
-            await api.resumeRouter().catch(() => {});
-            showToast("Router resumed");
+            try {
+              await api.resumeRouter();
+              showToast("Router resumed");
+            } catch (err) {
+              showToast(`Resume failed: ${err instanceof Error ? err.message : String(err)}`);
+            }
+            await refreshRouterStatus();
           }}
-          onStopSlot={async (slotId) => {
-            await api.pauseRouter(slotId).catch(() => {});
-            showToast(`Paused ${slotId}`);
+          onStopConfig={async (configId) => {
+            try {
+              await api.pauseRouter(configId);
+              showToast(`Paused ${configId}`);
+            } catch (err) {
+              showToast(`Pause failed: ${err instanceof Error ? err.message : String(err)}`);
+            }
+            await refreshRouterStatus();
           }}
         />
       </div>
 
       {/* Overlays */}
-      <SlotInspector
-        slot={inspectedSlot}
+      <ConfigInspector
+        config={inspectedConfig}
         initialTab={inspectorTab}
         hardware={hardware}
         settings={settings}
@@ -870,14 +981,16 @@ export function App() {
         loras={loras}
         engines={engines}
         isLoaded={inspectedLoaded}
-        onClose={() => setInspectorSlotId(null)}
-        onSaveSlot={handleSaveSlot}
-        onDeleteSlot={handleDeleteSlot}
-        onDuplicateSlot={handleDuplicateSlot}
+        onClose={() => setInspectorConfigId(null)}
+        onSaveConfig={handleSaveConfig}
+        onDeleteConfig={handleDeleteConfig}
+        onDuplicateConfig={handleDuplicateConfig}
         onPinToRole={handlePinToRole}
+        onUnpinRole={handleUnpinRole}
+        allConfigs={configs}
         onToggleLaunch={handleToggleLaunch}
         onOpenVariant={(famId, artId) => {
-          setInspectorSlotId(null);
+          setInspectorConfigId(null);
           setSelectedFamilyId(famId);
           setSelectedVariantId(artId);
           setActiveTab("models");
@@ -887,7 +1000,7 @@ export function App() {
 
       <QuickConnectModal
         open={connectOpen}
-        slots={slots}
+        configs={configs}
         roles={roles}
         settings={settings}
         onClose={() => setConnectOpen(false)}
@@ -895,7 +1008,7 @@ export function App() {
 
       <CommandPalette
         open={cmdkOpen}
-        slots={slots}
+        configs={configs}
         families={families}
         adapters={updates?.adapters ?? []}
         roles={roles}
@@ -910,11 +1023,10 @@ export function App() {
           setSelectedEngineId(comp);
           setActiveTab("engines");
         }}
-        onInspectSlot={(slotId) => {
-          setInspectorSlotId(slotId);
+        onInspectConfig={(configId) => {
+          setInspectorConfigId(configId);
           setInspectorTab("overview");
         }}
-        onActivateMode={handleActivateMode}
       />
 
       {authModalOpen && (

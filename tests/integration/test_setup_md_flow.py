@@ -31,7 +31,7 @@ def _invoke(args: list[str], *, recorded: list[str], home: Path, models_dir: Pat
     rendered = (
         rendered.replace(str(home), "<path>")
         .replace(str(models_dir), "<models_dir>")
-        .replace("fake-model", "<slot_id>")
+        .replace("fake-model", "<config_id>")
     )
     recorded.append(rendered)
     assert res.exit_code == 0, f"{rendered}\nexit={res.exit_code}\n{res.output}"
@@ -110,16 +110,16 @@ def test_setup_md_flow_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     res = _invoke(["library", "starters", "--fit", "--chassis-home", str(home), "--json"], **kw)
     assert isinstance(json.loads(res.output), list)
 
-    slot_args = ["slot", "create", "fake-model", "--artifact", artifact_id,
+    slot_args = ["config", "create", "fake-model", "--artifact", artifact_id,
                  "--engine", "llama.cpp:baseline", "--n-ctx", "8192", "--parallel", "1",
                  "--validate", "--chassis-home", str(home), "--json"]
     res = _invoke(slot_args, **kw)
-    assert json.loads(res.output)["slot_id"] == "fake-model"
+    assert json.loads(res.output)["config_id"] == "fake-model"
     # Normalise the dynamic artifact id for the drift check.
     recorded[-1] = recorded[-1].replace(artifact_id, "<artifact_id>")
 
     res = _invoke(["role", "set", "chatting", "fake-model", "--chassis-home", str(home), "--json"], **kw)
-    assert json.loads(res.output)["target"] == "fake-model"
+    assert json.loads(res.output)["config_id"] == "fake-model"
 
     res = _invoke(["security", "configure", "--sandbox", "off", "--bind", "localhost",
                    "--no-require-local-auth", "--chassis-home", str(home), "--json"], **kw)
@@ -136,7 +136,7 @@ def test_setup_md_flow_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     res = _invoke(["power", "verify", "--chassis-home", str(home), "--json"], **kw)
     assert json.loads(res.output)["ok"] is True
 
-    res = _invoke(["bench", "quick", "--slot", "fake-model", "--calibrate",
+    res = _invoke(["bench", "quick", "--config", "fake-model", "--calibrate",
                    "--chassis-home", str(home), "--json"], **kw)
     bench_out = json.loads(res.output)
     assert bench_out["status"] == "analytical_only"
@@ -160,7 +160,7 @@ def test_setup_md_required_sections() -> None:
         "Phase 1 — Workspace Initialization & Hardware Discovery",
         "Phase 2 — Engine Selection & Provisioning",
         "Phase 3 — Existing Model Roots & Starter Downloads",
-        "Phase 4 — Initial Slot, VirtualAlias & RoleAlias Design",
+        "Phase 4 — Initial Config & API Role Design",
         "Phase 5 — Security, Sandboxing & Networking",
         "Phase 6 — Calibration Smoke Test & Service Launch",
         "Phase 7 — Troubleshooting & Partial-Setup Resume",

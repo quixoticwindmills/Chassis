@@ -6,7 +6,8 @@ Hardware-adaptive local LLM serving and optimization control plane. Always use `
 
 - **Repo**: `src/chassis/` (`engines/`, `bench/`, `cli/`, `core/`, `db/`, `hardware/`, `library/`, `router/`, `worker/`), `docs/`, `tests/`, `web/`.
 - **Runtime home** (`$CHASSIS_HOME`, resolved from `.chassis-home`):
-  - `config/slots.d/<slot_id>.yaml` — configured model slots
+  - `config/configs.d/<config_id>.yaml` — runnable model configs (`RunConfig`, `schema_version: 2`)
+  - `config/roles.yaml` — flat v2 API Roles (`RolesConfig(roles=[ApiRole(...)])`, pure `role -> config_id` pins)
   - `config/engines.d/**/*.yaml` — user/local engine manifests (override or extend built-ins)
   - `config/settings.json`, `config/hardware.json`, `config/upstream.lock.json`
   - `data/models/` — local model & drafter files (never `grep -r` over `data/`!)
@@ -35,13 +36,18 @@ Hardware-adaptive local LLM serving and optimization control plane. Always use `
 ./chassis library scan                              # Re-index model roots
 ./chassis library list [--json]                     # List artifact_id, format, quant, size, path
 
-# Slots
-./chassis slot list                                 # List configured slots
-./chassis slot show <slot_id> [--launch-spec]       # Inspect YAML or rendered argv + env
-./chassis slot create / configure / placement       # Create or update slots
+# Configs & API Roles (3-tier: Models -> Configs with user-defined tags -> API Roles)
+./chassis config list [--tag <tag>]                 # List configs (CONFIG_ID, ENGINE, QUANT, GPUS, CTX, TAGS, ROLES, STATUS)
+./chassis config show <config_id> [--launch-spec]   # Inspect YAML or rendered argv + env
+./chassis config create / configure / placement     # Create or update configs (--tag, --expose-in-api, --power-profile)
+./chassis config enable / disable / delete <id>     # Delete/disable unpins referencing API Roles
+./chassis role list                                 # ROLE_ID, LABEL, CONFIG_ID, ENGINE, STATUS
+./chassis role create <id> [--config <id>]          # Create an API Role, optionally pinned
+./chassis role set <role_id> <config_id>            # Pin (validates config exists & enabled)
+./chassis role unset / delete <role_id>             # Unpin (keep role) / delete role
 
 # Benchmarks
-./chassis bench run --slot <slot_id> --profile quick|reasonable|exhaustive
+./chassis bench run --config <config_id> --profile quick|reasonable|exhaustive
 ./chassis bench show <run_id> [--json]              # Per-trial decode/prefill/VRAM/sanity
 ./chassis bench compare <run_a> <run_b> [--json]    # Side-by-side comparison + deltas
 ./chassis bench share --format markdown|tsv|csv     # Privacy-scrubbed export
@@ -57,14 +63,14 @@ Hardware-adaptive local LLM serving and optimization control plane. Always use `
 - **Add a model quant or drafter** (see [docs/ADD_MODEL_GUIDE.md](docs/ADD_MODEL_GUIDE.md)):
   - Download via `./chassis library download` (or `huggingface_hub` with `hf_xet` in `.venv`, never raw `curl` for multi-GB HuggingFace files).
   - Run `./chassis library scan && ./chassis library list` to get the `artifact_id`.
-  - Verify rendered flags before launching with `./chassis slot show <slot_id> --launch-spec`.
+  - Verify rendered flags before launching with `./chassis config show <config_id> --launch-spec`.
 - **Benchmark two configs**:
-  - Run `./chassis bench run --slot <slot_id> --profile quick` on each slot, then `./chassis bench compare <run_a> <run_b>`.
+  - Run `./chassis bench run --config <config_id> --profile quick` on each config, then `./chassis bench compare <run_a> <run_b>`.
   - Always check both `status` and `SANITY` (`sanity_passed`) — a trial can complete speed measurements while failing the output-sanity gate.
 
 ## Invariants & Gotchas
 
 - **No `LD_LIBRARY_PATH` in `extra_env`**: `src/chassis/worker/supervisor.py` forbids `LD_LIBRARY_PATH`. Staged Linux binaries must resolve colocated libraries and any local CUDA toolkit (`~/cuda*/lib64`, `/usr/local/cuda/lib64`) via ELF `$ORIGIN` / `RUNPATH` (`provisioner.py` handles this automatically when `patchelf` is on PATH).
-- **Env precedence**: Static `launch.env` provides defaults; slot `engine_config_overrides` (`override_map`) take precedence over `launch.env`.
+- **Env precedence**: Static `launch.env` provides defaults; config `engine_config_overrides` (`override_map`) take precedence over `launch.env`.
 - **Schema lockstep**: `tests/contract/test_all_adapters.py` asserts `docs/engine_manifest.schema.json` matches `export_engine_manifest_json_schema()`.
 - **Keep scope tight**: Do not touch unrelated files in `web/` unless the task involves the Web SPA.

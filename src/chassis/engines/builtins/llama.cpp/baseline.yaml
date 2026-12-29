@@ -52,8 +52,8 @@ accepts:
       extensions: [".gguf"]
     quants_deny: ["IQ4_KS_R4", "IQ2_K_R4", "IQ3_KS", "IQ2_KS", "IQ1_KT"]
     companions:
-      mmproj: { formats: ["gguf"], flag: "--mmproj", when: "slot.runtime.enable_vision" }
-      drafter: { formats: ["gguf"], flag: "-md", when: "slot.runtime.enable_drafter" }
+      mmproj: { formats: ["gguf"], flag: "--mmproj", when: "config.runtime.enable_vision" }
+      drafter: { formats: ["gguf"], flag: "-md", when: "config.runtime.enable_drafter" }
       lora: { formats: ["gguf"], capability: "per_request" }
       template: { formats: ["jinja"], flag: "--chat-template-file" }
 
@@ -78,8 +78,8 @@ launch:
     - "{{artifact.path}}"
     - "--jinja"
   flag_map:
-    n_ctx: ["-c", "{{slot.runtime.n_ctx}}"]
-    parallel: ["--parallel", "{{slot.runtime.parallel}}"]
+    n_ctx: ["-c", "{{config.runtime.n_ctx}}"]
+    parallel: ["--parallel", "{{config.runtime.parallel}}"]
     kv_quant_k: ["-ctk", "{{kv.k}}"]
     kv_quant_v: ["-ctv", "{{kv.v}}"]
     lora_init: ["--lora-init-without-apply"]

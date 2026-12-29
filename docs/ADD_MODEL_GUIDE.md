@@ -1,15 +1,15 @@
 # Chassis Add-Model & Onboarding Playbook (`ADD_MODEL_GUIDE.md`)
 
-This guide is structured for both **human users** and **coding agents** adding a new local LLM model to Chassis—from weight acquisition or zero-copy registration through `ModelFamily` grouping, add-on attachment, Launch Config (`Slot`) creation, Role pinning, and empirical calibration.
+This guide is structured for both **human users** and **coding agents** adding a new local LLM model to Chassis—from weight acquisition or zero-copy registration through `ModelFamily` grouping, add-on attachment, Config (`RunConfig`) creation, Role pinning, and empirical calibration.
 
 ---
 
 ## Core Invariants (Never Violate)
 
 1. **Zero-Copy External Model Roots:** Never move, copy, or rename weight files inside user-registered external model directories. `ModelFamily` grouping lives purely as lightweight metadata in `$CHASSIS_HOME/config/model_families.json` (`family_id → [artifact_ids]`).
-2. **No `VirtualAlias` Complexity in Setup:** Keep the serving hierarchy strictly 3-tier: **`Role → Launch Config (Slot) → Model Variant`**. Reasoning mode, sampler defaults, and LoRAs live directly on the Launch Config.
+2. **Clean 3-Tier Hierarchy:** **Models → Configs (user-defined `tags`, purely organizational) → API Roles** (pure `role -> config_id` pointers in flat `config/roles.yaml`). Reasoning mode, sampler defaults, and LoRAs live directly on the Config.
 3. **Mediated Egress Only:** All Hugging Face searches and weight/template downloads route through `EgressWatchdog` (using optional `HF_TOKEN` from `chmod 0600` `config/secrets.env`) and verify SHA-256 checksums.
-4. **Never Serve Uncalibrated Blindly:** New Launch Configs default to `status: uncalibrated` (which compiles a conservative capacity lock in `llama-swap.yaml`). Always run a `quick` calibration + 1-second output-sanity gate before promoting a slot to an API Role.
+4. **Never Serve Uncalibrated Blindly:** New Configs default to `status: uncalibrated` (which compiles a conservative capacity lock in `llama-swap.yaml`). Always run a `quick` calibration + 1-second output-sanity gate before pinning a Config to an API Role.
 
 ---
 
@@ -46,10 +46,10 @@ All add-ons remain deduplicated in `data/templates/` and `data/loras/` and are l
      ```
 2. **Compatible LoRAs:**
    * Import via `chassis lora import <path>` (or UI) so GGUF KV / PEFT `adapter_config.json` headers tag `base_arch`, `format`, and `rank`.
-   * Verify engine LoRA capability matches (`llama.cpp`: GGUF per-request; `vllm:baseline`: PEFT per-request via `model_name` routing; `ExLlamaV3`/`Strata`: static slot; `Basalt`/`NInfer`: `none`).
+   * Verify engine LoRA capability matches (`llama.cpp`: GGUF per-request; `vllm:baseline`: PEFT per-request via `model_name` routing; `ExLlamaV3`/`Strata`: `static_config_only`; `Basalt`/`NInfer`: `none`).
 3. **Vision / `mmproj` / Audio / Media & Companion Files:**
    * Sibling `*mmproj*`, `*vision*`, `*audio*`, `*media*`, and `*draft*`/`*dflash*`/`*mtp*` files are auto-discovered across roots (`GET /api/v1/artifacts/media`) and excluded from base LLM listings.
-   * Attach shared `mmproj`, vision, audio, media, or drafter files once at the **Model Family** level (or scoped to specific quants) via **Models → Family Page → `+ Attach mmproj / Media`** or `POST /api/v1/families/<family_id>/companions`. Individual Launch Configs can toggle `enable_vision` / `mmproj_path` and opt-in `enable_drafter` / `drafter_path` in **Modify**.
+   * Attach shared `mmproj`, vision, audio, media, or drafter files once at the **Model Family** level (or scoped to specific quants) via **Models → Family Page → `+ Attach mmproj / Media`** or `POST /api/v1/families/<family_id>/companions`. Individual Configs can toggle `enable_vision` / `mmproj_path` and opt-in `enable_drafter` / `drafter_path` in **Modify**.
 
 ### 4. Select a Hardware-Matched Engine
 
@@ -58,36 +58,36 @@ Inspect compatible engines and per-GPU rankings via `GET /api/v1/engines` + `POS
 * **Core Base Defaults:** `llama.cpp:baseline` (GGUF), `vllm:baseline` (`safetensors` — BF16/FP16/AWQ/GPTQ/FP8/NVFP4), `strata:baseline` (`.strata`/`.gguf`).
 * **Ampere (`sm_86` / `sm_80`):** `llama.cpp:llamAmpere` is auto-enabled by default on `sm_86` and outranks generic `llama.cpp:baseline` (`priority: 80`); `strata:basalt-ampere` (`dunkman/Basalt-Ampere`) for `.basalt` packs; `exllamav3:tabbyapi` for EXL3.
 * **Blackwell (`sm_120` / `sm_120a`):** `strata:basalt` (`.basalt` NVFP4, requires CUDA 13 cuBLAS) or `ninfer:official` (`.ninfer`), plus `vllm:baseline` (native FP8/NVFP4/MXFP4) and `llama.cpp:baseline`.
-* Confirm the selected engine passes its native `doctor` check (`POST /api/v1/engines/<engine_id>/doctor` or `chassis engine doctor <engine_id>`) before creating a Launch Config.
+* Confirm the selected engine passes its native `doctor` check (`POST /api/v1/engines/<engine_id>/doctor` or `chassis engine doctor <engine_id>`) before creating a Config.
 
-### 5. Create the Launch Config (`Slot`) & Assign Role
+### 5. Create the Config (`RunConfig`) & Assign Tags
 
 1. Run the Memory Budget Simulator (`POST /api/v1/memory/simulate`, passing `engine_component`) with your target `n_ctx`, `parallel`, `kv_quant`, `offload_strategy`, and GPU pool(s) to confirm fit within usable VRAM + host RAM.
-2. Create the Launch Config (`POST /api/v1/slots` or **Models → `+ Create Config`**):
+2. Create the Config (`POST /api/v1/configs` or `chassis config create <config_id> --artifact ... --tag ...`):
    * Set **Context (`n_ctx`)**, **Reasoning** (`off` / `low` / `medium` / `high`), **Sampler** defaults, `strip_params`, `template`, and any `loras`.
-   * Assign a **Role** category (e.g., `coding`, `creative`, `planning`, `fast`, or a non-API organization group like `experimental`).
+   * Add user-defined **`tags`** (e.g., `coding-candidate`, `dflash`) — organizational only, zero routing side effects.
    * Star the config if it should appear in **Starred Launches** on Launchpad.
 3. Validate and apply to `llama-swap` (`POST /api/v1/router/apply`). Verify zero validation errors from `llama-swap -config llama-swap.pending.yaml -validate`.
 
 ### 6. Calibrate Memory & Run Output-Sanity Gate
 
-Run a pause-isolated `quick` benchmark on the new Launch Config:
+Run a pause-isolated `quick` benchmark on the new Config:
 
 ```bash
-chassis bench run --slot <slot_id> --profile quick
+chassis bench run --config <config_id> --profile quick
 ```
 
 Verify in the run summary (`GET /api/v1/benchmarks/runs/<run_id>`):
 * **`sanity_passed == true`** — structured JSON, short factual QA, and n-gram repetition-loop checks all passed.
-* **`observed_peak_mib` & `calibrated_capacities_mib`** written back to `config/slots.d/<slot_id>.yaml` and `status` transitioned to `ready`.
+* **`observed_peak_mib` & `calibrated_capacities_mib`** written back to `config/configs.d/<config_id>.yaml` and `status` transitioned to `ready`.
 * Check for any `tight_headroom_warning` (<512 MiB remaining) or WDDM/RSS KV-spillover flags; lower `n_ctx` or adjust `kv_quant` if triggered.
 
 ### 7. Pin to Active API Role (Optional)
 
-If this Launch Config should serve external API clients under a stable model-agnostic Role name (e.g., `model: "coding"`):
+If this Config should serve external API clients under a stable model-agnostic API Role name (e.g., `model: "coding"`):
 
-1. Ensure the target Role has **Expose as API Role** enabled in `config/roles.yaml` (and does not collide with an existing `slot_id`).
-2. Pin `<role_id> → <slot_id>` in the desired Rig Operating Mode (`PUT /api/v1/roles`) and activate live via `POST /api/v1/modes/<mode_id>/activate`.
+1. Ensure the Role exists in flat `config/roles.yaml` (`chassis role create <role_id>`) and does not collide with an existing `config_id`.
+2. Pin `<role_id> -> <config_id>` (`chassis role set <role_id> <config_id>` or `PUT /api/v1/roles/{role_id}`); the router recompiles automatically. Deleting/disabling the Config unpins referencing Roles.
 3. Confirm with a quick smoke request against `:8080/v1/chat/completions` (or the Inspector's **Quick Test** tab).
 
 ---

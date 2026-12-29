@@ -15,13 +15,13 @@ from chassis.core.models import (
     HardwareProfile,
     HostMemoryInfo,
     KvQuant,
-    RigMode,
+    ApiRole,
     RolesConfig,
     SettingsConfig,
-    SlotConfig,
-    SlotGpuBinding,
-    SlotPlacement,
-    SlotRuntime,
+    RunConfig,
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
 )
 from chassis.core.recovery import AUTH_NOT_EXISTED_SENTINEL, RecoveryJournalManager
 from chassis.core.secrets import SecretsStore
@@ -156,18 +156,18 @@ async def test_cross_process_assess_promote_verdict_fail_and_validate_rollback(t
             )
 
         # 4. Failed -validate MUST leave upstream.lock.json untouched and delete llama-swap.pending.yaml
-        slot = SlotConfig(
-            slot_id="s1",
+        config = RunConfig(
+            config_id="s1",
             status="ready",
             artifact_id="sha256:abc",
             engine_component="llama.cpp:baseline",
-            placement=SlotPlacement(
-                gpus=[SlotGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid=hw.gpus[0].gpu_uuid)],
+            placement=ConfigPlacement(
+                gpus=[ConfigGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid=hw.gpus[0].gpu_uuid)],
                 calibrated_capacities_mib={"gpu0": 8000},
             ),
-            runtime=SlotRuntime(n_ctx=4096, parallel=1, kv_quant=KvQuant(k="q8_0", v="q8_0")),
+            runtime=ConfigRuntime(n_ctx=4096, parallel=1, kv_quant=KvQuant(k="q8_0", v="q8_0")),
         )
-        store.save_slot(slot)
+        store.save_config(config)
         with pytest.raises(RouterValidationError):
             await mgr2.promote(
                 component="llama.cpp:baseline",
@@ -192,25 +192,25 @@ async def test_restrictive_lease_preserves_daemon_key_and_boot_replay_deletes_te
     recovery = RecoveryJournalManager(ws)
     hw = _hw()
 
-    slot = SlotConfig(
-        slot_id="lease-slot",
+    config = RunConfig(
+        config_id="lease-config",
         status="ready",
         artifact_id="sha256:abc",
         engine_component="llama.cpp:baseline",
-        placement=SlotPlacement(
-            gpus=[SlotGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid=hw.gpus[0].gpu_uuid)],
+        placement=ConfigPlacement(
+            gpus=[ConfigGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid=hw.gpus[0].gpu_uuid)],
             calibrated_capacities_mib={"gpu0": 8000},
         ),
     )
-    slot2 = SlotConfig(
-        slot_id="other-slot",
+    slot2 = RunConfig(
+        config_id="other-config",
         status="ready",
         artifact_id="sha256:def",
         engine_component="llama.cpp:baseline",
-        placement=SlotPlacement(gpus=[]),
+        placement=ConfigPlacement(gpus=[]),
     )
-    store.save_slot(slot)
-    store.save_slot(slot2)
+    store.save_config(config)
+    store.save_config(slot2)
 
     async with Database(ws.db_path) as db:
         await db.migrate()
@@ -229,7 +229,7 @@ async def test_restrictive_lease_preserves_daemon_key_and_boot_replay_deletes_te
         acquired = await mgr.acquire(
             mode="router_exclusive",
             owner="plugin:chariot",
-            target_slot_id="lease-slot",
+            target_config_id="lease-config",
             restrict_router_auth=True,
         )
         # Both leased key AND daemon admin key are accepted by auth.yaml!
@@ -243,7 +243,7 @@ async def test_restrictive_lease_preserves_daemon_key_and_boot_replay_deletes_te
             await mgr.acquire(
                 mode="router_exclusive",
                 owner="plugin:canary",
-                target_slot_id="other-slot",
+                target_config_id="other-config",
                 restrict_router_auth=True,
             )
 
@@ -264,38 +264,35 @@ def test_router_compiler_skips_unknown_engine_before_role_validation_and_cleans_
     ws = Workspace(tmp_path / "ws")
     ws.ensure_layout()
     hw = _hw()
-    good_slot = SlotConfig(
-        slot_id="good-slot",
+    good_slot = RunConfig(
+        config_id="good-config",
         status="ready",
         artifact_id="sha256:1",
         engine_component="llama.cpp:baseline",
-        placement=SlotPlacement(
-            gpus=[SlotGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid=hw.gpus[0].gpu_uuid)],
+        placement=ConfigPlacement(
+            gpus=[ConfigGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid=hw.gpus[0].gpu_uuid)],
             calibrated_capacities_mib={"gpu0": 8000},
         ),
     )
-    bad_engine_slot = SlotConfig(
-        slot_id="mystery-slot",
+    bad_engine_slot = RunConfig(
+        config_id="mystery-config",
         status="ready",
         artifact_id="sha256:2",
         engine_component="nonexistent:engine",
-        placement=SlotPlacement(
-            gpus=[SlotGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid=hw.gpus[0].gpu_uuid)],
+        placement=ConfigPlacement(
+            gpus=[ConfigGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid=hw.gpus[0].gpu_uuid)],
         ),
     )
-    roles = RolesConfig(
-        active_mode="daily",
-        modes={"daily": RigMode(label="Daily", roles={"chat": "good-slot"})},
-    )
+    roles = RolesConfig(roles=[ApiRole(id="chat", label="Chat", config_id="good-config")])
     compiled = compile_llama_swap_config(
         workspace=ws,
         hw=hw,
-        slots=[good_slot, bad_engine_slot],
+        configs=[good_slot, bad_engine_slot],
         roles=roles,
         settings=SettingsConfig(),
     )
-    assert "good-slot" in compiled.config["models"]
-    assert "mystery-slot" not in compiled.config["models"]
+    assert "good-config" in compiled.config["models"]
+    assert "mystery-config" not in compiled.config["models"]
     assert any("nonexistent:engine" in w for w in compiled.warnings)
 
     with pytest.raises(RouterValidationError):

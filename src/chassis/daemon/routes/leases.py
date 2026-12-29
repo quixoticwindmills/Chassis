@@ -15,7 +15,7 @@ router = APIRouter(prefix="/api/v1/leases", tags=["leases"])
 
 class CreateLeaseRequest(BaseModel):
     mode: Literal["router_exclusive", "ephemeral_worker"] = "router_exclusive"
-    target_slot_id: str
+    target_config_id: str
     ttl_seconds: int = 300
     restrict_router_auth: bool = False
     power_limits_w: dict[str, int] | None = None
@@ -41,7 +41,7 @@ async def acquire_lease(body: CreateLeaseRequest, request: Request) -> dict[str,
         return await state.lease_manager.acquire(
             mode=body.mode,
             owner=actor,
-            target_slot_id=body.target_slot_id,
+            target_config_id=body.target_config_id,
             ttl_seconds=body.ttl_seconds,
             restrict_router_auth=body.restrict_router_auth,
             power_limits_w=body.power_limits_w,

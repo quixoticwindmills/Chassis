@@ -23,7 +23,7 @@ from chassis.core.models import (
     GpuInfo,
     HardwareProfile,
     ModelArtifact,
-    SlotConfig,
+    RunConfig,
 )
 from chassis.engines.base import DoctorCheck, DoctorResult, EngineTimings, LaunchSpec
 from chassis.engines.manifest import (
@@ -145,7 +145,7 @@ _ALLOWED_FILTERS: dict[str, Any] = {
 
 _ALLOWED_CONTEXT_ROOTS: frozenset[str] = frozenset(
     {
-        "slot",
+        "config",
         "artifact",
         "placement",
         "sampler",
@@ -646,7 +646,7 @@ class DeclarativeEngineAdapter:
         return tuple(self.manifest.serving.protocols)
 
     @property
-    def lora_capability(self) -> Literal["none", "per_request", "stateful_exclusive", "static_slot_only"]:
+    def lora_capability(self) -> Literal["none", "per_request", "stateful_exclusive", "static_config_only"]:
         return self.manifest.serving.lora_capability
 
     @property
@@ -707,29 +707,29 @@ class DeclarativeEngineAdapter:
     # Upstream Model Name & Quality Shortcuts
     # ------------------------------------------------------------------
 
-    def upstream_model_name(self, slot: SlotConfig, artifact: ModelArtifact) -> str | None:
+    def upstream_model_name(self, config: RunConfig, artifact: ModelArtifact) -> str | None:
         raw = self.manifest.serving.upstream_model_name
         if raw is None:
             return None
         ctx = {
-            "slot": slot.model_dump(mode="python"),
+            "config": config.model_dump(mode="python"),
             "artifact": artifact.model_dump(mode="python"),
             "null": None,
         }
         rendered = eval_native_template(raw, ctx)
         return str(rendered) if rendered is not None else None
 
-    def active_quality_shortcuts(self, slot: SlotConfig) -> list[str]:
-        shortcuts = list(slot.runtime.quality_shortcuts)
-        overrides = slot.runtime.engine_config_overrides
-        extra = set(slot.runtime.extra_args)
-        kv_k = self.manifest.normalize_kv(slot.runtime.kv_quant.k)
-        kv_v = self.manifest.normalize_kv(slot.runtime.kv_quant.v)
-        raw_kv_k = slot.runtime.kv_quant.k.lower()
-        raw_kv_v = slot.runtime.kv_quant.v.lower()
+    def active_quality_shortcuts(self, config: RunConfig) -> list[str]:
+        shortcuts = list(config.runtime.quality_shortcuts)
+        overrides = config.runtime.engine_config_overrides
+        extra = set(config.runtime.extra_args)
+        kv_k = self.manifest.normalize_kv(config.runtime.kv_quant.k)
+        kv_v = self.manifest.normalize_kv(config.runtime.kv_quant.v)
+        raw_kv_k = config.runtime.kv_quant.k.lower()
+        raw_kv_v = config.runtime.kv_quant.v.lower()
 
         ctx = {
-            "slot": slot.model_dump(mode="python"),
+            "config": config.model_dump(mode="python"),
             "overrides": overrides,
             "kv": {"k": kv_k, "v": kv_v, "raw_k": raw_kv_k, "raw_v": raw_kv_v},
             "null": None,
@@ -798,20 +798,20 @@ class DeclarativeEngineAdapter:
     # Build Launch Context & 4-Stage Pipeline
     # ------------------------------------------------------------------
 
-    def _effective_mmproj(self, slot: SlotConfig, artifact: ModelArtifact) -> str | None:
-        if not slot.runtime.enable_vision:
+    def _effective_mmproj(self, config: RunConfig, artifact: ModelArtifact) -> str | None:
+        if not config.runtime.enable_vision:
             return None
-        raw = slot.runtime.mmproj_path or artifact.mmproj_path
+        raw = config.runtime.mmproj_path or artifact.mmproj_path
         return str(Path(raw).resolve()) if raw else None
 
-    def _effective_drafter(self, slot: SlotConfig, artifact: ModelArtifact) -> str | None:
-        if not getattr(slot.runtime, "enable_drafter", False):
+    def _effective_drafter(self, config: RunConfig, artifact: ModelArtifact) -> str | None:
+        if not getattr(config.runtime, "enable_drafter", False):
             return None
-        raw = getattr(slot.runtime, "drafter_path", None) or artifact.drafter_path
+        raw = getattr(config.runtime, "drafter_path", None) or artifact.drafter_path
         return str(Path(raw).resolve()) if raw else None
 
-    def _resolve_lora_items(self, slot: SlotConfig, lora_paths: dict[int, Path]) -> list[dict[str, Any]]:
-        meta_by_id = {lr.id: lr for lr in slot.runtime.loaded_loras}
+    def _resolve_lora_items(self, config: RunConfig, lora_paths: dict[int, Path]) -> list[dict[str, Any]]:
+        meta_by_id = {lr.id: lr for lr in config.runtime.loaded_loras}
         items: list[dict[str, Any]] = []
         for idx in sorted(lora_paths):
             resolved = lora_paths[idx].resolve()
@@ -828,9 +828,9 @@ class DeclarativeEngineAdapter:
             )
         return items
 
-    def _compute_safe_gpu_mem_util(self, slot: SlotConfig, hw: HardwareProfile) -> float:
+    def _compute_safe_gpu_mem_util(self, config: RunConfig, hw: HardwareProfile) -> float:
         ratios: list[float] = []
-        for binding in slot.placement.gpus:
+        for binding in config.placement.gpus:
             gpu = hw.gpu_by_uuid(binding.gpu_uuid)
             if gpu and gpu.vram_total_mib > 0:
                 ratios.append((gpu.vram_usable_mib / gpu.vram_total_mib) - 0.02)
@@ -840,7 +840,7 @@ class DeclarativeEngineAdapter:
 
     def build_launch_spec(
         self,
-        slot: SlotConfig,
+        config: RunConfig,
         artifact: ModelArtifact,
         binary_path: Path,
         port: int,
@@ -850,16 +850,16 @@ class DeclarativeEngineAdapter:
         lora_paths: dict[int, Path],
     ) -> LaunchSpec:
         launch = self.manifest.launch
-        kv_k = self.manifest.normalize_kv(slot.runtime.kv_quant.k)
-        kv_v = self.manifest.normalize_kv(slot.runtime.kv_quant.v)
+        kv_k = self.manifest.normalize_kv(config.runtime.kv_quant.k)
+        kv_v = self.manifest.normalize_kv(config.runtime.kv_quant.v)
         if not self.manifest.memory.supports_asymmetric_kv:
             kv_v = kv_k
 
-        mmproj_resolved = self._effective_mmproj(slot, artifact)
-        drafter_resolved = self._effective_drafter(slot, artifact)
+        mmproj_resolved = self._effective_mmproj(config, artifact)
+        drafter_resolved = self._effective_drafter(config, artifact)
         tpl_resolved = str(template_path.resolve()) if template_path is not None else None
-        lora_items = self._resolve_lora_items(slot, lora_paths)
-        gpu_count = len(slot.placement.gpus)
+        lora_items = self._resolve_lora_items(config, lora_paths)
+        gpu_count = len(config.placement.gpus)
         gpu_ordinals_csv = ",".join(str(i) for i in range(gpu_count))
 
         artifact_dict = artifact.model_dump(mode="python")
@@ -869,25 +869,25 @@ class DeclarativeEngineAdapter:
         artifact_dict["mmproj_path"] = mmproj_resolved
         artifact_dict["drafter_path"] = drafter_resolved
 
-        placement_dict = slot.placement.model_dump(mode="python")
+        placement_dict = config.placement.model_dump(mode="python")
         placement_dict["gpu_count"] = gpu_count
-        placement_dict["safe_gpu_mem_util"] = self._compute_safe_gpu_mem_util(slot, hw)
+        placement_dict["safe_gpu_mem_util"] = self._compute_safe_gpu_mem_util(config, hw)
 
-        sampler_dict = slot.sampler.model_dump(mode="python")
+        sampler_dict = config.sampler.model_dump(mode="python")
         sampler_non_null = {k: v for k, v in sampler_dict.items() if v is not None}
 
         cfg_rel: str | None = launch.config_file.filename if launch.config_file else None
         cfg_path_str: str | None = str((synth_dir / cfg_rel).resolve()) if cfg_rel else None
 
         context: dict[str, Any] = {
-            "slot": slot.model_dump(mode="python"),
+            "config": config.model_dump(mode="python"),
             "artifact": artifact_dict,
             "placement": placement_dict,
             "sampler": {**sampler_dict, "non_null": sampler_non_null},
-            "overrides": dict(slot.runtime.engine_config_overrides),
+            "overrides": dict(config.runtime.engine_config_overrides),
             "kv": {"k": kv_k, "v": kv_v},
-            "offload": slot.placement.offload_strategy,
-            "reasoning": (slot.reasoning_mode or "").strip().lower(),
+            "offload": config.placement.offload_strategy,
+            "reasoning": (config.reasoning_mode or "").strip().lower(),
             "port": int(port),
             "hw": hw.model_dump(mode="python"),
             "config_file": {"path": cfg_path_str, "filename": cfg_rel} if cfg_rel else None,
@@ -915,7 +915,7 @@ class DeclarativeEngineAdapter:
             )
 
         # Stage 3: Argv & Env assembly
-        extra_args = list(slot.runtime.extra_args)
+        extra_args = list(config.runtime.extra_args)
         extra_flag_names = _extract_flag_names(extra_args)
 
         for raw_arg in launch.base_args:
@@ -1009,14 +1009,14 @@ class DeclarativeEngineAdapter:
                 elif mode == "high" and rmap.high:
                     argv.extend(rmap.high)
 
-        # Static manifest env (defaults — applied before override_map so slot overrides take precedence)
+        # Static manifest env (defaults — applied before override_map so config overrides take precedence)
         for ek, ev in launch.env.items():
             rendered_ev = eval_native_template(ev, context)
             if rendered_ev is not None:
                 env_overrides[ek] = str(rendered_ev)
 
         # Override map (CLI flags & env toggles)
-        overrides = slot.runtime.engine_config_overrides
+        overrides = config.runtime.engine_config_overrides
         for ov_key, orule in launch.override_map.items():
             self._apply_override_rule(ov_key, orule, overrides, extra_flag_names, context, argv, env_overrides)
 
@@ -1051,7 +1051,7 @@ class DeclarativeEngineAdapter:
 
         # Optional local-admin python_hook escape hatch (disabled by default)
         if launch.python_hook and self._allow_python_hooks and self._workspace_root is not None:
-            spec = self._invoke_python_hook(launch.python_hook, spec, slot, artifact, hw)
+            spec = self._invoke_python_hook(launch.python_hook, spec, config, artifact, hw)
 
         return spec
 
@@ -1087,7 +1087,7 @@ class DeclarativeEngineAdapter:
                     argv.extend([orule.flag, orule.auto_value])
             return
 
-        # Env boolean toggles (explicit slot override wins over static launch.env defaults)
+        # Env boolean toggles (explicit config override wins over static launch.env defaults)
         if orule.env_true or orule.env_false:
             if val is True:
                 for ek, ev in orule.env_true.items():
@@ -1183,7 +1183,7 @@ class DeclarativeEngineAdapter:
         self,
         hook_spec: str,
         spec: LaunchSpec,
-        slot: SlotConfig,
+        config: RunConfig,
         artifact: ModelArtifact,
         hw: HardwareProfile,
     ) -> LaunchSpec:
@@ -1205,7 +1205,7 @@ class DeclarativeEngineAdapter:
         module = importlib.util.module_from_spec(mod_spec)
         mod_spec.loader.exec_module(module)
         fn = getattr(module, func_name)
-        result = fn(spec, slot, artifact, hw)
+        result = fn(spec, config, artifact, hw)
         return result if isinstance(result, LaunchSpec) else spec
 
     # ------------------------------------------------------------------

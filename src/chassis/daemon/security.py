@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hmac
+import ipaddress
 from collections.abc import Callable
 from urllib.parse import urlparse
 
@@ -167,6 +168,15 @@ class ControlPlaneSecurityMiddleware:
             configured = {h.strip().lower() for h in settings.allowed_lan_hosts if h.strip()}
             if hostname in self.allowed_lan_hosts or hostname in configured:
                 return True
+            if not configured and not self.allowed_lan_hosts:
+                if hostname.endswith(".local"):
+                    return True
+                try:
+                    ip = ipaddress.ip_address(hostname)
+                    if ip.is_private or ip.is_link_local:
+                        return True
+                except ValueError:
+                    pass
         return False
 
     async def _reject(self, scope: Scope, receive: Receive, send: Send, status: int, detail: str) -> None:
@@ -282,6 +292,11 @@ class ControlPlaneSecurityMiddleware:
                 await self._reject(scope, receive, send, 401, "Invalid Bearer token")
                 return
         elif not (is_loopback_peer and hostname in _LOCAL_HOSTS):
+            allow_open_lan = (
+                settings.lan_enabled
+                and not settings.require_remote_auth
+                and not self._is_tailscale_host(hostname, settings)
+            )
             allow_public_spa = (
                 settings.lan_enabled
                 and not self._is_tailscale_host(hostname, settings)
@@ -302,6 +317,10 @@ class ControlPlaneSecurityMiddleware:
                 and is_loopback_peer
             ):
                 scope["chassis_auth_actor"] = f"tailscale:{ts_user}"
+            elif allow_open_lan:
+                scope["chassis_auth_actor"] = "lan_open"
+                scope["chassis_auth_scopes"] = None
+                scope["state"]["chassis_auth_scopes"] = None
             elif has_valid_session_cookie:
                 scope["chassis_auth_actor"] = "daemon_token"
                 scope["chassis_auth_scopes"] = None
@@ -318,12 +337,18 @@ class ControlPlaneSecurityMiddleware:
                 await self._reject(scope, receive, send, 401, "Authentication required for remote access")
                 return
 
-        # 4. Option B daemon auth
+        # 4. Option B daemon auth (local requests only require auth when require_local_auth=True;
+        # remote/non-loopback requests only require auth when require_remote_auth=True)
+        is_local_request = is_loopback_peer and hostname in _LOCAL_HOSTS
+        needs_mutating_auth = (
+            (is_local_request and settings.require_local_auth)
+            or (not is_local_request and settings.require_remote_auth)
+        )
         if (
             method in _MUTATING_METHODS
             and path.startswith("/api/v1/")
             and path != "/api/v1/auth/session"
-            and (settings.bind_mode != "localhost" or settings.require_local_auth)
+            and needs_mutating_auth
         ):
             actor = str(scope.get("chassis_auth_actor", ""))
             ok = (

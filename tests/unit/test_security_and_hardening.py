@@ -22,13 +22,13 @@ from chassis.core.models import (
     HardwareProfile,
     HostMemoryInfo,
     LeaseRecord,
-    RigMode,
+    ApiRole,
     RolesConfig,
     SettingsConfig,
-    SlotConfig,
-    SlotGpuBinding,
-    SlotPlacement,
-    SlotRuntime,
+    RunConfig,
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
     UpstreamLock,
     normalize_pci_bus_id,
 )
@@ -219,9 +219,9 @@ def test_secrets_unescaping_pci_strict_validation_slot_id_and_local_binary(tmp_p
     with pytest.raises(ValueError, match="Invalid PCI bus ID"):
         normalize_pci_bus_id("foo:bar:baz")
 
-    # SlotConfig.slot_id path traversal rejection inside Pydantic
+    # RunConfig.config_id path traversal rejection inside Pydantic
     with pytest.raises(ValidationError):
-        SlotConfig(slot_id="../escape", artifact_id="sha256:1", engine_component="llama.cpp:baseline")
+        RunConfig(config_id="../escape", artifact_id="sha256:1", engine_component="llama.cpp:baseline")
 
     # External local_binary override in upstream.lock.json
     custom_bin = tmp_path / "custom-llama-server"
@@ -238,17 +238,17 @@ def test_worker_env_denylist_bwrap_hardening_and_empty_argv_guard(tmp_path: Path
     hw = _hw()
 
     for bad_key in ("PYTHONPATH", "PYTHONHOME", "LD_LIBRARY_PATH", "SESSION_COOKIE", "MY_API_KEY_V2", "DB_PASS_HASH"):
-        slot = SlotConfig(
-            slot_id="s1",
+        slot = RunConfig(
+            config_id="s1",
             artifact_id="sha256:1",
             engine_component="llama.cpp:baseline",
-            runtime=SlotRuntime(extra_env={bad_key: "bad"}),
+            runtime=ConfigRuntime(extra_env={bad_key: "bad"}),
         )
         with pytest.raises(ValueError, match="Disallowed worker environment variable"):
             build_worker_env(slot, hw, ws, LaunchSpec(argv=["true"]))
 
     with pytest.raises(ValueError, match="must not be empty"):
-        spawn_linux_contained([], env={}, slot_id="s1", port=8080, prefer_systemd=False)
+        spawn_linux_contained([], env={}, config_id="s1", port=8080, prefer_systemd=False)
 
     if os.name == "posix" and (Path("/usr/bin/bwrap").exists() or Path("/bin/bwrap").exists()):
         sock_dir = tmp_path / "sock"
@@ -295,12 +295,12 @@ async def test_nvml_barrier_timeout_returns_nonzero_and_non_gguf_cli_resolver(tm
     sleeper.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(30)\n", encoding="utf-8")
     sleeper.chmod(sleeper.stat().st_mode | stat.S_IXUSR)
 
-    slot = SlotConfig(
-        slot_id="timeout-slot",
+    slot = RunConfig(
+        config_id="timeout-slot",
         artifact_id=resolved.artifact_id,
         engine_component="llama.cpp:baseline",
-        placement=SlotPlacement(
-            gpus=[SlotGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid=hw.gpus[0].gpu_uuid)]
+        placement=ConfigPlacement(
+            gpus=[ConfigGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid=hw.gpus[0].gpu_uuid)]
         ),
     )
 
@@ -313,7 +313,7 @@ async def test_nvml_barrier_timeout_returns_nonzero_and_non_gguf_cli_resolver(tm
 
     res = await run_supervised_worker(
         workspace=ws,
-        slot=slot,
+        config=slot,
         artifact=resolved,
         adapter=build_registry().get("llama.cpp:baseline"),
         binary_path=sleeper,
@@ -338,24 +338,21 @@ async def test_compiler_dangling_roles_systemd_oompolicy_and_orphaned_lease_clea
     ws.ensure_layout()
     hw = _hw()
 
-    slot = SlotConfig(
-        slot_id="s1",
+    slot = RunConfig(
+        config_id="s1",
         status="ready",
         artifact_id="sha256:1",
         engine_component="llama.cpp:baseline",
-        placement=SlotPlacement(
-            gpus=[SlotGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid=hw.gpus[0].gpu_uuid)],
+        placement=ConfigPlacement(
+            gpus=[ConfigGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid=hw.gpus[0].gpu_uuid)],
             calibrated_capacities_mib={"gpu0": 8000},
         ),
     )
 
     # Dangling role target MUST raise RouterCompileError
-    bad_roles = RolesConfig(
-        active_mode="daily",
-        modes={"daily": RigMode(label="Daily", roles={"coder": "nonexistent-alias"})},
-    )
-    with pytest.raises(RouterCompileError, match="Dangling RoleAlias"):
-        compile_llama_swap_config(workspace=ws, hw=hw, slots=[slot], roles=bad_roles)
+    bad_roles = RolesConfig(roles=[ApiRole(id="coder", label="Coder", config_id="nonexistent-alias")])
+    with pytest.raises(RouterCompileError, match="Dangling role target"):
+        compile_llama_swap_config(workspace=ws, hw=hw, configs=[slot], roles=bad_roles)
 
     # systemd user unit MUST include OOMPolicy=continue
     unit_text = RouterLifecycleManager(ws).render_systemd_user_unit(Path("/usr/bin/llama-swap"))
@@ -369,7 +366,7 @@ async def test_compiler_dangling_roles_systemd_oompolicy_and_orphaned_lease_clea
                 lease_id="orphan-lease",
                 mode="ephemeral_worker",
                 owner="plugin:chariot",
-                target_slot_id="s1",
+                target_config_id="s1",
                 target_pools=["gpu0"],
                 expires_at="2026-12-21T12:00:00Z",
                 worker_pid=orphan.pid,

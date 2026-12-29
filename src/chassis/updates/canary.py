@@ -21,15 +21,14 @@ from chassis.bench.corpus import build_corpus_prompt
 from chassis.bench.sanity import run_sanity_gate
 from chassis.bench.sse_metrics import measure_sse_completion
 from chassis.core.models import (
+    ApiRole,
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
     HardwareProfile,
     ModelArtifact,
-    RigMode,
     RolesConfig,
-    SlotConfig,
-    SlotGpuBinding,
-    SlotPlacement,
-    SlotRuntime,
-    VirtualAlias,
+    RunConfig,
 )
 from chassis.core.recovery import RecoveryJournalManager
 from chassis.core.secrets import SecretsStore, hash_api_key
@@ -82,7 +81,7 @@ async def _wait_http_ok(url: str, *, headers: dict[str, str] | None = None, time
 async def run_engine_canary(
     *,
     workspace: Workspace,
-    slot: SlotConfig,
+    config: RunConfig,
     artifact: ModelArtifact,
     adapter: EngineAdapter,
     candidate_binary: Path,
@@ -103,28 +102,28 @@ async def run_engine_canary(
     base_url = f"http://127.0.0.1:{port}"
     stop_event = asyncio.Event()
     paused_router = False
-    paused_target_slot = False
+    paused_target_config = False
     internal_lease_id: str | None = None
 
     if lease_manager is not None:
         lease = await lease_manager.acquire(
             mode="router_exclusive",
             owner="chassis:update",
-            target_slot_id=slot.slot_id,
+            target_config_id=config.config_id,
             ttl_seconds=600,
             restrict_router_auth=False,
         )
         if isinstance(lease, dict) and lease.get("lease_id"):
             internal_lease_id = str(lease["lease_id"])
         if router_client is not None:
-            recovery.record_paused_slots([slot.slot_id])
+            recovery.record_paused_configs([config.config_id])
             with contextlib.suppress(Exception):
-                await router_client.pause_slot(slot.slot_id)
-                paused_target_slot = True
+                await router_client.pause_config(config.config_id)
+                paused_target_config = True
             with contextlib.suppress(Exception):
-                await router_client.unload_slot(slot.slot_id)
+                await router_client.unload_config(config.config_id)
     elif router_client is not None:
-        recovery.record_paused_slots(["*"])
+        recovery.record_paused_configs(["*"])
         with contextlib.suppress(Exception):
             await router_client.pause_all()
             paused_router = True
@@ -133,7 +132,7 @@ async def run_engine_canary(
 
     if nvml_backend is None:
         spec = WorkerSpecFile(
-            slot=slot,
+            config=config,
             artifact=artifact,
             binary_path=str(candidate_binary),
             template_path=str(template_path) if template_path else None,
@@ -163,7 +162,7 @@ async def run_engine_canary(
         worker_task = asyncio.create_task(
             run_supervised_worker(
                 workspace=workspace,
-                slot=slot,
+                config=config,
                 artifact=artifact,
                 adapter=adapter,
                 binary_path=candidate_binary,
@@ -192,7 +191,7 @@ async def run_engine_canary(
             return CanaryReport(target=f"{adapter.family}:{adapter.variant}", passed=False, checks=checks)
 
         # 2. OpenAI SSE streaming + quick throughput measurement
-        request_model = adapter.upstream_model_name(slot, artifact) or slot.slot_id
+        request_model = adapter.upstream_model_name(config, artifact) or config.config_id
         sample_output = ""
         try:
             prompt = build_corpus_prompt(256, seed=101, nonce=uuid.uuid4().hex[:8])
@@ -293,7 +292,7 @@ async def run_engine_canary(
                 base_url=base_url,
                 model=request_model,
                 sample_output=sample_output,
-                slot=slot,
+                config=config,
             )
             checks.append(
                 CanaryCheck(
@@ -311,14 +310,14 @@ async def run_engine_canary(
         if internal_lease_id is not None and lease_manager is not None:
             with contextlib.suppress(Exception):
                 await lease_manager.release(internal_lease_id, reason="canary_complete")
-        if paused_target_slot and router_client is not None:
+        if paused_target_config and router_client is not None:
             with contextlib.suppress(Exception):
-                await router_client.resume_slot(slot.slot_id)
-            recovery.clear_paused_slots([slot.slot_id])
+                await router_client.resume_config(config.config_id)
+            recovery.clear_paused_configs([config.config_id])
         if paused_router and router_client is not None:
             with contextlib.suppress(Exception):
                 await router_client.resume_all()
-            recovery.clear_paused_slots(["*"])
+            recovery.clear_paused_configs(["*"])
 
     all_passed = all(c.passed for c in checks)
     return CanaryReport(
@@ -348,14 +347,15 @@ async def run_router_canary(
     secrets = SecretsStore(canary_ws)
     secrets.write_auth_keys([hash_api_key(canary_token)])
 
-    slot = SlotConfig(
-        slot_id="canary-slot",
+    config = RunConfig(
+        config_id="canary-config",
         status="ready",
+        expose_in_api=False,
         artifact_id="sha256:canary",
         engine_component="llama.cpp:baseline",
-        placement=SlotPlacement(
+        placement=ConfigPlacement(
             gpus=[
-                SlotGpuBinding(
+                ConfigGpuBinding(
                     pool=hw.gpus[0].pool if hw.gpus else "gpu0",
                     pci_bus_id=hw.gpus[0].pci_bus_id if hw.gpus else "0000:01:00.0",
                     gpu_uuid=hw.gpus[0].gpu_uuid if hw.gpus else "GPU-canary",
@@ -363,27 +363,37 @@ async def run_router_canary(
             ],
             calibrated_capacities_mib={hw.gpus[0].pool if hw.gpus else "gpu0": 8192},
         ),
-        runtime=SlotRuntime(strip_params=["top_p"]),
-        virtual_aliases=[
-            VirtualAlias(
-                alias_id="canary-slot:coding",
-                set_params={"chat_template_kwargs": {"enable_thinking": True}},
-            ),
-            VirtualAlias(alias_id="canary-slot:plain"),
-        ],
+        runtime=ConfigRuntime(strip_params=["top_p"]),
+    )
+    hidden_config = RunConfig(
+        config_id="hidden-config",
+        status="ready",
+        expose_in_api=False,
+        artifact_id="sha256:canary-hidden",
+        engine_component="llama.cpp:baseline",
+        placement=ConfigPlacement(
+            gpus=[
+                ConfigGpuBinding(
+                    pool=hw.gpus[0].pool if hw.gpus else "gpu0",
+                    pci_bus_id=hw.gpus[0].pci_bus_id if hw.gpus else "0000:01:00.0",
+                    gpu_uuid=hw.gpus[0].gpu_uuid if hw.gpus else "GPU-canary",
+                )
+            ],
+            calibrated_capacities_mib={hw.gpus[0].pool if hw.gpus else "gpu0": 8192},
+        ),
+        runtime=ConfigRuntime(strip_params=["top_p"]),
     )
     roles = RolesConfig(
-        active_mode="daily",
-        modes={
-            "daily": RigMode(label="Daily", roles={"coder": "canary-slot:coding"}),
-            "alt": RigMode(label="Alt", roles={"coder": "canary-slot:plain"}),
-        },
+        roles=[
+            ApiRole(id="coding", label="Coding", config_id="canary-config"),
+            ApiRole(id="chatting", label="Chatting", config_id="hidden-config"),
+        ]
     )
 
     compiled = compile_llama_swap_config(
         workspace=canary_ws,
         hw=hw,
-        slots=[slot],
+        configs=[config, hidden_config],
         roles=roles,
         auth_enabled=True,
     )
@@ -421,11 +431,11 @@ async def run_router_canary(
         encoding="utf-8",
     )
     # Inject embedded echo cmd + useModelName to verify upstream model rewriting contract
-    compiled.config["models"]["canary-slot"]["cmd"] = (
+    compiled.config["models"]["canary-config"]["cmd"] = (
         f"{shlex.quote(sys.executable)} {shlex.quote(str(echo_script))} --port ${{PORT}}"
     )
-    compiled.config["models"]["canary-slot"]["checkEndpoint"] = "/health"
-    compiled.config["models"]["canary-slot"]["useModelName"] = "upstream-canary-name"
+    compiled.config["models"]["canary-config"]["checkEndpoint"] = "/health"
+    compiled.config["models"]["canary-config"]["useModelName"] = "upstream-canary-name"
     import yaml
 
     canary_yaml = canary_ws.llama_swap_yaml
@@ -484,46 +494,39 @@ async def run_router_canary(
                 )
             )
 
-            # 3. includeAliasesInList visibility
+            # 3. /v1/models exposes only pinned API role IDs; unlisted raw configs are hidden
             model_ids = {m["id"] for m in authed.json().get("data", [])}
-            aliases_ok = {"canary-slot", "canary-slot:coding", "canary-slot:plain"}.issubset(model_ids)
+            visibility_ok = (
+                {"coding", "chatting"}.issubset(model_ids)
+                and "canary-config" not in model_ids
+                and "hidden-config" not in model_ids
+            )
             checks.append(
                 CanaryCheck(
-                    name="include_aliases_in_list",
-                    passed=aliases_ok,
+                    name="v1_models_role_visibility",
+                    passed=visibility_ok,
                     detail=f"models={sorted(model_ids)}",
                 )
             )
 
-            # 4. profiles RoleAlias resolution + setParamsByID + stripParams + useModelName
-            r_daily = await client.post(
+            # 4. Flat ApiRole routing + stripParams + useModelName (role -> config)
+            r_role = await client.post(
                 "/v1/chat/completions",
                 headers=auth_headers,
-                json={"model": "coder", "top_p": 0.9, "messages": [{"role": "user", "content": "hi"}]},
+                json={"model": "coding", "top_p": 0.9, "messages": [{"role": "user", "content": "hi"}]},
             )
-            body = r_daily.json() if r_daily.status_code == 200 else {}
+            body = r_role.json() if r_role.status_code == 200 else {}
             rewritten = body.get("rewritten_payload") or {}
             params_ok = (
-                r_daily.status_code == 200
+                r_role.status_code == 200
                 and "top_p" not in rewritten
-                and rewritten.get("chat_template_kwargs") == {"enable_thinking": True}
                 and rewritten.get("model") == "upstream-canary-name"
             )
             checks.append(
                 CanaryCheck(
-                    name="profile_setparams_strip_usemodelname",
+                    name="role_routing_strip_usemodelname",
                     passed=params_ok,
-                    detail=f"status={r_daily.status_code}, model={rewritten.get('model')}",
-                )
-            )
-
-            # 5. Live profile switch (`PUT /api/profiles/active`)
-            r_prof = await client.put("/api/profiles/active", headers=auth_headers, json={"name": "alt"})
-            checks.append(
-                CanaryCheck(
-                    name="live_profile_switch",
-                    passed=r_prof.status_code == 200,
-                    detail=f"PUT /api/profiles/active -> {r_prof.status_code}",
+                    detail=f"status={r_role.status_code}, model={rewritten.get('model')}",
                 )
             )
 
@@ -532,13 +535,13 @@ async def run_router_canary(
             r_blocked = await client.post(
                 "/v1/chat/completions",
                 headers=auth_headers,
-                json={"model": "canary-slot", "messages": [{"role": "user", "content": "hi"}]},
+                json={"model": "canary-config", "messages": [{"role": "user", "content": "hi"}]},
             )
             r_resume = await client.post("/api/models/resume", headers=auth_headers)
             r_after = await client.post(
                 "/v1/chat/completions",
                 headers=auth_headers,
-                json={"model": "canary-slot", "messages": [{"role": "user", "content": "hi"}]},
+                json={"model": "canary-config", "messages": [{"role": "user", "content": "hi"}]},
             )
             pause_ok = (
                 r_pause.status_code == 200

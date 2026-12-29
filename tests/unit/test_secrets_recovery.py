@@ -60,14 +60,14 @@ async def test_recovery_journal_boot_replay_is_idempotent(tmp_path: Path) -> Non
     # First baseline recorded wins (preserves true pre-mutation wattage)
     mgr.record_power_baseline("00000000:0A:00.0", 350)
     mgr.record_power_baseline("0000:0a:00.0", 250)
-    mgr.record_paused_slots(["slot-a", "slot-b"])
+    mgr.record_paused_configs(["slot-a", "slot-b"])
     mgr.record_auth_backup(backup_path)
     mgr.record_lease(
         LeaseRecord(
             lease_id="lease-1",
             mode="router_exclusive",
             owner="plugin:chariot",
-            target_slot_id="slot-a",
+            target_config_id="slot-a",
             target_pools=["gpu0"],
             expires_at="2026-12-21T12:00:00Z",
             scoped_auth_active=True,
@@ -75,14 +75,14 @@ async def test_recovery_journal_boot_replay_is_idempotent(tmp_path: Path) -> Non
     )
 
     restored_power: dict[str, int] = {}
-    resumed_slots: list[str] = []
+    resumed_configs: list[str] = []
     cleaned_leases: list[str] = []
 
     async def _restore_power(pci: str, watts: int) -> None:
         restored_power[pci] = watts
 
-    async def _resume_router(slots: list[str]) -> None:
-        resumed_slots.extend(slots)
+    async def _resume_router(configs: list[str]) -> None:
+        resumed_configs.extend(configs)
 
     async def _restore_auth(path: Path) -> None:
         assert secrets.restore_auth_yaml(path) is True
@@ -99,7 +99,7 @@ async def test_recovery_journal_boot_replay_is_idempotent(tmp_path: Path) -> Non
     assert report.was_dirty is True
     assert report.errors == []
     assert restored_power == {"0000:0a:00.0": 350}
-    assert resumed_slots == ["slot-a", "slot-b"]
+    assert resumed_configs == ["slot-a", "slot-b"]
     assert report.auth_restored is True
     assert cleaned_leases == ["lease-1"]
     assert secrets.verify_router_api_key(original_key) is True

@@ -200,6 +200,14 @@ async def update_settings(body: SettingsConfig, request: Request) -> dict[str, A
     state.config_store.save_settings(body)
     # Hot-reload live subsystems immediately in-place (no daemon restart required)
     state.apply_settings_change(existing, body)
+    if existing.router_auth_enabled != body.router_auth_enabled:
+        if body.router_auth_enabled is True and not state.workspace.auth_yaml.exists():
+            state.secrets.ensure_router_admin_token()
+            state.secrets.write_auth_keys([], include_admin=True)
+        try:
+            await state.apply_router_config(force=False)
+        except Exception:
+            pass
     await state.audit_repo.record(
         category="router",
         actor=request.scope.get("chassis_auth_actor", "user"),
@@ -210,9 +218,141 @@ async def update_settings(body: SettingsConfig, request: Request) -> dict[str, A
             "sandbox_default": body.sandbox_default,
             "lan_enabled": body.lan_enabled,
             "tailscale_enabled": body.tailscale_enabled,
+            "require_remote_auth": body.require_remote_auth,
+            "router_auth_enabled": body.router_auth_enabled,
         },
     )
     return body.model_dump(mode="json")
+
+
+def _detect_local_ipv4s() -> list[str]:
+    import socket
+
+    ips: list[str] = []
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            primary = s.getsockname()[0]
+            if primary and not primary.startswith("127."):
+                ips.append(primary)
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            addr = str(info[4][0])
+            if addr and not addr.startswith("127.") and addr not in ips:
+                ips.append(addr)
+    except OSError:
+        pass
+    return ips
+
+
+class AdminTokenUpdateRequest(BaseModel):
+    token: str | None = None
+    generate: bool = False
+    clear: bool = False
+
+
+class RouterKeyCreateRequest(BaseModel):
+    key: str | None = None
+
+
+@router.get("/network/auth", dependencies=[Depends(require_admin)])
+async def get_network_auth_status(request: Request) -> dict[str, Any]:
+    from chassis.core.secrets import hash_api_key
+
+    state = request.app.state.chassis
+    settings = state.config_store.load_settings()
+    admin_token = state.secrets.get_secret("CHASSIS_ADMIN_TOKEN")
+    router_admin = state.secrets.get_router_admin_token()
+    router_admin_hash = hash_api_key(router_admin) if router_admin else None
+    hashes = state.secrets.load_auth_keys()
+    keys_info = [
+        {
+            "index": idx,
+            "hash_prefix": h[:19],
+            "is_internal_admin": bool(router_admin_hash and h == router_admin_hash),
+        }
+        for idx, h in enumerate(hashes, start=1)
+    ]
+    auth_file_exists = state.workspace.auth_yaml.exists()
+    effective_router_auth = (
+        bool(settings.router_auth_enabled) and auth_file_exists
+        if settings.router_auth_enabled is not None
+        else auth_file_exists
+    )
+    return {
+        "admin_token_configured": bool(admin_token),
+        "daemon_token_configured": bool(state.secrets.get_daemon_token()),
+        "require_remote_auth": settings.require_remote_auth,
+        "require_local_auth": settings.require_local_auth,
+        "router_auth_enabled": effective_router_auth,
+        "router_auth_setting": settings.router_auth_enabled,
+        "router_auth_file_exists": auth_file_exists,
+        "router_keys": keys_info,
+        "local_ips": _detect_local_ipv4s(),
+    }
+
+
+@router.put("/network/admin-token", dependencies=[Depends(require_admin)])
+async def update_network_admin_token(body: AdminTokenUpdateRequest, request: Request) -> dict[str, Any]:
+    from chassis.core.secrets import generate_api_key
+
+    if request.scope.get("chassis_auth_scopes") is not None:
+        raise HTTPException(status_code=403, detail="Plugins cannot modify admin tokens")
+    state = request.app.state.chassis
+    if body.clear:
+        env_map = state.secrets.load_env()
+        env_map.pop("CHASSIS_ADMIN_TOKEN", None)
+        state.secrets.save_env(env_map)
+        return {"admin_token_configured": False, "token": None}
+    raw = generate_api_key("chs_admin") if body.generate else (body.token or "").strip()
+    if not raw:
+        raise HTTPException(status_code=400, detail="Provide a token, set generate=true, or clear=true")
+    state.secrets.set_secret("CHASSIS_ADMIN_TOKEN", raw)
+    return {"admin_token_configured": True, "token": raw if body.generate else None}
+
+
+@router.post("/network/router-keys", dependencies=[Depends(require_admin)])
+async def create_router_api_key(body: RouterKeyCreateRequest, request: Request) -> dict[str, Any]:
+    if request.scope.get("chassis_auth_scopes") is not None:
+        raise HTTPException(status_code=403, detail="Plugins cannot modify router API keys")
+    state = request.app.state.chassis
+    custom = (body.key or "").strip() or None
+    plaintext, hashed = state.secrets.add_router_api_key(custom)
+    settings = state.config_store.load_settings()
+    if settings.router_auth_enabled is False:
+        updated = settings.model_copy(update={"router_auth_enabled": True})
+        state.config_store.save_settings(updated)
+    try:
+        await state.apply_router_config(force=False)
+    except Exception:
+        pass
+    return {"key": plaintext, "hash_prefix": hashed[:19]}
+
+
+@router.delete("/network/router-keys/{hash_prefix}", dependencies=[Depends(require_admin)])
+async def delete_router_api_key(hash_prefix: str, request: Request) -> dict[str, Any]:
+    from chassis.core.secrets import hash_api_key
+
+    if request.scope.get("chassis_auth_scopes") is not None:
+        raise HTTPException(status_code=403, detail="Plugins cannot modify router API keys")
+    state = request.app.state.chassis
+    router_admin = state.secrets.get_router_admin_token()
+    router_admin_hash = hash_api_key(router_admin) if router_admin else None
+    hashes = state.secrets.load_auth_keys()
+    remaining = [
+        h for h in hashes
+        if not (h.startswith(hash_prefix) and h != router_admin_hash)
+    ]
+    if len(remaining) == len(hashes):
+        raise HTTPException(status_code=404, detail="Matching client API key not found")
+    state.secrets.write_auth_keys(remaining, include_admin=True)
+    try:
+        await state.apply_router_config(force=False)
+    except Exception:
+        pass
+    return {"deleted": hash_prefix, "remaining_count": len(remaining)}
 
 
 @router.get("/audit", dependencies=[Depends(require_admin)])

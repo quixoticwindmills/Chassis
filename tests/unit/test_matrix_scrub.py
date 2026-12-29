@@ -10,7 +10,7 @@ import pytest
 
 from chassis.bench.matrix import (
     MATRIX_COLUMNS,
-    apply_recipe_to_slot,
+    apply_recipe_to_config,
     build_matrix_row,
     export_matrix_csv,
     export_matrix_jsonl,
@@ -24,8 +24,8 @@ from chassis.core.models import (
     HardwareProfile,
     HostMemoryInfo,
     ModelArtifact,
-    SlotGpuBinding,
-    SlotPlacement,
+    ConfigGpuBinding,
+    ConfigPlacement,
 )
 from chassis.hardware.power import PowerControlError, validate_power_targets
 
@@ -143,12 +143,12 @@ def test_matrix_privacy_scrubbing_export_import_and_recipe() -> None:
         size_bytes=20_000_000_000,
         sha256="b" * 64,
     )
-    slot = apply_recipe_to_slot(
+    slot = apply_recipe_to_config(
         recipe,
-        slot_id="imported-qwen4",
+        config_id="imported-qwen4",
         artifact=local_art,
-        placement=SlotPlacement(
-            gpus=[SlotGpuBinding(pool="gpu1", pci_bus_id="0000:0a:00.0", gpu_uuid="GPU-1111")]
+        placement=ConfigPlacement(
+            gpus=[ConfigGpuBinding(pool="gpu1", pci_bus_id="0000:0a:00.0", gpu_uuid="GPU-1111")]
         ),
     )
     assert slot.runtime.n_ctx == 65536

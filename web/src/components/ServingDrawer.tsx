@@ -24,7 +24,7 @@ import type {
   RolesConfig,
   RouterStatus,
   SettingsConfig,
-  SlotConfig,
+  RunConfig,
   SystemStatus,
   UpdatesPayload,
 } from "../types/chassis";
@@ -46,34 +46,37 @@ interface BenchmarkRunItem {
   status: string;
   mode: string;
   profile_name: string;
-  slot_id: string | null;
+  config_id: string | null;
 }
 
 interface ServingDrawerProps {
   open: boolean;
   routerStatus: RouterStatus | null;
   roles: RolesConfig | null;
-  slots: SlotConfig[];
+  configs: RunConfig[];
   settings?: SettingsConfig;
   systemStatus?: SystemStatus | null;
   onClose: () => void;
-  onApplyConfig: (force: boolean) => void;
-  onPauseAll: () => void;
-  onResumeAll: () => void;
-  onLoadSlot: (slot: SlotConfig) => void;
-  onStopSlot: (slotId: string) => void;
-  onTestSlot: (slotId: string) => void;
+  onApplyConfig: (force: boolean) => void | Promise<void>;
+  onPauseAll: () => void | Promise<void>;
+  onResumeAll: () => void | Promise<void>;
+  onLoadConfig: (config: RunConfig) => void | Promise<void>;
+  onStopConfig: (configId: string) => void | Promise<void>;
+  onTestConfig: (configId: string) => void;
   onOpenConnect: () => void;
-  onActivateMode?: (modeId: string) => void;
   onActivatePowerProfile?: (profileId: string) => Promise<void>;
 }
 
-const SLOT_ACCENTS = ["#38bdf8", "#34d399", "#a78bfa", "#fbbf24", "#fb7185", "#2dd4bf"];
-
-function slotAccentColor(key: string): string {
-  let h = 0;
-  for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) >>> 0;
-  return SLOT_ACCENTS[h % SLOT_ACCENTS.length];
+function configAccentColor(config: RunConfig, roles: RolesConfig | null): string | null {
+  return roles?.roles.find((r) => r.config_id === config.config_id)?.color ?? null;
+}
+function pinnedRolesFor(config: RunConfig, roles: RolesConfig | null) {
+  return (roles?.roles ?? []).filter((r) => r.config_id === config.config_id);
+}
+function RoleBadges({ config, roles }: { config: RunConfig; roles: RolesConfig | null }) {
+  const rs = pinnedRolesFor(config, roles);
+  if (!rs.length) return null;
+  return <span className="flex gap-1 flex-wrap">{rs.map((r) => <span key={r.id} className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-medium" style={{ backgroundColor: `color-mix(in srgb, ${r.color} 18%, transparent)`, color: r.color }}><span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: r.color }} />{r.label}</span>)}</span>;
 }
 
 function isActiveStatus(status: string): boolean {
@@ -98,8 +101,8 @@ function statusPillClass(status: string): string {
   return "ch-surface";
 }
 
-function placementBadge(slot: SlotConfig): string {
-  const gpus = slot.placement.gpus;
+function placementBadge(config: RunConfig): string {
+  const gpus = config.placement.gpus;
   if (gpus.length > 1) return `${gpus.length}× GPU`;
   if (gpus.length === 1) return gpus[0].pool.toUpperCase();
   return "Auto";
@@ -115,27 +118,27 @@ export function ServingDrawer({
   open,
   routerStatus,
   roles,
-  slots,
+  configs,
   settings: settingsProp,
   systemStatus: systemStatusProp,
   onApplyConfig,
   onPauseAll,
   onResumeAll,
-  onLoadSlot,
-  onStopSlot,
-  onTestSlot,
+  onLoadConfig,
+  onStopConfig,
+  onTestConfig,
   onOpenConnect,
-  onActivateMode,
   onActivatePowerProfile,
 }: ServingDrawerProps) {
   const [confirmUnload, setConfirmUnload] = useState(false);
+  const [unloadingAll, setUnloadingAll] = useState(false);
+  const [unloadingConfigIds, setUnloadingConfigIds] = useState<string[]>([]);
+  const [togglingApi, setTogglingApi] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
-  const [loadingSlotId, setLoadingSlotId] = useState<string | null>(null);
+  const [loadingConfigId, setLoadingConfigId] = useState<string | null>(null);
   const [controlsOpen, setControlsOpen] = useState(false);
   const [jobsOpen, setJobsOpen] = useState(false);
 
-  const [localActiveMode, setLocalActiveMode] = useState<string | null>(null);
-  const [switchingMode, setSwitchingMode] = useState<string | null>(null);
   const [switchingPower, setSwitchingPower] = useState<string | null>(null);
   const [controlMsg, setControlMsg] = useState<string | null>(null);
 
@@ -173,30 +176,53 @@ export function ServingDrawer({
 
   useEffect(() => {
     if (!open) return;
-    setLocalActiveMode(roles?.active_mode ?? null);
     refreshData();
     const interval = window.setInterval(refreshData, 6000);
     return () => window.clearInterval(interval);
-  }, [open, refreshData, roles?.active_mode]);
+  }, [open, refreshData]);
 
   if (!open) return null;
 
   const settings = settingsProp;
   const powerEnabled = Boolean(settings?.power_enabled || systemStatusProp?.power_enabled);
-  const currentModeId = localActiveMode ?? roles?.active_mode ?? null;
 
-  const routerRunning = Boolean(routerStatus?.process.running || routerStatus?.live.connected);
+  const routerRunning = Boolean(
+    (routerStatus?.process.running || routerStatus?.live.connected) &&
+      !routerStatus?.live.paused_all,
+  );
   const modelStates = routerStatus?.live.model_states ?? {};
-  const runningIds = Object.entries(modelStates)
-    .filter(([, st]) => st === "ready" || st === "starting" || st === "running")
+  const isModelLoadingState = (st: string | undefined) =>
+    st === "starting" || st === "loading";
+  const isModelStoppingState = (st: string | undefined) =>
+    st === "stopping" || st === "unloading";
+  const isModelReadyState = (st: string | undefined) =>
+    st === "ready" || st === "running";
+  const loadedIds = Object.entries(modelStates)
+    .filter(([, st]) => isModelReadyState(st))
     .map(([id]) => id);
-  const runningSet = new Set(runningIds);
+  const loadingIds = Object.entries(modelStates)
+    .filter(([, st]) => isModelLoadingState(st))
+    .map(([id]) => id);
+  const stoppingIds = Object.entries(modelStates)
+    .filter(([, st]) => isModelStoppingState(st))
+    .map(([id]) => id);
+  const activeIds = Array.from(
+    new Set([
+      ...loadedIds,
+      ...loadingIds,
+      ...stoppingIds,
+      ...unloadingConfigIds,
+      ...(loadingConfigId ? [loadingConfigId] : []),
+    ]),
+  );
+  const activeSet = new Set(activeIds);
 
-  const enabledSlots = slots.filter((s) => s.enabled);
-  const activeSlots = enabledSlots.filter((s) => runningSet.has(s.slot_id));
-  const inactiveSlots = enabledSlots.filter((s) => !runningSet.has(s.slot_id));
+  const enabledConfigs = configs.filter((s) => s.enabled);
+  const activeConfigs = enabledConfigs.filter((s) => activeSet.has(s.config_id));
+  const inactiveConfigs = enabledConfigs.filter((s) => !activeSet.has(s.config_id));
 
-  const routerHost = settings?.lan_enabled ? window.location.hostname : settings?.router_host || "127.0.0.1";
+  const rawRouterHost = settings?.lan_enabled ? window.location.hostname : settings?.router_host || "127.0.0.1";
+  const routerHost = rawRouterHost === "0.0.0.0" || rawRouterHost === "::" || rawRouterHost === "[::]" ? "127.0.0.1" : rawRouterHost;
   const routerPort = settings?.router_port || 8080;
   const displayUrl = `http://${routerHost}:${routerPort}/v1`;
 
@@ -216,27 +242,40 @@ export function ServingDrawer({
     }
   };
 
-  const handleLoad = async (slot: SlotConfig) => {
-    setLoadingSlotId(slot.slot_id);
+  const handleLoad = async (config: RunConfig) => {
+    setLoadingConfigId(config.config_id);
     try {
-      await onLoadSlot(slot);
+      await onLoadConfig(config);
     } finally {
-      window.setTimeout(() => setLoadingSlotId(null), 1200);
+      setLoadingConfigId((cur) => (cur === config.config_id ? null : cur));
     }
   };
 
-  const handleModeSwitch = async (modeId: string) => {
-    setSwitchingMode(modeId);
-    setControlMsg(null);
+  const handleStopConfig = async (configId: string) => {
+    setUnloadingConfigIds((prev) => (prev.includes(configId) ? prev : [...prev, configId]));
     try {
-      if (onActivateMode) await onActivateMode(modeId);
-      else await api.activateMode(modeId);
-      setLocalActiveMode(modeId);
-      setControlMsg(`Rig mode: ${roles?.modes[modeId]?.label ?? modeId}`);
-    } catch (err) {
-      setControlMsg(`Mode failed: ${err instanceof Error ? err.message : String(err)}`);
+      await onStopConfig(configId);
     } finally {
-      setSwitchingMode(null);
+      setUnloadingConfigIds((prev) => prev.filter((id) => id !== configId));
+    }
+  };
+
+  const handleUnloadAll = async () => {
+    setUnloadingAll(true);
+    try {
+      await onPauseAll();
+    } finally {
+      setUnloadingAll(false);
+    }
+  };
+
+  const handleToggleApi = async (resume: boolean) => {
+    setTogglingApi(true);
+    try {
+      if (resume) await onResumeAll();
+      else await onPauseAll();
+    } finally {
+      setTogglingApi(false);
     }
   };
 
@@ -271,20 +310,24 @@ export function ServingDrawer({
               {!routerRunning ? (
                 <button
                   type="button"
-                  onClick={onResumeAll}
-                  className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-white transition"
+                  disabled={togglingApi}
+                  onClick={() => handleToggleApi(true)}
+                  className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium text-white transition disabled:opacity-60"
                   style={{ backgroundColor: "#059669" }}
                 >
-                  <Play className="h-3 w-3" /> Start API
+                  {togglingApi ? <Loader2 className="h-3 w-3 animate-spin" /> : <Play className="h-3 w-3" />}
+                  {togglingApi ? "Starting…" : "Start API"}
                 </button>
               ) : (
                 <button
                   type="button"
-                  onClick={onPauseAll}
+                  disabled={togglingApi}
+                  onClick={() => handleToggleApi(false)}
                   title="Pause model-serving API proxy and unload models"
-                  className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] ch-btn text-[var(--ch-muted)] hover:text-[var(--ch-err)]"
+                  className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] ch-btn text-[var(--ch-muted)] hover:text-[var(--ch-err)] disabled:opacity-60"
                 >
-                  <Power className="h-3 w-3" /> Pause API
+                  {togglingApi ? <Loader2 className="h-3 w-3 animate-spin" /> : <Power className="h-3 w-3" />}
+                  {togglingApi ? "Pausing…" : "Pause API"}
                 </button>
               )}
             </div>
@@ -332,102 +375,165 @@ export function ServingDrawer({
           </div>
         )}
 
-        {/* Active / Loaded Models */}
+        {/* Active / Loaded & Loading Models */}
         <div className="space-y-2">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ch-muted)]">
-            Currently Loaded ({runningIds.length})
+          <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[var(--ch-muted)]">
+            <span>
+              Currently Loaded ({loadedIds.length})
+              {loadingIds.length > 0 ? ` · ${loadingIds.length} loading` : ""}
+            </span>
           </div>
-          {activeSlots.length === 0 && runningIds.length === 0 ? (
+          {activeConfigs.length === 0 && activeIds.length === 0 ? (
             <div className="rounded-xl border border-dashed ch-divider p-3.5 text-center text-xs text-[var(--ch-muted)]">
               No models in VRAM right now.
             </div>
           ) : (
             <>
-              {activeSlots.map((s) => {
-                const accentHex = slotAccentColor(s.slot_id + s.artifact_id);
-                const state = modelStates[s.slot_id] || "ready";
+              {activeConfigs.map((s) => {
+                const accentHex = configAccentColor(s, roles);
+                const rawState = modelStates[s.config_id];
+                const isStopping =
+                  unloadingAll ||
+                  isModelStoppingState(rawState) ||
+                  unloadingConfigIds.includes(s.config_id);
+                const isLoading =
+                  !isStopping &&
+                  (isModelLoadingState(rawState) ||
+                    (loadingConfigId === s.config_id && !isModelReadyState(rawState)));
+                const stateLabel = isStopping ? "unloading" : isLoading ? "loading" : rawState || "ready";
+                const toneVar = isStopping
+                  ? "var(--ch-err)"
+                  : isLoading
+                    ? "var(--ch-warn)"
+                    : "var(--ch-success)";
                 return (
                   <div
-                    key={s.slot_id}
+                    key={s.config_id}
                     className="rounded-xl border p-3 space-y-2"
                     style={{
-                      borderColor: "color-mix(in srgb, var(--ch-success) 35%, transparent)",
+                      borderColor: `color-mix(in srgb, ${toneVar} 38%, transparent)`,
                       borderLeftWidth: "2px",
-                      borderLeftColor: accentHex,
-                      backgroundColor: "color-mix(in srgb, var(--ch-success) 4%, var(--ch-card))",
+                      borderLeftColor: isStopping || isLoading ? toneVar : (accentHex ?? "var(--ch-border)"),
+                      backgroundColor: `color-mix(in srgb, ${toneVar} 5%, var(--ch-card))`,
                     }}
                   >
                     <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex items-center justify-between gap-1.5">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          {isStopping || isLoading ? (
+                            <Loader2
+                              className="h-3 w-3 shrink-0 animate-spin"
+                              style={{ color: toneVar }}
+                            />
+                          ) : (
+                            <span
+                              className="h-2 w-2 rounded-full shrink-0"
+                              style={{ backgroundColor: "var(--ch-success)" }}
+                            />
+                          )}
+                          <span className="text-xs font-semibold truncate">
+                            {s.display_name || s.config_id}
+                          <RoleBadges config={s} roles={roles} />
+                          </span>
+                        </div>
                         <span
-                          className="h-2 w-2 rounded-full shrink-0"
-                          style={{ backgroundColor: accentHex }}
-                        />
-                        <span className="text-xs font-semibold truncate">
-                          {s.display_name || s.slot_id}
+                          className={`px-1.5 py-0.5 rounded-full text-[10px] font-medium shrink-0 ${
+                            isStopping ? "ch-pill-err" : isLoading ? "ch-pill-warn" : "ch-pill-ok"
+                          }`}
+                        >
+                          {isStopping ? "Unloading" : isLoading ? "Loading" : "Loaded"}
                         </span>
                       </div>
                       <div className="text-[11px] font-mono text-[var(--ch-muted)] mt-0.5 truncate">
                         {shortEngine(s.engine_component)} · {placementBadge(s)} ·{" "}
-                        {Math.round(s.runtime.n_ctx / 1024)}K · {state}
+                        {Math.round(s.runtime.n_ctx / 1024)}K · {stateLabel}
                       </div>
                     </div>
 
                     <div className="flex items-center gap-1.5 pt-0.5">
                       <button
                         type="button"
-                        onClick={() => onTestSlot(s.slot_id)}
-                        className="flex-1 inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-[11px] ch-btn"
+                        disabled={isLoading || isStopping}
+                        onClick={() => onTestConfig(s.config_id)}
+                        title={
+                          isStopping
+                            ? "Model is unloading"
+                            : isLoading
+                              ? "Wait until model finishes loading"
+                              : "Test model"
+                        }
+                        className="flex-1 inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-[11px] ch-btn disabled:opacity-45 disabled:cursor-not-allowed"
                       >
                         <MessageSquare className="h-3 w-3" /> Test
                       </button>
                       <button
                         type="button"
-                        onClick={() => onStopSlot(s.slot_id)}
-                        className="flex-1 rounded-md px-2 py-1 text-[11px] ch-btn hover:text-[var(--ch-err)]"
+                        disabled={isStopping}
+                        onClick={() => handleStopConfig(s.config_id)}
+                        className="flex-1 inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-[11px] ch-btn hover:text-[var(--ch-err)] disabled:opacity-50"
                       >
-                        Unload
+                        {isStopping && <Loader2 className="h-3 w-3 animate-spin" />}
+                        {isStopping ? "Unloading…" : isLoading ? "Cancel" : "Unload"}
                       </button>
                     </div>
                   </div>
                 );
               })}
 
-              {runningIds
-                .filter((id) => !slots.some((s) => s.slot_id === id))
-                .map((id) => (
-                  <div
-                    key={id}
-                    className="rounded-xl border p-2.5 flex items-center justify-between text-xs"
-                    style={{
-                      borderColor: "color-mix(in srgb, var(--ch-success) 30%, transparent)",
-                      backgroundColor: "color-mix(in srgb, var(--ch-success) 5%, transparent)",
-                    }}
-                  >
-                    <span className="font-mono truncate">{id}</span>
-                    <button
-                      type="button"
-                      onClick={() => onStopSlot(id)}
-                      className="rounded px-2 py-0.5 text-[11px] ch-btn hover:text-[var(--ch-err)]"
+              {activeIds
+                .filter((id) => !configs.some((s) => s.config_id === id))
+                .map((id) => {
+                  const isStopping =
+                    unloadingAll ||
+                    isModelStoppingState(modelStates[id]) ||
+                    unloadingConfigIds.includes(id);
+                  const isLoading = !isStopping && isModelLoadingState(modelStates[id]);
+                  const toneVar = isStopping
+                    ? "var(--ch-err)"
+                    : isLoading
+                      ? "var(--ch-warn)"
+                      : "var(--ch-success)";
+                  return (
+                    <div
+                      key={id}
+                      className="rounded-xl border p-2.5 flex items-center justify-between gap-2 text-xs"
+                      style={{
+                        borderColor: `color-mix(in srgb, ${toneVar} 35%, transparent)`,
+                        backgroundColor: `color-mix(in srgb, ${toneVar} 5%, transparent)`,
+                      }}
                     >
-                      Unload
-                    </button>
-                  </div>
-                ))}
+                      <span className="flex items-center gap-1.5 font-mono truncate">
+                        {(isLoading || isStopping) && (
+                          <Loader2 className="h-3 w-3 shrink-0 animate-spin" style={{ color: toneVar }} />
+                        )}
+                        <span className="truncate">{id}</span>
+                      </span>
+                      <button
+                        type="button"
+                        disabled={isStopping}
+                        onClick={() => handleStopConfig(id)}
+                        className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] ch-btn hover:text-[var(--ch-err)] disabled:opacity-50"
+                      >
+                        {isStopping ? "Unloading…" : isLoading ? "Cancel" : "Unload"}
+                      </button>
+                    </div>
+                  );
+                })}
 
               <button
                 type="button"
+                disabled={unloadingAll}
                 onClick={() => {
                   if (!confirmUnload) {
                     setConfirmUnload(true);
                     return;
                   }
                   setConfirmUnload(false);
-                  onPauseAll();
+                  void handleUnloadAll();
                 }}
-                className="w-full flex items-center justify-center gap-1.5 rounded-lg border py-1.5 text-[11px] transition ch-btn"
+                className="w-full flex items-center justify-center gap-1.5 rounded-lg border py-1.5 text-[11px] transition ch-btn disabled:opacity-70 disabled:cursor-wait"
                 style={
-                  confirmUnload
+                  confirmUnload || unloadingAll
                     ? {
                         borderColor: "color-mix(in srgb, var(--ch-err) 60%, transparent)",
                         backgroundColor: "color-mix(in srgb, var(--ch-err) 16%, transparent)",
@@ -437,8 +543,16 @@ export function ServingDrawer({
                     : undefined
                 }
               >
-                <Square className="h-3 w-3" />
-                {confirmUnload ? "Click again to Unload All VRAM" : "Unload All VRAM"}
+                {unloadingAll ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Square className="h-3 w-3" />
+                )}
+                {unloadingAll
+                  ? "Unloading All VRAM…"
+                  : confirmUnload
+                    ? "Click again to Unload All VRAM"
+                    : "Unload All VRAM"}
               </button>
             </>
           )}
@@ -447,36 +561,37 @@ export function ServingDrawer({
         {/* Quick Switch List */}
         <div className="border-t ch-divider pt-3 space-y-2">
           <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ch-muted)]">
-            Quick Switch ({inactiveSlots.length})
+            Quick Switch ({inactiveConfigs.length})
           </div>
-          {inactiveSlots.length === 0 ? (
+          {inactiveConfigs.length === 0 ? (
             <div className="text-xs text-[var(--ch-muted)]">
-              {enabledSlots.length === 0
-                ? "Create a slot on the Models page."
-                : "All configured slots are loaded."}
+              {enabledConfigs.length === 0
+                ? "Create a Config on the Models page."
+                : "All configured Configs are loaded."}
             </div>
           ) : (
             <div className="space-y-1.5">
-              {inactiveSlots.map((s) => {
-                const isBusy = loadingSlotId === s.slot_id;
-                const accentHex = slotAccentColor(s.slot_id + s.artifact_id);
+              {inactiveConfigs.map((s) => {
+                const isBusy = loadingConfigId === s.config_id;
+                const accentHex = configAccentColor(s, roles);
                 return (
                   <div
-                    key={s.slot_id}
+                    key={s.config_id}
                     className="rounded-lg border ch-divider px-2.5 py-2 flex items-center justify-between gap-2 transition ch-card"
                     style={{
                       borderLeftWidth: "2px",
-                      borderLeftColor: accentHex,
+                      borderLeftColor: accentHex ?? "var(--ch-border)",
                     }}
                   >
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
                         <span
                           className="h-1.5 w-1.5 rounded-full shrink-0"
-                          style={{ backgroundColor: accentHex }}
+                          style={{ backgroundColor: accentHex ?? "var(--ch-border)" }}
                         />
                         <span className="text-xs font-medium truncate">
-                          {s.display_name || s.slot_id}
+                          {s.display_name || s.config_id}
+                          <RoleBadges config={s} roles={roles} />
                         </span>
                       </div>
                       <div className="text-[10px] font-mono text-[var(--ch-muted)] pl-3 truncate">
@@ -486,7 +601,7 @@ export function ServingDrawer({
                     </div>
                     <button
                       type="button"
-                      disabled={loadingSlotId !== null}
+                      disabled={loadingConfigId !== null}
                       onClick={() => handleLoad(s)}
                       className="shrink-0 flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium ch-btn disabled:opacity-50"
                     >
@@ -532,7 +647,7 @@ export function ServingDrawer({
           </button>
         </div>
 
-        {/* Collapsible Rig Controls (Mode + Power Profile) */}
+        {/* Collapsible Rig Controls (Power) (Mode + Power Profile) */}
         <div className="border-t ch-divider pt-2.5 text-xs">
           <button
             type="button"
@@ -540,33 +655,13 @@ export function ServingDrawer({
             className="w-full flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[var(--ch-muted)] hover:text-[var(--ch-fg)]"
           >
             <span className="inline-flex items-center gap-1.5">
-              <SlidersHorizontal className="h-3 w-3" /> Rig Controls
+              <SlidersHorizontal className="h-3 w-3" /> Rig Controls (Power)
             </span>
             {controlsOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
           </button>
 
           {controlsOpen && (
             <div className="mt-2.5 space-y-2.5">
-              {roles && Object.keys(roles.modes).length > 0 && (
-                <div className="space-y-1">
-                  <div className="text-[11px] text-[var(--ch-muted)]">Rig Mode</div>
-                  <div className="flex flex-wrap gap-1 p-0.5 rounded-lg ch-surface">
-                    {Object.entries(roles.modes).map(([id, mode]) => (
-                      <button
-                        key={id}
-                        type="button"
-                        disabled={switchingMode !== null}
-                        onClick={() => handleModeSwitch(id)}
-                        className={`flex-1 min-w-[72px] px-2 py-1 rounded-md text-[11px] transition ${
-                          currentModeId === id ? "ch-card font-semibold" : "text-[var(--ch-muted)]"
-                        }`}
-                      >
-                        {mode.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
 
               {powerEnabled && settings && (
                 <div className="space-y-1">
@@ -690,7 +785,7 @@ export function ServingDrawer({
                       key={run.run_id}
                       className="ch-surface rounded-md p-2 flex items-center justify-between gap-1"
                     >
-                      <span className="font-mono truncate">{run.slot_id || run.run_id}</span>
+                      <span className="font-mono truncate">{run.config_id || run.run_id}</span>
                       <span className={`px-1.5 py-0.2 rounded-full text-[10px] ${statusPillClass(run.status)}`}>
                         {run.status}
                       </span>

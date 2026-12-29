@@ -1,10 +1,10 @@
 import { useState } from "react";
 import { Check, Copy, Terminal, X } from "lucide-react";
-import type { RolesConfig, SettingsConfig, SlotConfig } from "../types/chassis";
+import type { RolesConfig, SettingsConfig, RunConfig } from "../types/chassis";
 
 interface QuickConnectModalProps {
   open: boolean;
-  slots: SlotConfig[];
+  configs: RunConfig[];
   roles: RolesConfig | null;
   settings: SettingsConfig;
   onClose: () => void;
@@ -14,7 +14,7 @@ type ClientTab = "curl" | "openai" | "cline" | "claude";
 
 export function QuickConnectModal({
   open,
-  slots,
+  configs,
   roles,
   settings,
   onClose,
@@ -22,19 +22,12 @@ export function QuickConnectModal({
   const [clientTab, setClientTab] = useState<ClientTab>("curl");
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  const activeMode = roles?.active_mode ?? "daily_driver";
-  const pinnedRoles = Object.entries(roles?.modes[activeMode]?.roles ?? {});
+  const pinned = (roles?.roles ?? []).filter((r) => r.config_id);
+  const byId = new Map(configs.map((s) => [s.config_id, s]));
   const options: { value: string; label: string }[] = [
-    ...pinnedRoles.map(([roleId, slotId]) => ({
-      value: roleId,
-      label: `${roleId} (role → ${slotId})`,
-    })),
-    ...slots
-      .filter((s) => s.enabled)
-      .map((s) => ({
-        value: s.slot_id,
-        label: s.display_name && s.display_name !== s.slot_id ? `${s.display_name} (${s.slot_id})` : s.slot_id,
-      })),
+    ...pinned.map((r) => ({ value: r.id, label: `${r.id} → ${byId.get(r.config_id!)?.display_name || r.config_id} (API Role)` })),
+    ...configs.filter((s) => s.enabled && s.expose_in_api).map((s) => ({ value: s.config_id, label: `${s.display_name || s.config_id} (exposed Config)` })),
+    ...configs.filter((s) => s.enabled && !s.expose_in_api && !pinned.some((r) => r.config_id === s.config_id)).map((s) => ({ value: s.config_id, label: `${s.display_name || s.config_id} (direct / unlisted)` })),
   ];
 
   const [selectedModel, setSelectedModel] = useState<string>("");
@@ -42,12 +35,22 @@ export function QuickConnectModal({
 
   if (!open) return null;
 
-  const host = settings.lan_enabled ? window.location.hostname : settings.router_host || "127.0.0.1";
+  const rawHost = settings.lan_enabled ? window.location.hostname : settings.router_host || "127.0.0.1";
+  const host = rawHost === "0.0.0.0" || rawHost === "::" || rawHost === "[::]" ? "127.0.0.1" : rawHost;
   const port = settings.router_port || 8080;
   const baseUrl = `http://${host}:${port}/v1`;
+  const routerAuthDisabled = settings.router_auth_enabled === false;
 
   const snippets: Record<ClientTab, string> = {
-    curl: `curl ${baseUrl}/chat/completions \\
+    curl: routerAuthDisabled
+      ? `curl ${baseUrl}/chat/completions \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "model": "${modelId}",
+    "messages": [{"role": "user", "content": "Reply with: chassis ready"}],
+    "max_tokens": 400
+  }'`
+      : `curl ${baseUrl}/chat/completions \\
   -H "Authorization: Bearer <ROUTER_API_KEY>" \\
   -H "Content-Type: application/json" \\
   -d '{
@@ -59,7 +62,7 @@ export function QuickConnectModal({
 
 client = OpenAI(
     base_url="${baseUrl}",
-    api_key="<ROUTER_API_KEY>",  # from config/secrets.env or chassis secrets mint-router-key
+    api_key="${routerAuthDisabled ? "not-required" : "<ROUTER_API_KEY>"}",${routerAuthDisabled ? "  # router auth is disabled" : "  # manage keys in Network tab or config/auth.yaml"}
 )
 
 resp = client.chat.completions.create(
@@ -71,11 +74,11 @@ print(resp.choices[0].message.content)`,
     cline: `{
   "provider": "openai-compatible",
   "baseUrl": "${baseUrl}",
-  "apiKey": "<ROUTER_API_KEY>",
+  "apiKey": "${routerAuthDisabled ? "not-required" : "<ROUTER_API_KEY>"}",
   "model": "${modelId}"
 }`,
     claude: `export ANTHROPIC_BASE_URL="http://${host}:${port}"
-export ANTHROPIC_API_KEY="<ROUTER_API_KEY>"
+export ANTHROPIC_API_KEY="${routerAuthDisabled ? "not-required" : "<ROUTER_API_KEY>"}"
 claude --model "${modelId}"`,
   };
 
@@ -214,9 +217,18 @@ claude --model "${modelId}"`,
           </pre>
 
           <div className="text-[11px] text-[var(--ch-muted)]">
-            Router requests require a Bearer key from <code>config/auth.yaml</code>. Mint a
-            dedicated client key anytime via{" "}
-            <code>./chassis secrets mint-router-key --json</code>.
+            {routerAuthDisabled ? (
+              <>
+                Router auth is currently disabled (open access). Enable Bearer API keys anytime in
+                the <strong>Network</strong> tab.
+              </>
+            ) : (
+              <>
+                Router requests require a Bearer key from <code>config/auth.yaml</code>. Manage or
+                disable API keys in the <strong>Network</strong> tab or via{" "}
+                <code>./chassis secrets mint-router-key --json</code>.
+              </>
+            )}
           </div>
         </div>
       </div>

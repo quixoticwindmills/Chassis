@@ -66,14 +66,14 @@ launch:
     - "--model"
     - "{{artifact.path}}"
     - "--served-model-name"
-    - "{{slot.slot_id}}"
+    - "{{config.config_id}}"
     - "--host"
     - "127.0.0.1"
     - "--port"
     - "{{port}}"
   flag_map:
-    n_ctx: ["--max-model-len", "{{slot.runtime.n_ctx}}"]
-    parallel: ["--max-num-seqs", "{{slot.runtime.parallel}}"]
+    n_ctx: ["--max-model-len", "{{config.runtime.n_ctx}}"]
+    parallel: ["--max-num-seqs", "{{config.runtime.parallel}}"]
     kv_quant_k: ["--kv-cache-dtype", "{{kv.k}}"]
     gpu_mem_util:
       args: ["--gpu-memory-utilization", "{{overrides.gpu_memory_utilization | default(placement.safe_gpu_mem_util)}}"]

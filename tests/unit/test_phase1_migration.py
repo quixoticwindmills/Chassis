@@ -23,7 +23,7 @@ async def _columns(db: Database, table: str) -> set[str]:
 @pytest.mark.asyncio
 async def test_migration_0003_fresh_db(tmp_path: Path) -> None:
     async with Database(tmp_path / "fresh.sqlite") as db:
-        assert await db.migrate() == [1, 2, 3]
+        assert await db.migrate() == [1, 2, 3, 4]
         assert await db.migrate() == []
         run_cols = await _columns(db, "benchmark_runs")
         trial_cols = await _columns(db, "benchmark_trials")
@@ -37,10 +37,12 @@ async def test_migration_0003_fresh_db(tmp_path: Path) -> None:
 async def test_migration_0003_preexisting_db(tmp_path: Path) -> None:
     mig_dir = tmp_path / "migs"
     mig_dir.mkdir()
-    for name in ("0001_initial.sql", "0002_host_rollups.sql"):
+    for name in ("0001_initial.sql", "0002_host_rollups.sql", "0003_bench_provenance_and_power_caps.sql"):
         shutil.copy(MIGRATIONS_DIR / name, mig_dir / name)
     async with Database(tmp_path / "old.sqlite") as db:
-        assert await db.migrate(migrations_dir=mig_dir) == [1, 2]
+        assert await db.migrate(migrations_dir=mig_dir) == [1, 2, 3]
+        assert await db.migrate() == [4]
+        assert "config_id" in await _columns(db, "benchmark_runs")
         bench = BenchmarkRepository(db)
         await bench.create_run(run_id="legacy", mode="target_ctx", profile_name="quick",
                                artifact_sha256="a" * 64, config={})
@@ -49,7 +51,6 @@ async def test_migration_0003_preexisting_db(tmp_path: Path) -> None:
                                  offload_strategy="vram_only", quality_shortcuts=[],
                                  n_ctx=4096, parallel=1, prompt_fill_tokens=256,
                                  kv_quant_k="q8_0", kv_quant_v="q8_0", power_cap_w=250.0)
-        assert await db.migrate() == [3]
         legacy = await bench.get_run("legacy")
         assert legacy["os_platform"] is None and legacy["wddm_mode"] is None
         trials = await bench.list_trials("legacy")

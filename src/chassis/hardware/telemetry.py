@@ -12,7 +12,7 @@ from typing import Any
 import psutil
 
 from chassis.core.config_store import ConfigStore
-from chassis.core.models import SettingsConfig, SlotConfig, normalize_pci_bus_id
+from chassis.core.models import SettingsConfig, RunConfig, normalize_pci_bus_id
 from chassis.db.engine import Database
 from chassis.db.repos.telemetry_repo import (
     GpuTelemetrySample,
@@ -25,7 +25,7 @@ from chassis.hardware.probe import MIB, _decode_str, _load_default_nvml, _safe_n
 
 @dataclass
 class VramDriftAlert:
-    slot_id: str
+    config_id: str
     pool: str
     gpu_uuid: str
     observed_peak_mib: int
@@ -44,22 +44,22 @@ TickCallback = Callable[[TelemetrySnapshot], Awaitable[None]]
 
 
 def detect_vram_drift(
-    slot: SlotConfig,
+    config: RunConfig,
     gpu_samples: list[GpuTelemetrySample],
     *,
     threshold_pct: float = 10.0,
     process_vram_by_uuid: dict[str, int] | None = None,
-    active_slots_on_gpu: list[SlotConfig] | None = None,
+    active_configs_on_gpu: list[RunConfig] | None = None,
 ) -> list[VramDriftAlert]:
-    """Compare live GPU/process VRAM usage against a calibrated slot's observed_peak_mib."""
-    if slot.status != "ready" or not slot.placement.observed_peak_mib:
+    """Compare live GPU/process VRAM usage against a calibrated config's observed_peak_mib."""
+    if config.status != "ready" or not config.placement.observed_peak_mib:
         return []
 
     sample_by_uuid = {g.gpu_uuid: g for g in gpu_samples}
     alerts: list[VramDriftAlert] = []
-    for binding in slot.placement.gpus:
+    for binding in config.placement.gpus:
         sample = sample_by_uuid.get(binding.gpu_uuid)
-        baseline = slot.placement.observed_peak_mib.get(binding.pool)
+        baseline = config.placement.observed_peak_mib.get(binding.pool)
         if sample is None or not baseline or baseline <= 0:
             continue
 
@@ -67,12 +67,12 @@ def detect_vram_drift(
         live_vram_mib = sample.vram_used_mib
         if process_vram_by_uuid is not None and binding.gpu_uuid in process_vram_by_uuid:
             live_vram_mib = process_vram_by_uuid[binding.gpu_uuid]
-        # Both device-level VRAM and aggregate per-GPU compute process VRAM reflect ALL active slots
-        # co-loaded on this GPU, so sum calibrated baselines across co-loaded slots to prevent false drift alerts.
-        if active_slots_on_gpu is not None:
+        # Both device-level VRAM and aggregate per-GPU compute process VRAM reflect ALL active configs
+        # co-loaded on this GPU, so sum calibrated baselines across co-loaded configs to prevent false drift alerts.
+        if active_configs_on_gpu is not None:
             shared_total = 0
             shared_count = 0
-            for other in active_slots_on_gpu:
+            for other in active_configs_on_gpu:
                 if other.status != "ready" or not other.placement.observed_peak_mib:
                     continue
                 for other_binding in other.placement.gpus:
@@ -89,7 +89,7 @@ def detect_vram_drift(
             excess_pct = round(((live_vram_mib - effective_baseline) / effective_baseline) * 100.0, 2)
             alerts.append(
                 VramDriftAlert(
-                    slot_id=slot.slot_id,
+                    config_id=config.config_id,
                     pool=binding.pool,
                     gpu_uuid=binding.gpu_uuid,
                     observed_peak_mib=effective_baseline,
@@ -111,7 +111,7 @@ class TelemetryCollector:
         nvml_backend: Any | None = None,
         config_store: ConfigStore | None = None,
         settings_provider: Callable[[], SettingsConfig] | None = None,
-        active_slot_ids_provider: Callable[[], set[str]] | None = None,
+        active_config_ids_provider: Callable[[], set[str]] | None = None,
         on_tick: TickCallback | None = None,
         interval_s: float = 1.0,
         rollup_interval_s: float = 900.0,
@@ -125,8 +125,8 @@ class TelemetryCollector:
         self._nvml: Any | None = None
         self._nvml_initialized = False
         self.config_store = config_store
-        self._slots_cache: list[SlotConfig] | None = None
-        self.active_slot_ids_provider = active_slot_ids_provider
+        self._configs_cache: list[RunConfig] | None = None
+        self.active_config_ids_provider = active_config_ids_provider
         self.on_tick = on_tick
         self.interval_s = interval_s
         self.rollup_interval_s = rollup_interval_s
@@ -220,6 +220,10 @@ class TelemetryCollector:
             throttle_mask = _safe_nvml_call(
                 nvml.nvmlDeviceGetCurrentClocksThrottleReasons, handle, default=0
             )
+            util_fn = getattr(nvml, "nvmlDeviceGetUtilizationRates", None)
+            util = _safe_nvml_call(util_fn, handle) if util_fn is not None else None
+            gpu_util_raw = getattr(util, "gpu", None) if util is not None else None
+            mem_util_raw = getattr(util, "memory", None) if util is not None else None
 
             compute_fn = getattr(nvml, "nvmlDeviceGetComputeRunningProcesses", None)
             if compute_fn is not None:
@@ -254,21 +258,23 @@ class TelemetryCollector:
                     pcie_gen=int(pcie_gen) if pcie_gen is not None else None,
                     pcie_width=int(pcie_width) if pcie_width is not None else None,
                     throttle_mask=int(throttle_mask or 0),
+                    gpu_util_pct=max(0, min(100, int(gpu_util_raw))) if gpu_util_raw is not None else None,
+                    mem_util_pct=max(0, min(100, int(mem_util_raw))) if mem_util_raw is not None else None,
                 )
             )
         self._last_process_vram_by_uuid = proc_vram_by_uuid
         return samples
 
-    def invalidate_slots_cache(self) -> None:
-        """Clear cached slot definitions so the next tick reloads from disk."""
-        self._slots_cache = None
+    def invalidate_configs_cache(self) -> None:
+        """Clear cached config definitions so the next tick reloads from disk."""
+        self._configs_cache = None
 
-    def _get_slots(self) -> list[SlotConfig]:
+    def _get_configs(self) -> list[RunConfig]:
         if self.config_store is None:
             return []
-        if self._slots_cache is None:
-            self._slots_cache = self.config_store.list_slots()
-        return self._slots_cache
+        if self._configs_cache is None:
+            self._configs_cache = self.config_store.list_configs()
+        return self._configs_cache
 
     def _current_settings(self) -> SettingsConfig:
         if self.settings_provider is not None:
@@ -289,21 +295,21 @@ class TelemetryCollector:
         await self.repo.insert_tick(host, gpus)
 
         alerts: list[VramDriftAlert] = []
-        if self.config_store is not None and self.active_slot_ids_provider is not None:
-            active_ids = self.active_slot_ids_provider()
+        if self.config_store is not None and self.active_config_ids_provider is not None:
+            active_ids = self.active_config_ids_provider()
             if active_ids:
                 current_settings = await asyncio.to_thread(self._current_settings)
-                slots = await asyncio.to_thread(self._get_slots)
-                active_slots = [slot for slot in slots if slot.slot_id in active_ids]
+                configs = await asyncio.to_thread(self._get_configs)
+                active_configs = [config for config in configs if config.config_id in active_ids]
                 proc_vram = self._last_process_vram_by_uuid or None
-                for slot in active_slots:
+                for config in active_configs:
                     alerts.extend(
                         detect_vram_drift(
-                            slot,
+                            config,
                             gpus,
                             threshold_pct=current_settings.vram_drift_threshold_pct,
                             process_vram_by_uuid=proc_vram,
-                            active_slots_on_gpu=active_slots,
+                            active_configs_on_gpu=active_configs,
                         )
                     )
 

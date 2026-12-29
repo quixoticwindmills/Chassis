@@ -13,7 +13,7 @@ from chassis.bench.estimator import (
     total_target_vram_mib,
 )
 from chassis.core.config_store import ConfigStore
-from chassis.core.models import HardwareProfile, KvQuant, ModelArtifact, SlotConfig
+from chassis.core.models import HardwareProfile, KvQuant, ModelArtifact, RunConfig
 
 if TYPE_CHECKING:
     from chassis.engines.registry import EngineRegistry
@@ -116,15 +116,15 @@ def _check_upper_bound_triggers(
     return None
 
 
-def write_calibrated_capacities_to_slot(
+def write_calibrated_capacities_to_config(
     *,
-    slot: SlotConfig,
+    config: RunConfig,
     observed_peak_mib: dict[str, int],
     hw: HardwareProfile,
     config_store: ConfigStore | None = None,
     exclusive_gpu_pool: bool = False,
 ) -> tuple[dict[str, int], bool]:
-    """Apply exact clamped capacity formula per pool and write back into `slot` + `slots.d/*.yaml`."""
+    """Apply exact clamped capacity formula per pool and write back into `config` + `configs.d/*.yaml`."""
     ceilings: dict[str, int] = {g.pool: g.vram_usable_mib for g in hw.gpus}
     ceilings["ram"] = hw.host_memory.ram_usable_mib
 
@@ -135,31 +135,31 @@ def write_calibrated_capacities_to_slot(
         budget = compute_calibrated_capacity_mib(
             observed_peak_mib=peak,
             pool_capacity_mib=ceiling,
-            margin_pct=slot.placement.calibration_margin_pct,
+            margin_pct=config.placement.calibration_margin_pct,
         )
         calibrated[pool] = ceiling if (exclusive_gpu_pool and pool != "ram" and ceiling > 0) else budget.calibrated_mib
         if budget.tight_headroom_warning:
             any_tight = True
     if exclusive_gpu_pool:
-        for binding in slot.placement.gpus:
+        for binding in config.placement.gpus:
             ceiling = ceilings.get(binding.pool)
             if ceiling is not None and ceiling > 0:
                 calibrated[binding.pool] = ceiling
 
-    slot.placement.observed_peak_mib = {k: int(v) for k, v in observed_peak_mib.items()}
-    slot.placement.calibrated_capacities_mib = calibrated
-    slot.tight_headroom_warning = any_tight
-    slot.status = "ready"
-    slot.drift_reasons = []
+    config.placement.observed_peak_mib = {k: int(v) for k, v in observed_peak_mib.items()}
+    config.placement.calibrated_capacities_mib = calibrated
+    config.tight_headroom_warning = any_tight
+    config.status = "ready"
+    config.drift_reasons = []
 
     if config_store is not None:
-        config_store.save_slot(slot)
+        config_store.save_config(config)
     return calibrated, any_tight
 
 
 async def run_max_context_probe(
     *,
-    slot: SlotConfig,
+    config: RunConfig,
     artifact: ModelArtifact,
     hw: HardwareProfile,
     evaluator: StepEvaluator,
@@ -174,33 +174,33 @@ async def run_max_context_probe(
     """Analytically seeded Max-Context & Peak-Memory finder jumping straight to ~85% and refining in 2-3 steps."""
     if dynamic_kv_allocation is None:
         try:
-            dynamic_kv_allocation = bool(registry.get_manifest(slot.engine_component).dynamic_kv_allocation) if registry else False
+            dynamic_kv_allocation = bool(registry.get_manifest(config.engine_component).dynamic_kv_allocation) if registry else False
         except Exception:
             dynamic_kv_allocation = False
-    probe_concurrency = max(1, int(slot.runtime.parallel)) if dynamic_kv_allocation else 1
+    probe_concurrency = max(1, int(config.runtime.parallel)) if dynamic_kv_allocation else 1
     _orig_evaluator = evaluator
     async def evaluator(n_ctx: int) -> ProbeStepMeasurement:  # type: ignore[no-redef]
         if dynamic_kv_allocation and concurrent_fill is not None and probe_concurrency > 1:
             await asyncio.gather(*(concurrent_fill(n_ctx) for _ in range(probe_concurrency)))
         return await _orig_evaluator(n_ctx)
-    pools = [g.pool for g in slot.placement.gpus]
+    pools = [g.pool for g in config.placement.gpus]
     pool_ceilings = {g.pool: g.vram_usable_mib for g in hw.gpus if g.pool in pools}
     if pools:
         target_vram = total_target_vram_mib(hw, pools)
         target_memory_mib = target_vram if target_vram > 0 else max(1024, hw.host_memory.ram_usable_mib)
     else:
-        # CPU-only slot: size against usable host RAM budget (no hardcoded 24 GiB VRAM fallback).
+        # CPU-only config: size against usable host RAM budget (no hardcoded 24 GiB VRAM fallback).
         target_memory_mib = max(1024, hw.host_memory.ram_usable_mib)
-    moe_ram = slot.runtime.engine_config_overrides.get("moe_ram_mib")
+    moe_ram = config.runtime.engine_config_overrides.get("moe_ram_mib")
 
     seed_ctx = estimate_max_n_ctx(
         artifact=artifact,
         target_vram_mib=target_memory_mib,
-        parallel=slot.runtime.parallel,
-        kv_quant=slot.runtime.kv_quant,
-        offload_strategy=slot.placement.offload_strategy,
+        parallel=config.runtime.parallel,
+        kv_quant=config.runtime.kv_quant,
+        offload_strategy=config.placement.offload_strategy,
         moe_ram_mib=int(moe_ram) if isinstance(moe_ram, int) else None,
-        engine_component=slot.engine_component,
+        engine_component=config.engine_component,
         registry=registry,
     )
     # Jump straight to ~85% of analytical target, rounded to 1024 tokens
@@ -292,14 +292,14 @@ async def run_max_context_probe(
     observed_peak: dict[str, int] = {}
     if best_step is not None:
         observed_peak.update(best_step.peak_vram_by_pool)
-        if best_step.post_prefill_host_rss_mib > 0 and slot.placement.offload_strategy != "vram_only":
+        if best_step.post_prefill_host_rss_mib > 0 and config.placement.offload_strategy != "vram_only":
             observed_peak["ram"] = best_step.post_prefill_host_rss_mib
 
     best_n_ctx = best_step.n_ctx if best_step is not None else step_down
-    slot.runtime.n_ctx = best_n_ctx
+    config.runtime.n_ctx = best_n_ctx
     calibrated, tight_warn = (
-        write_calibrated_capacities_to_slot(
-            slot=slot,
+        write_calibrated_capacities_to_config(
+            config=config,
             observed_peak_mib=observed_peak,
             hw=hw,
             config_store=config_store,

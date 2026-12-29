@@ -137,7 +137,7 @@ def test_engine_validate_rejects_bad_expression_and_cycle(tmp_path: Path) -> Non
                 "extends": "llama.cpp:baseline",
                 "launch": {
                     "flag_map": {
-                        "custom": ["--flag", "{{ slot.runtime.n_ctx | forbidden_filter }}"],
+                        "custom": ["--flag", "{{ config.runtime.n_ctx | forbidden_filter }}"],
                     }
                 },
             }
@@ -319,7 +319,7 @@ def test_engine_canary_constructs_valid_slot(tmp_path: Path, monkeypatch) -> Non
     captured = {}
 
     async def _fake_canary(**kwargs):
-        captured["slot"] = kwargs["slot"]
+        captured["config"] = kwargs.get("config") or kwargs.get("slot")
         return CanaryReport(target="llama.cpp:baseline", passed=True)
 
     monkeypatch.setattr("chassis.cli.main.run_engine_canary", _fake_canary)
@@ -328,13 +328,13 @@ def test_engine_canary_constructs_valid_slot(tmp_path: Path, monkeypatch) -> Non
         ["engine", "canary", "llama.cpp:baseline", "--artifact", "art-test-1", "--chassis-home", str(tmp_path)],
     )
     assert res.exit_code == 0, res.output
-    slot = captured["slot"]
-    assert slot.artifact_id == "art-test-1"
-    assert len(slot.placement.gpus) == 1
-    assert slot.placement.gpus[0].pool == "gpu0"
-    assert slot.placement.gpus[0].gpu_uuid == "GPU-3090"
-    assert slot.placement.gpus[0].pci_bus_id == "0000:09:00.0"
-    assert slot.runtime.kv_quant.k == slot.runtime.kv_quant.v
+    config = captured["config"]
+    assert config.artifact_id == "art-test-1"
+    assert len(config.placement.gpus) == 1
+    assert config.placement.gpus[0].pool == "gpu0"
+    assert config.placement.gpus[0].gpu_uuid == "GPU-3090"
+    assert config.placement.gpus[0].pci_bus_id == "0000:09:00.0"
+    assert config.runtime.kv_quant.k == config.runtime.kv_quant.v
 
 
 def test_gui_maps_wildcard_bind_host_for_browser_url(tmp_path: Path, monkeypatch) -> None:

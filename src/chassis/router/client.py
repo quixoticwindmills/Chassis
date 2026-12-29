@@ -154,12 +154,12 @@ class RouterClient:
             resp.raise_for_status()
         self.state.paused_all = True
 
-    async def pause_slot(self, slot_id: str) -> None:
-        encoded = quote(slot_id, safe="")
+    async def pause_config(self, config_id: str) -> None:
+        encoded = quote(config_id, safe="")
         async with self._make_client() as client:
             resp = await client.post(f"/api/models/pause/{encoded}")
             resp.raise_for_status()
-        self.state.paused_models.add(slot_id)
+        self.state.paused_models.add(config_id)
 
     async def resume_all(self) -> None:
         async with self._make_client() as client:
@@ -168,30 +168,23 @@ class RouterClient:
         self.state.paused_all = False
         self.state.paused_models.clear()
 
-    async def resume_slot(self, slot_id: str) -> None:
-        encoded = quote(slot_id, safe="")
+    async def resume_config(self, config_id: str) -> None:
+        encoded = quote(config_id, safe="")
         async with self._make_client() as client:
             resp = await client.post(f"/api/models/resume/{encoded}")
             resp.raise_for_status()
-        self.state.paused_models.discard(slot_id)
+        self.state.paused_models.discard(config_id)
 
     async def unload_all(self) -> None:
         async with self._make_client() as client:
             resp = await client.post("/api/models/unload")
             resp.raise_for_status()
 
-    async def unload_slot(self, slot_id: str) -> None:
-        encoded = quote(slot_id, safe="")
+    async def unload_config(self, config_id: str) -> None:
+        encoded = quote(config_id, safe="")
         async with self._make_client() as client:
             resp = await client.post(f"/api/models/unload/{encoded}")
             resp.raise_for_status()
-
-    async def set_active_profile(self, profile_name: str) -> dict[str, Any]:
-        async with self._make_client() as client:
-            resp = await client.put("/api/profiles/active", json={"name": profile_name})
-            resp.raise_for_status()
-            self.state.active_profile = profile_name
-            return resp.json() if resp.content else {"active": profile_name}
 
     # ------------------------------------------------------------------
     # Persistent `/api/events` SSE Subscriber
@@ -209,12 +202,19 @@ class RouterClient:
             payload = {"raw": data_str}
 
         ev_type = str(payload.get("type") or event_name or "message")
-        event_data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+        raw_data = payload.get("data")
+        # Real llama-swap v285+ encodes `data` as a JSON string inside the outer JSON envelope
+        if isinstance(raw_data, str) and raw_data.strip()[:1] in {"[", "{"}:
+            try:
+                raw_data = json.loads(raw_data)
+            except json.JSONDecodeError:
+                pass
+        event_data = raw_data if isinstance(raw_data, dict) else payload
 
         if ev_type in ("ProcessStateChange", "modelStatus"):
             # Handle single model update or list of model status items
-            if isinstance(payload.get("data"), list):
-                for item in payload["data"]:
+            if isinstance(raw_data, list):
+                for item in raw_data:
                     if isinstance(item, dict) and "id" in item and "state" in item:
                         self.state.model_states[str(item["id"])] = str(item["state"])
             else:
@@ -236,8 +236,8 @@ class RouterClient:
                     self.state.in_flight_requests = sum(self.state.in_flight_by_model.values())
 
         elif ev_type in ("ChatCompletionStats", "metrics"):
-            if isinstance(payload.get("data"), list):
-                for item in payload["data"]:
+            if isinstance(raw_data, list):
+                for item in raw_data:
                     if isinstance(item, dict):
                         self.state.recent_stats.append(item)
             else:
@@ -248,8 +248,18 @@ class RouterClient:
             if not isinstance(event_data, dict):
                 event_data = {"raw": str(event_data)}
 
-        elif ev_type == "ProfileChange" and (name := event_data.get("name")):
-            self.state.active_profile = str(name)
+        elif ev_type in ("ProfileChange", "profileChanged"):
+            name = event_data.get("name") or event_data.get("active")
+            if name:
+                self.state.active_profile = str(name)
+
+        elif ev_type == "pauseChanged":
+            if "paused" in event_data:
+                self.state.paused_all = bool(event_data["paused"])
+            if isinstance(event_data.get("models"), dict):
+                self.state.paused_models = {
+                    str(k) for k, v in event_data["models"].items() if v
+                }
 
         event = RouterEvent(event_type=ev_type, data=event_data)
 

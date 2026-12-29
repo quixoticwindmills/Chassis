@@ -150,8 +150,8 @@ class Workspace:
         return self.config_dir / "settings.json"
 
     @property
-    def slots_dir(self) -> Path:
-        return self.config_dir / "slots.d"
+    def configs_dir(self) -> Path:
+        return self.config_dir / "configs.d"
 
     @property
     def engines_dir(self) -> Path:
@@ -276,7 +276,7 @@ class Workspace:
         return [
             self.root,
             self.config_dir,
-            self.slots_dir,
+            self.configs_dir,
             self.engines_dir,
             self.bench_profiles_dir,
             self.plugins_dir,

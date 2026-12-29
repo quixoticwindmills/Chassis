@@ -10,7 +10,7 @@ import aiosqlite
 import pytest
 
 from chassis.core.config_store import ConfigStore
-from chassis.core.models import LeaseRecord, SlotConfig
+from chassis.core.models import LeaseRecord, RunConfig
 from chassis.core.recovery import AUTH_NOT_EXISTED_SENTINEL, RecoveryJournalManager
 from chassis.core.workspace import Workspace
 from chassis.db.engine import Database, _split_sql_statements
@@ -168,31 +168,31 @@ def test_list_slots_isolates_corrupt_yaml_and_resets_map(tmp_path: Path) -> None
     ws.ensure_layout()
     store = ConfigStore(ws)
 
-    good = SlotConfig(
-        slot_id="good-slot",
+    good = RunConfig(
+        config_id="good-slot",
         artifact_id="sha256:abc",
         engine_component="llama.cpp:baseline",
     )
-    store.save_slot(good)
+    store.save_config(good)
 
-    bad_yaml = ws.slots_dir / "bad_syntax.yaml"
-    bad_yaml.write_text("slot_id: [unclosed\n", encoding="utf-8")
+    bad_yaml = ws.configs_dir / "bad_syntax.yaml"
+    bad_yaml.write_text("config_id: [unclosed\n", encoding="utf-8")
 
-    bad_schema = ws.slots_dir / "bad_schema.yaml"
-    bad_schema.write_text("slot_id: invalid..id\nartifact_id: sha256:def\n", encoding="utf-8")
+    bad_schema = ws.configs_dir / "bad_schema.yaml"
+    bad_schema.write_text("config_id: invalid..id\nartifact_id: sha256:def\n", encoding="utf-8")
 
-    slots = store.list_slots()
-    assert [s.slot_id for s in slots] == ["good-slot"]
-    assert set(store.corrupt_slots.keys()) == {"bad_syntax.yaml", "bad_schema.yaml"}
-    assert store.corrupt_slots["bad_syntax.yaml"]
-    assert store.corrupt_slots["bad_schema.yaml"]
+    configs = store.list_configs()
+    assert [s.config_id for s in configs] == ["good-slot"]
+    assert set(store.corrupt_configs.keys()) == {"bad_syntax.yaml", "bad_schema.yaml"}
+    assert store.corrupt_configs["bad_syntax.yaml"]
+    assert store.corrupt_configs["bad_schema.yaml"]
 
-    # Fixing/removing corrupt files clears corrupt_slots on next list_slots()
+    # Fixing/removing corrupt files clears corrupt_configs on next list_configs()
     bad_yaml.unlink()
     bad_schema.unlink()
-    slots_after = store.list_slots()
-    assert [s.slot_id for s in slots_after] == ["good-slot"]
-    assert store.corrupt_slots == {}
+    slots_after = store.list_configs()
+    assert [s.config_id for s in slots_after] == ["good-slot"]
+    assert store.corrupt_configs == {}
 
 
 @pytest.mark.asyncio
@@ -202,7 +202,7 @@ async def test_recovery_replay_retains_failed_entries_until_success(tmp_path: Pa
     mgr = RecoveryJournalManager(ws)
 
     mgr.record_power_baseline("0000:01:00.0", 300)
-    mgr.record_paused_slots(["slot-1"])
+    mgr.record_paused_configs(["slot-1"])
     mgr.record_auth_backup(prior_existed=False)
     mgr.record_lease(
         LeaseRecord(
@@ -241,7 +241,7 @@ async def test_recovery_replay_retains_failed_entries_until_success(tmp_path: Pa
     # Every failed entry must still be present in the journal for retry
     after_fail = mgr.load()
     assert after_fail.baseline_power_limits_w == {"0000:01:00.0": 300}
-    assert after_fail.paused_slots == ["slot-1"]
+    assert after_fail.paused_configs == ["slot-1"]
     assert after_fail.auth_yaml_backup_path == AUTH_NOT_EXISTED_SENTINEL
     assert "lease-fail" in after_fail.active_leases
 
@@ -267,7 +267,7 @@ async def test_recovery_replay_retains_failed_entries_until_success(tmp_path: Pa
     assert report2.was_dirty is True
     assert report2.errors == []
     assert report2.restored_power_limits == {"0000:01:00.0": 300}
-    assert report2.resumed_slots == ["slot-1"]
+    assert report2.resumed_configs == ["slot-1"]
     assert report2.auth_restored is True
     assert report2.cleaned_leases == ["lease-fail"]
     assert mgr.load().is_dirty() is False

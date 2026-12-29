@@ -23,7 +23,7 @@ HELP_TEXT = """usage: fake-llama-server [options]
   --port PORT                 Port to listen on
   -m, --model PATH            Model file path
   -c, --ctx-size N            Context size
-  --parallel N                Number of parallel decode slots
+  --parallel N                Number of parallel decode configs
   -ctk TYPE                   KV cache K type
   -ctv TYPE                   KV cache V type
   --jinja                     Enable Jinja chat template engine

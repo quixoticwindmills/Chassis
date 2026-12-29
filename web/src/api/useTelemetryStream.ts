@@ -8,10 +8,17 @@ import type {
 } from "../types/chassis";
 import { getAdminToken, notifyAuthRequired } from "./client";
 
+export interface TelemetrySnapshot {
+  ts: number;
+  host: LiveHostTelemetry | null;
+  gpus: Record<string, LiveGpuTelemetry>;
+}
+
 export interface TelemetryStreamState {
   connected: boolean;
   host: LiveHostTelemetry | null;
   gpus: Record<string, LiveGpuTelemetry>;
+  history: TelemetrySnapshot[];
   routerLive: RouterStatus["live"] | null;
   pendingStaged: boolean | null;
   vramDriftAlerts: VramDriftAlert[];
@@ -19,12 +26,15 @@ export interface TelemetryStreamState {
   authBlocked: boolean;
 }
 
+const MAX_HISTORY_SAMPLES = 120;
+
 export function useTelemetryStream(authRevision = 0): TelemetryStreamState {
   const unmountedRef = useRef(false);
   const [state, setState] = useState<TelemetryStreamState>({
     connected: false,
     host: null,
     gpus: {},
+    history: [],
     routerLive: null,
     pendingStaged: null,
     vramDriftAlerts: [],
@@ -83,10 +93,16 @@ export function useTelemetryStream(authRevision = 0): TelemetryStreamState {
               for (const g of payload.gpus ?? []) {
                 gpuMap[g.gpu_uuid] = g;
               }
+              const nextHost = payload.host ?? prev.host;
+              const nextHistory = [
+                ...prev.history.slice(-(MAX_HISTORY_SAMPLES - 1)),
+                { ts: Date.now(), host: nextHost, gpus: gpuMap },
+              ];
               return {
                 ...prev,
-                host: payload.host ?? prev.host,
+                host: nextHost,
                 gpus: gpuMap,
+                history: nextHistory,
                 vramDriftAlerts: hasDrift ? (rawDrift as VramDriftAlert[]) : prev.vramDriftAlerts,
               };
             });

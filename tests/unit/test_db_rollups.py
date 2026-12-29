@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from chassis.core.config_store import ConfigStore
-from chassis.core.models import SettingsConfig, SlotConfig, SlotGpuBinding, SlotPlacement
+from chassis.core.models import SettingsConfig, RunConfig, ConfigGpuBinding, ConfigPlacement
 from chassis.core.workspace import Workspace
 from chassis.db.engine import Database
 from chassis.db.repos.audit_repo import AuditRepository
@@ -26,7 +26,7 @@ async def test_db_wal_migrations_and_repositories(tmp_path: Path) -> None:
     db_path = tmp_path / "data" / "db" / "chassis.sqlite"
     async with Database(db_path) as db:
         applied_first = await db.migrate()
-        assert applied_first == [1, 2, 3]
+        assert applied_first == [1, 2, 3, 4]
         assert await db.journal_mode() == "wal"
 
         # Idempotent second migration call
@@ -200,15 +200,19 @@ async def test_telemetry_collector_and_vram_drift_alert(tmp_path: Path) -> None:
 
     nvml = make_heterogeneous_dual_nvml()
     nvml.gpus[0].vram_used_mib = 22500  # Exceeds 20000 * 1.10 = 22000
+    nvml.gpus[0].gpu_util_pct = 78
+    nvml.gpus[0].mem_util_pct = 62
+    nvml.gpus[1].gpu_util_pct = 14
+    nvml.gpus[1].mem_util_pct = 9
 
-    slot = SlotConfig(
-        slot_id="slot-3090",
+    slot = RunConfig(
+        config_id="slot-3090",
         status="ready",
         artifact_id="sha256:abc",
         engine_component="llama.cpp:llamAmpere",
-        placement=SlotPlacement(
+        placement=ConfigPlacement(
             gpus=[
-                SlotGpuBinding(
+                ConfigGpuBinding(
                     pool="gpu0",
                     pci_bus_id=nvml.gpus[0].pci_bus_id,
                     gpu_uuid=nvml.gpus[0].uuid,
@@ -218,7 +222,7 @@ async def test_telemetry_collector_and_vram_drift_alert(tmp_path: Path) -> None:
             calibrated_capacities_mib={"gpu0": 22400},
         ),
     )
-    store.save_slot(slot)
+    store.save_config(slot)
 
     async with Database(ws.db_path) as db:
         await db.migrate()
@@ -232,17 +236,21 @@ async def test_telemetry_collector_and_vram_drift_alert(tmp_path: Path) -> None:
             SettingsConfig(vram_drift_threshold_pct=10.0),
             nvml_backend=nvml,
             config_store=store,
-            active_slot_ids_provider=lambda: {"slot-3090"},
+            active_config_ids_provider=lambda: {"slot-3090"},
             on_tick=_on_tick,
         )
         snap = await collector.sample_once(now_ts=1_700_000_100)
         collector.shutdown_nvml()
 
         assert len(snap.gpus) == 2
+        assert snap.gpus[0].gpu_util_pct == 78
+        assert snap.gpus[0].mem_util_pct == 62
+        assert snap.gpus[1].gpu_util_pct == 14
+        assert snap.gpus[1].mem_util_pct == 9
         assert len(seen_ticks) == 1
         assert len(snap.vram_drift_alerts) == 1
         alert = snap.vram_drift_alerts[0]
-        assert alert.slot_id == "slot-3090"
+        assert alert.config_id == "slot-3090"
         assert alert.live_vram_mib == 22500
         assert alert.excess_pct == pytest.approx(12.5)
 
@@ -261,14 +269,14 @@ async def test_telemetry_collector_slots_cache_and_invalidation(
     nvml = make_heterogeneous_dual_nvml()
     nvml.gpus[0].vram_used_mib = 18000
 
-    slot = SlotConfig(
-        slot_id="cached-slot",
+    slot = RunConfig(
+        config_id="cached-slot",
         status="ready",
         artifact_id="sha256:cache",
         engine_component="llama.cpp:baseline",
-        placement=SlotPlacement(
+        placement=ConfigPlacement(
             gpus=[
-                SlotGpuBinding(
+                ConfigGpuBinding(
                     pool="gpu0",
                     pci_bus_id=nvml.gpus[0].pci_bus_id,
                     gpu_uuid=nvml.gpus[0].uuid,
@@ -278,17 +286,17 @@ async def test_telemetry_collector_slots_cache_and_invalidation(
             calibrated_capacities_mib={"gpu0": 22400},
         ),
     )
-    store.save_slot(slot)
+    store.save_config(slot)
 
     calls = 0
-    orig_list_slots = store.list_slots
+    orig_list_slots = store.list_configs
 
-    def _counting_list_slots():
+    def _counting_list_configs():
         nonlocal calls
         calls += 1
         return orig_list_slots()
 
-    monkeypatch.setattr(store, "list_slots", _counting_list_slots)
+    monkeypatch.setattr(store, "list_configs", _counting_list_configs)
 
     async with Database(ws.db_path) as db:
         await db.migrate()
@@ -297,13 +305,13 @@ async def test_telemetry_collector_slots_cache_and_invalidation(
             SettingsConfig(vram_drift_threshold_pct=10.0),
             nvml_backend=nvml,
             config_store=store,
-            active_slot_ids_provider=lambda: {"cached-slot"},
+            active_config_ids_provider=lambda: {"cached-slot"},
         )
         await collector.sample_once(now_ts=1_700_000_200)
         await collector.sample_once(now_ts=1_700_000_201)
         assert calls == 1
 
-        collector.invalidate_slots_cache()
+        collector.invalidate_configs_cache()
         await collector.sample_once(now_ts=1_700_000_202)
         collector.shutdown_nvml()
         assert calls == 2

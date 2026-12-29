@@ -36,16 +36,16 @@ def test_daemon_pidfile_and_status(tmp_path: Path) -> None:
             proc.kill()
 
 
-def test_slot_role_security_bench(tmp_path: Path) -> None:
+def test_config_role_security_bench(tmp_path: Path) -> None:
     runner.invoke(app, ["init", "--workspace-only", "--home", str(tmp_path), "--json"])
-    res = runner.invoke(app, ["slot", "create", "s1", "--artifact", "a1", "--json", "--chassis-home", str(tmp_path)])
+    res = runner.invoke(app, ["config", "create", "s1", "--artifact", "a1", "--json", "--chassis-home", str(tmp_path)])
     assert res.exit_code == 0, res.output
-    assert (tmp_path / "config" / "slots.d" / "s1.yaml").exists()
+    assert (tmp_path / "config" / "configs.d" / "s1.yaml").exists()
     res = runner.invoke(app, ["role", "set", "chatting", "s1", "--json", "--chassis-home", str(tmp_path)])
-    assert res.exit_code == 0 and json.loads(res.output)["target"] == "s1"
+    assert res.exit_code == 0 and json.loads(res.output)["config_id"] == "s1"
     res = runner.invoke(app, ["security", "configure", "--sandbox", "on", "--bind", "localhost", "--json", "--chassis-home", str(tmp_path)])
     assert res.exit_code == 0 and json.loads(res.output)["sandbox"] == "linux_bwrap_offline"
-    res = runner.invoke(app, ["bench", "quick", "--slot", "s1", "--calibrate", "--json", "--chassis-home", str(tmp_path)])
+    res = runner.invoke(app, ["bench", "quick", "--config", "s1", "--calibrate", "--json", "--chassis-home", str(tmp_path)])
     bench_payload = json.loads(res.output)
     assert res.exit_code == 0
     assert bench_payload["status"] == "analytical_only"

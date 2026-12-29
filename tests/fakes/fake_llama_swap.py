@@ -5,7 +5,7 @@ Supports:
 - `-config <yaml> -validate` strict schema validation (catches duplicate aliases/setParamsByID)
 - `-listen <host:port> -watch-config` live YAML hot reload
 - `authFile` sha256: Bearer verification (hot-reloaded)
-- `profiles` (`RoleAlias` -> `VirtualAlias` -> `Slot`) + `PUT /api/profiles/active`
+- `profiles.default.pins` (`ApiRole` -> `RunConfig`) + `PUT /api/profiles/active`
 - `filters.setParamsByID` and `filters.stripParams` payload rewriting
 - `includeAliasesInList` on `GET /v1/models`
 - `POST /api/models/pause[/:id]` & `POST /api/models/resume[/:id]`
@@ -160,7 +160,7 @@ class FakeRouterState:
     def resolve_request_model(
         self, requested_id: str, payload: dict[str, Any]
     ) -> tuple[str | None, dict[str, Any]]:
-        """Resolve Profile RoleAlias -> VirtualAlias (setParamsByID/stripParams) -> Slot."""
+        """Resolve ApiRole pin -> RunConfig, applying setParamsByID/stripParams overlays."""
         with self.lock:
             target = requested_id
             profiles = self.config.get("profiles") or {}
@@ -170,11 +170,11 @@ class FakeRouterState:
                     target = str(pins[target])
 
             models = self.config.get("models") or {}
-            for slot_id, mcfg in models.items():
+            for config_id, mcfg in models.items():
                 aliases = mcfg.get("aliases") or []
                 filters = mcfg.get("filters") or {}
                 set_params_map = filters.get("setParamsByID") or {}
-                if target == slot_id or target in aliases or target in set_params_map:
+                if target == config_id or target in aliases or target in set_params_map:
                     rewritten = dict(payload)
                     # Apply stripParams first
                     strip_raw = filters.get("stripParams") or ""
@@ -188,22 +188,27 @@ class FakeRouterState:
                     if mcfg.get("useModelName"):
                         rewritten["model"] = mcfg["useModelName"]
                     else:
-                        rewritten["model"] = slot_id
-                    return slot_id, rewritten
+                        rewritten["model"] = config_id
+                    return config_id, rewritten
             return None, payload
 
     def list_model_ids(self) -> list[str]:
         with self.lock:
             include_aliases = bool(self.config.get("includeAliasesInList", False))
             ids: list[str] = []
-            for slot_id, mcfg in (self.config.get("models") or {}).items():
-                ids.append(slot_id)
+            for config_id, mcfg in (self.config.get("models") or {}).items():
+                if mcfg.get("unlisted"):
+                    continue
+                ids.append(config_id)
                 if include_aliases:
                     for alias in mcfg.get("aliases") or []:
                         ids.append(str(alias))
                     for pid in ((mcfg.get("filters") or {}).get("setParamsByID") or {}):
-                        if pid != slot_id:
+                        if pid != config_id:
                             ids.append(str(pid))
+            active_prof = self.active_profile or "default"
+            for role_id in ((self.config.get("profiles") or {}).get(active_prof) or {}).get("pins") or {}:
+                ids.append(str(role_id))
             return list(dict.fromkeys(ids))
 
 
@@ -326,10 +331,10 @@ def _make_handler(state: FakeRouterState, stop_flag: threading.Event) -> type[Ba
                 return
 
             if self.path.startswith("/api/models/pause/"):
-                slot_id = self.path.split("/api/models/pause/", 1)[1]
+                config_id = self.path.split("/api/models/pause/", 1)[1]
                 with state.lock:
-                    state.paused_models.add(slot_id)
-                self._send_json(200, {"paused": slot_id})
+                    state.paused_models.add(config_id)
+                self._send_json(200, {"paused": config_id})
                 return
 
             if self.path == "/api/models/resume":
@@ -340,10 +345,10 @@ def _make_handler(state: FakeRouterState, stop_flag: threading.Event) -> type[Ba
                 return
 
             if self.path.startswith("/api/models/resume/"):
-                slot_id = self.path.split("/api/models/resume/", 1)[1]
+                config_id = self.path.split("/api/models/resume/", 1)[1]
                 with state.lock:
-                    state.paused_models.discard(slot_id)
-                self._send_json(200, {"resumed": slot_id})
+                    state.paused_models.discard(config_id)
+                self._send_json(200, {"resumed": config_id})
                 return
 
             if self.path == "/api/models/unload" or self.path.startswith("/api/models/unload/"):
@@ -355,21 +360,21 @@ def _make_handler(state: FakeRouterState, stop_flag: threading.Event) -> type[Ba
                 raw = self.rfile.read(length) if length > 0 else b"{}"
                 body = json.loads(raw.decode("utf-8")) if raw else {}
                 req_model = str(body.get("model", ""))
-                slot_id, rewritten = state.resolve_request_model(req_model, body)
-                if slot_id is None:
+                config_id, rewritten = state.resolve_request_model(req_model, body)
+                if config_id is None:
                     self._send_json(404, {"error": f"Model {req_model!r} not found"})
                     return
                 with state.lock:
-                    if state.paused_all or slot_id in state.paused_models:
-                        self._send_json(503, {"error": f"Model {slot_id!r} is paused"})
+                    if state.paused_all or config_id in state.paused_models:
+                        self._send_json(503, {"error": f"Model {config_id!r} is paused"})
                         return
-                    state.model_states[slot_id] = "ready"
+                    state.model_states[config_id] = "ready"
                     state.in_flight += 1
-                    state.in_flight_by_model[slot_id] = state.in_flight_by_model.get(slot_id, 0) + 1
+                    state.in_flight_by_model[config_id] = state.in_flight_by_model.get(config_id, 0) + 1
                     cur_total = state.in_flight
                     cur_map = dict(state.in_flight_by_model)
 
-                state.broadcast("ProcessStateChange", {"model": slot_id, "state": "ready"})
+                state.broadcast("ProcessStateChange", {"model": config_id, "state": "ready"})
                 state.broadcast("InFlightRequests", {"total": cur_total, "by_model": cur_map})
 
                 try:
@@ -380,8 +385,8 @@ def _make_handler(state: FakeRouterState, stop_flag: threading.Event) -> type[Ba
                         self.send_header("Connection", "close")
                         self.end_headers()
                         chunks = [
-                            {"resolved_slot": slot_id, "rewritten": rewritten, "token": "tok1"},
-                            {"resolved_slot": slot_id, "token": "tok2"},
+                            {"resolved_config": config_id, "rewritten": rewritten, "token": "tok1"},
+                            {"resolved_config": config_id, "token": "tok2"},
                         ]
                         for item in chunks:
                             if delay_s > 0:
@@ -408,7 +413,7 @@ def _make_handler(state: FakeRouterState, stop_flag: threading.Event) -> type[Ba
                                 "id": "chatcmpl-swap",
                                 "object": "chat.completion",
                                 "model": rewritten["model"],
-                                "resolved_slot": slot_id,
+                                "resolved_config": config_id,
                                 "rewritten_payload": rewritten,
                                 "choices": [
                                     {
@@ -422,13 +427,13 @@ def _make_handler(state: FakeRouterState, stop_flag: threading.Event) -> type[Ba
                 finally:
                     with state.lock:
                         state.in_flight = max(0, state.in_flight - 1)
-                        state.in_flight_by_model[slot_id] = max(
-                            0, state.in_flight_by_model.get(slot_id, 1) - 1
+                        state.in_flight_by_model[config_id] = max(
+                            0, state.in_flight_by_model.get(config_id, 1) - 1
                         )
                         cur_total = state.in_flight
                         cur_map = dict(state.in_flight_by_model)
                     state.broadcast("InFlightRequests", {"total": cur_total, "by_model": cur_map})
-                    state.broadcast("ChatCompletionStats", {"model": slot_id, "tokens": 2})
+                    state.broadcast("ChatCompletionStats", {"model": config_id, "tokens": 2})
                 return
 
             self._send_json(404, {"error": "unknown endpoint"})

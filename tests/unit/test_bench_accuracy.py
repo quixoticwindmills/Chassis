@@ -33,9 +33,9 @@ from chassis.core.models import (
     HostMemoryInfo,
     KvQuant,
     ModelArtifact,
-    SlotConfig,
-    SlotPlacement,
-    SlotRuntime,
+    RunConfig,
+    ConfigPlacement,
+    ConfigRuntime,
 )
 
 
@@ -229,13 +229,13 @@ async def test_probe_cpu_only_uses_host_ram_not_24576_fallback() -> None:
         ),
     )
     art = _hybrid_artifact().model_copy(update={"size_bytes": 30 * 1024 * 1024 * 1024, "n_ctx_train": 16384})
-    cpu_slot = SlotConfig(
-        slot_id="cpu-only-slot",
+    cpu_slot = RunConfig(
+        config_id="cpu-only-slot",
         status="uncalibrated",
         artifact_id=art.artifact_id,
         engine_component="llama.cpp:baseline",
-        placement=SlotPlacement(gpus=[], offload_strategy="vram_only"),
-        runtime=SlotRuntime(n_ctx=4096, parallel=1, kv_quant=KvQuant(k="q8_0", v="q8_0")),
+        placement=ConfigPlacement(gpus=[], offload_strategy="vram_only"),
+        runtime=ConfigRuntime(n_ctx=4096, parallel=1, kv_quant=KvQuant(k="q8_0", v="q8_0")),
     )
     seen_ctxs: list[int] = []
 
@@ -243,7 +243,7 @@ async def test_probe_cpu_only_uses_host_ram_not_24576_fallback() -> None:
         seen_ctxs.append(n_ctx)
         return ProbeStepMeasurement(n_ctx=n_ctx, succeeded=True, decode_tps=12.0)
 
-    res = await run_max_context_probe(slot=cpu_slot, artifact=art, hw=hw, evaluator=_eval)
+    res = await run_max_context_probe(config=cpu_slot, artifact=art, hw=hw, evaluator=_eval)
     # With 100 GiB host RAM (vs old hardcoded 24 GiB fallback), 30 GiB weights fit with full n_ctx_train!
     assert res.analytical_seed_n_ctx == 16384
     assert all(c <= 16384 for c in seen_ctxs)
