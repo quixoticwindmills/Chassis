@@ -2,8 +2,6 @@ import type { RolesConfig, RunConfig } from "../../types/chassis";
 import { resolveRoleColor } from "../../utils/format";
 
 export const QUICK_SWITCH_MIN_SLOTS = 4;
-export const EMPTY_SLOT_BORDER =
-  "color-mix(in srgb, var(--ch-muted) 50%, var(--ch-border))";
 export const QUICK_SWITCH_EXTRAS_STORAGE = "chassis.quickSwitchExtras";
 export const QUICK_SWITCH_ORDER_STORAGE = "chassis.quickSwitchOrder";
 
@@ -42,7 +40,7 @@ export function RoleBadges({
   const rs = pinnedRolesFor(config, roles);
   if (!rs.length) return null;
   return (
-    <div className="flex gap-1 flex-wrap mt-1">
+    <div className="flex gap-1 flex-nowrap overflow-hidden">
       {rs.map((r) => {
         const col = resolveRoleColor(r.color);
         return (

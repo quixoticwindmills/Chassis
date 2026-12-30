@@ -10,10 +10,10 @@ import {
   X,
 } from "lucide-react";
 import type { RolesConfig, RunConfig } from "../../types/chassis";
+import { DashedBorder } from "../DashedBorder";
 import { placementBadge, shortEngine } from "../../utils/format";
 import {
   configAccentColor,
-  EMPTY_SLOT_BORDER,
   QUICK_SWITCH_EXTRAS_STORAGE,
   QUICK_SWITCH_MIN_SLOTS,
   QUICK_SWITCH_ORDER_STORAGE,
@@ -197,7 +197,7 @@ export function QuickSwitchSection({
           </button>
         </div>
 
-        <div className="max-h-64 overflow-y-auto pr-0.5 space-y-1.5">
+        <div className="max-h-[278px] overflow-y-auto pr-0.5 space-y-1.5">
           {quickSwitchConfigs.map((s) => {
             const isRolePinned = rolePinnedSet.has(s.config_id);
             const accentHex = configAccentColor(s, roles);
@@ -262,7 +262,7 @@ export function QuickSwitchSection({
                   setDragRowId(null);
                   setRowDropTarget(null);
                 }}
-                className={`relative rounded-lg border ch-divider px-2.5 py-2 flex items-center justify-between gap-2 transition ch-card select-none ${
+                className={`relative h-[64px] shrink-0 rounded-lg border ch-divider px-2.5 py-1.5 flex items-center justify-between gap-2 transition ch-card select-none ${
                   quickSwitchConfigs.length > 1 ? "cursor-grab active:cursor-grabbing" : ""
                 } ${isDragging ? "opacity-45" : ""}`}
                 style={
@@ -287,11 +287,11 @@ export function QuickSwitchSection({
                   />
                 )}
 
-                <div className="flex items-start gap-1.5 min-w-0 flex-1">
+                <div className="flex items-center gap-1.5 min-w-0 flex-1 overflow-hidden">
                   {quickSwitchConfigs.length > 1 && (
-                    <GripVertical className="h-3.5 w-3.5 text-[var(--ch-muted)] shrink-0 mt-0.5 opacity-55" />
+                    <GripVertical className="h-3.5 w-3.5 text-[var(--ch-muted)] shrink-0 opacity-55" />
                   )}
-                  <div className="min-w-0 flex-1">
+                  <div className="min-w-0 flex-1 flex flex-col justify-center overflow-hidden">
                     <button
                       type="button"
                       onClick={() => onInspectConfig(s.config_id)}
@@ -300,8 +300,10 @@ export function QuickSwitchSection({
                     >
                       {s.display_name || s.config_id}
                     </button>
-                    <RoleBadges config={s} roles={roles} />
-                    <div className="text-[10px] font-mono text-[var(--ch-muted)] mt-0.5 truncate">
+                    <div className="h-4 flex items-center overflow-hidden">
+                      <RoleBadges config={s} roles={roles} />
+                    </div>
+                    <div className="text-[10px] font-mono text-[var(--ch-muted)] truncate">
                       {shortEngine(s.engine_component)} · {placementBadge(s)} ·{" "}
                       {Math.round(s.runtime.n_ctx / 1024)}K
                     </div>
@@ -313,7 +315,7 @@ export function QuickSwitchSection({
                     <button
                       type="button"
                       onClick={() => onStopConfig(s.config_id)}
-                      className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium ch-btn-running cursor-pointer"
+                      className="inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium ch-btn-running cursor-pointer w-[74px]"
                       title="Model is loaded — click to unload"
                     >
                       <Square className="h-2.5 w-2.5 fill-current" />
@@ -324,7 +326,7 @@ export function QuickSwitchSection({
                       type="button"
                       disabled={loadingConfigId !== null}
                       onClick={() => onLoad(s)}
-                      className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-semibold cursor-pointer disabled:opacity-50 ${
+                      className={`inline-flex items-center justify-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-semibold cursor-pointer disabled:opacity-50 w-[74px] ${
                         isBusy ? "ch-pill-warn cursor-wait" : "ch-btn-launch"
                       }`}
                     >
@@ -359,12 +361,12 @@ export function QuickSwitchSection({
               key={`empty-qs-${idx}`}
               type="button"
               onClick={openPicker}
-              className="w-full h-12 rounded-lg border px-3 flex items-center justify-center gap-1.5 text-[11px] text-[var(--ch-muted)] hover:text-[var(--ch-fg)] hover:brightness-110 transition cursor-pointer shadow-inner"
+              className="w-full h-[64px] shrink-0 rounded-lg ch-empty-slot px-3 flex items-center justify-center gap-1.5 text-[11px] text-[var(--ch-muted)] hover:text-[var(--ch-fg)] hover:brightness-110 transition cursor-pointer shadow-inner"
               style={{
                 backgroundColor: "color-mix(in srgb, var(--ch-bg) 84%, transparent)",
-                borderColor: EMPTY_SLOT_BORDER,
               }}
             >
+              <DashedBorder radius={8} />
               <Plus className="h-3 w-3 shrink-0" />
               <span>Empty quick switch slot</span>
             </button>
@@ -375,12 +377,12 @@ export function QuickSwitchSection({
             <button
               type="button"
               onClick={openPicker}
-              className="w-full py-1.5 px-3 rounded-lg border flex items-center justify-center gap-1.5 text-[11px] text-[var(--ch-muted)] hover:text-[var(--ch-fg)] hover:brightness-110 transition cursor-pointer"
+              className="w-full h-[64px] shrink-0 rounded-lg ch-empty-slot px-3 flex items-center justify-center gap-1.5 text-[11px] text-[var(--ch-muted)] hover:text-[var(--ch-fg)] hover:brightness-110 transition cursor-pointer"
               style={{
                 backgroundColor: "color-mix(in srgb, var(--ch-bg) 84%, transparent)",
-                borderColor: EMPTY_SLOT_BORDER,
               }}
             >
+              <DashedBorder radius={8} />
               <Plus className="h-3 w-3" />
               <span>Add to Quick Switch</span>
             </button>

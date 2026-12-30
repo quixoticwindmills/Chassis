@@ -183,6 +183,14 @@ pre {
   font-variant-numeric: tabular-nums;
 }
 
+.ch-empty-slot {
+  position: relative;
+  border: 1px solid transparent;
+}
+.ch-empty-slot-stroke {
+  stroke: color-mix(in srgb, var(--ch-muted) 52%, var(--ch-border));
+}
+
 .ch-card {
   background-color: var(--ch-card);
   border: 1px solid var(--ch-card-border);

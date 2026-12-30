@@ -9,7 +9,6 @@ export type DragPayload =
   | { kind: "bench"; roleId: string; configId: string };
 
 export const EMPTY_BENCH_SLOTS = 5;
-export const EMPTY_SLOT_BORDER = "color-mix(in srgb, var(--ch-muted) 50%, var(--ch-border))";
 
 export interface BenchViewFilter {
   sortKey: SortKey;

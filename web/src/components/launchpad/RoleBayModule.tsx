@@ -15,10 +15,10 @@ import {
 } from "lucide-react";
 import type { ApiRole, ModelArtifact, RunConfig } from "../../types/chassis";
 import { fmtCtx, resolveRoleColor } from "../../utils/format";
+import { DashedBorder } from "../DashedBorder";
 import {
   DEFAULT_BENCH_FILTER,
   EMPTY_BENCH_SLOTS,
-  EMPTY_SLOT_BORDER,
   REASONING_RANK,
 } from "./types";
 import type {
@@ -613,7 +613,7 @@ const isBenchDropActive = benchDropRoleId === role.id && canDropOnBench;
     <div className="grid grid-cols-1 lg:grid-cols-[minmax(360px,460px)_1fr]">
       {/* Left Side: Solid Role-Colored Bay Backdrop + Drop Zone for ConfigCard / Bench Row */}
       <div
-        className="relative p-4 lg:rounded-bl-[11px] flex flex-col justify-center gap-3 min-w-0 min-h-[296px] transition"
+        className="relative p-4 lg:rounded-bl-[11px] flex flex-col justify-center gap-3 min-w-0 h-[304px] transition"
         style={{
           backgroundColor: roleCol,
           outline: isSlotDropActive ? "2px solid var(--ch-fg)" : undefined,
@@ -654,7 +654,7 @@ const isBenchDropActive = benchDropRoleId === role.id && canDropOnBench;
 
         {confirmDelete === role.id && (
           <div
-            className="flex items-center justify-between gap-2 rounded-lg border ch-divider px-3 py-2 text-xs shadow-sm"
+            className="absolute inset-x-4 top-4 z-20 flex items-center justify-between gap-2 rounded-lg border ch-divider px-3 py-2 text-xs shadow-lg"
             style={{ backgroundColor: "var(--ch-card)", color: "var(--ch-fg)" }}
           >
             <span>
@@ -688,18 +688,18 @@ const isBenchDropActive = benchDropRoleId === role.id && canDropOnBench;
           <button
             type="button"
             onClick={() => onOpenPicker(role, "pin")}
-            className="flex-1 min-h-[264px] rounded-xl border p-4 flex flex-col items-center justify-center text-center gap-2 transition cursor-pointer group shadow-inner hover:brightness-105"
+            className="h-[272px] w-full rounded-xl ch-empty-slot p-4 flex flex-col items-center justify-center text-center gap-2 transition cursor-pointer group shadow-inner hover:brightness-105"
             style={{
               backgroundColor: "color-mix(in srgb, var(--ch-bg) 86%, transparent)",
-              borderColor: EMPTY_SLOT_BORDER,
               color: "var(--ch-fg)",
             }}
           >
+            <DashedBorder radius={12} />
             <span
               className="w-9 h-9 rounded-full flex items-center justify-center border transition-transform group-hover:scale-105"
               style={{
                 backgroundColor: "var(--ch-card)",
-                borderColor: EMPTY_SLOT_BORDER,
+                borderColor: "var(--ch-border)",
               }}
             >
               <Plus className="w-4 h-4 text-[var(--ch-fg)]" />
@@ -715,7 +715,7 @@ const isBenchDropActive = benchDropRoleId === role.id && canDropOnBench;
 
       {/* Right Side: Connected 5-Slot Swap Bench + Drop Zone for ConfigCard */}
       <div
-        className="relative border-t lg:border-t-0 lg:border-l ch-divider rounded-b-[11px] lg:rounded-bl-none lg:rounded-br-[11px] overflow-hidden flex flex-col min-w-0 min-h-[296px] transition"
+        className="relative border-t lg:border-t-0 lg:border-l ch-divider rounded-b-[11px] lg:rounded-bl-none lg:rounded-br-[11px] overflow-hidden flex flex-col min-w-0 h-[304px] transition"
         style={{
           backgroundColor:
             "color-mix(in srgb, var(--ch-surface) 55%, var(--ch-card))",
@@ -770,13 +770,7 @@ const isBenchDropActive = benchDropRoleId === role.id && canDropOnBench;
           </div>
         ) : (
           /* Spaced 5-Slot Rack: individual rounded slot cards (populated + remaining empty up to 5) */
-          <div
-            className={`p-3 flex-1 flex flex-col gap-2 ${
-              visibleBench.length > EMPTY_BENCH_SLOTS
-                ? "max-h-[296px] overflow-y-auto"
-                : ""
-            }`}
-          >
+          <div className="p-4 flex flex-col gap-2 h-[304px] overflow-y-auto">
             {visibleBench.map((c) => {
               const candArtifact = artifacts.find(
                 (a) => a.artifact_id === c.artifact_id,
@@ -880,7 +874,7 @@ const isBenchDropActive = benchDropRoleId === role.id && canDropOnBench;
                     );
                     onClearAllDrag();
                   }}
-                  className={`relative min-h-[48px] shrink-0 rounded-lg border ch-divider ch-card px-3 py-1.5 flex items-center justify-between gap-2.5 text-xs hover:brightness-105 transition select-none ${
+                  className={`relative h-[48px] shrink-0 rounded-lg border ch-divider ch-card px-3 py-1.5 flex items-center justify-between gap-2.5 text-xs hover:brightness-105 transition select-none ${
                     canDragBenchRows ? "cursor-grab active:cursor-grabbing" : ""
                   } ${isDraggingRow ? "opacity-45" : ""}`}
                 >
@@ -919,9 +913,9 @@ const isBenchDropActive = benchDropRoleId === role.id && canDropOnBench;
                           {c.display_name || c.config_id}
                         </button>
                       </div>
-                      <div className="flex items-center gap-1.5 flex-wrap text-[11px] text-[var(--ch-muted)] font-mono tnum">
+                      <div className="flex items-center gap-1.5 flex-nowrap overflow-hidden whitespace-nowrap text-[11px] text-[var(--ch-muted)] font-mono tnum">
                         {candArtifact?.quant && (
-                          <span>{candArtifact.quant} ·</span>
+                          <span className="shrink-0">{candArtifact.quant} ·</span>
                         )}
                         <span className="truncate">{c.engine_component}</span>
                         <span>· {fmtCtx(c.runtime.n_ctx)}</span>
@@ -937,7 +931,7 @@ const isBenchDropActive = benchDropRoleId === role.id && canDropOnBench;
                       type="button"
                       disabled={isSwapping}
                       onClick={() => void onPin(role.id, c.config_id)}
-                      className="px-2.5 py-1 rounded-md ch-btn font-medium text-xs cursor-pointer"
+                      className="px-2.5 py-1 rounded-md ch-btn font-medium text-xs cursor-pointer min-w-[74px] text-center"
                     >
                       {isSwapping ? "Swapping…" : bound ? "Swap In" : "Pin"}
                     </button>
@@ -965,14 +959,14 @@ const isBenchDropActive = benchDropRoleId === role.id && canDropOnBench;
                   key={`empty-bench-${idx}`}
                   type="button"
                   onClick={() => onOpenPicker(role, "bench")}
-                  className="flex-1 min-h-[48px] w-full rounded-lg border px-4 flex items-center justify-center gap-2 text-xs text-[var(--ch-muted)] hover:text-[var(--ch-fg)] hover:brightness-110 transition cursor-pointer"
+                  className="h-[48px] shrink-0 w-full rounded-lg ch-empty-slot px-4 flex items-center justify-center gap-2 text-xs text-[var(--ch-muted)] hover:text-[var(--ch-fg)] hover:brightness-110 transition cursor-pointer"
                   style={{
                     backgroundColor: `color-mix(in srgb, ${roleCol} 14%, var(--ch-bg))`,
-                    borderColor: EMPTY_SLOT_BORDER,
                   }}
                 >
+                  <DashedBorder radius={8} />
                   <Plus className="w-3.5 h-3.5 shrink-0" />
-                  <span>Empty swap slot — click to add Config</span>
+                  <span className="truncate">Empty swap slot</span>
                 </button>
               ))}
           </div>

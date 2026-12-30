@@ -150,13 +150,13 @@ export function ConfigCard({
           onInspect(config.config_id);
         }
       }}
-      className={`group ch-card ch-card-interactive rounded-xl p-4 cursor-pointer flex flex-col justify-between gap-3 text-left min-w-0 overflow-hidden ${
+      className={`group ch-card ch-card-interactive rounded-xl p-4 cursor-pointer flex flex-col justify-between gap-3 text-left min-w-0 overflow-hidden h-[272px] ${
         draggableCard && !renaming ? "active:cursor-grabbing" : ""
       }`}
     >
       {/* Top: Customizable Title, Metadata Subtitle (config_id · quant (size)), Squared Clickable Tags */}
       <div className="space-y-1.5 min-w-0">
-        <div className="flex items-center justify-between gap-2 min-w-0">
+        <div className="h-7 flex items-center justify-between gap-2 min-w-0">
           {renaming ? (
             <div
               className="flex items-center gap-1 flex-1 min-w-0"
@@ -252,9 +252,9 @@ export function ConfigCard({
         </div>
 
         {/* Squared Clickable Tags (no # prefix) */}
-        {hasTagRow && (
+        {hasTagRow ? (
           <div
-            className="flex items-center gap-1.5 flex-wrap pt-0.5"
+            className="h-6 flex items-center gap-1.5 overflow-hidden flex-nowrap"
             onClick={(e) => e.stopPropagation()}
           >
             {pinnedRoles.map((pr) => {
@@ -264,7 +264,7 @@ export function ConfigCard({
                   key={pr.id}
                   type="button"
                   onClick={() => onSelectTag?.(pr.id)}
-                  className={`inline-flex items-center px-1.5 py-0.5 rounded-[4px] text-[11px] font-medium border transition ${
+                  className={`inline-flex items-center px-1.5 py-0.5 rounded-[4px] text-[11px] font-medium border transition whitespace-nowrap shrink-0 ${
                     onSelectTag ? "cursor-pointer hover:brightness-110" : "cursor-default"
                   }`}
                   style={{
@@ -290,7 +290,7 @@ export function ConfigCard({
                   key={tag}
                   type="button"
                   onClick={() => onSelectTag?.(tag)}
-                  className={`px-1.5 py-0.5 rounded-[4px] text-[11px] font-mono border transition ${
+                  className={`px-1.5 py-0.5 rounded-[4px] text-[11px] font-mono border transition whitespace-nowrap shrink-0 ${
                     onSelectTag ? "cursor-pointer hover:brightness-110" : "cursor-default"
                   }`}
                   style={
@@ -313,7 +313,7 @@ export function ConfigCard({
             })}
             {hasWarning && (
               <span
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[4px] text-[11px] font-medium ch-pill-warn"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[4px] text-[11px] font-medium ch-pill-warn whitespace-nowrap shrink-0"
                 title={config.drift_reasons.join("; ") || warningText}
               >
                 <AlertTriangle className="w-3 h-3" />
@@ -321,6 +321,8 @@ export function ConfigCard({
               </span>
             )}
           </div>
+        ) : (
+          <div className="h-6" aria-hidden="true" />
         )}
       </div>
 
@@ -368,7 +370,7 @@ export function ConfigCard({
 
       {/* Actions: Modify, Duplicate, Prominent Green Launch */}
       <div
-        className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t ch-divider"
+        className="flex flex-nowrap items-center justify-between gap-2 pt-1.5 border-t ch-divider"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center gap-1">
@@ -396,7 +398,7 @@ export function ConfigCard({
           type="button"
           disabled={isLoading}
           onClick={() => onToggleLaunch(config, isLoaded)}
-          className={`inline-flex items-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold tracking-wide whitespace-nowrap shrink-0 cursor-pointer ${
+          className={`inline-flex items-center justify-center gap-2 px-4 py-2 rounded-lg text-xs font-semibold tracking-wide whitespace-nowrap shrink-0 cursor-pointer min-w-[96px] ${
             isLoading ? "ch-pill-warn cursor-wait" : isLoaded ? "ch-btn-running" : "ch-btn-launch"
           }`}
         >

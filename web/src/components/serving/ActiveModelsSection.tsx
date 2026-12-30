@@ -1,9 +1,9 @@
 import { Loader2, SlidersHorizontal, Square } from "lucide-react";
+import { DashedBorder } from "../DashedBorder";
 import type { RolesConfig, RunConfig } from "../../types/chassis";
 import { placementBadge, shortEngine } from "../../utils/format";
 import {
   configAccentColor,
-  EMPTY_SLOT_BORDER,
   isModelLoadingState,
   isModelReadyState,
   isModelStoppingState,
@@ -55,12 +55,12 @@ export function ActiveModelsSection({
       </div>
       {activeConfigs.length === 0 && activeIds.length === 0 ? (
         <div
-          className="rounded-xl border p-3.5 text-center text-xs text-[var(--ch-muted)]"
+          className="rounded-xl ch-empty-slot p-3.5 flex items-center justify-center text-center text-xs text-[var(--ch-muted)] h-[116px]"
           style={{
             backgroundColor: "color-mix(in srgb, var(--ch-bg) 84%, transparent)",
-            borderColor: EMPTY_SLOT_BORDER,
           }}
         >
+          <DashedBorder radius={12} />
           No models in VRAM right now.
         </div>
       ) : (
@@ -85,7 +85,7 @@ export function ActiveModelsSection({
             return (
               <div
                 key={s.config_id}
-                className="rounded-xl border p-3 space-y-2"
+                className="rounded-xl border p-3 h-[116px] flex flex-col justify-between shrink-0"
                 style={{
                   borderColor: `color-mix(in srgb, ${toneVar} 38%, transparent)`,
                   borderLeftWidth: accentHex ? "3px" : undefined,
@@ -93,7 +93,7 @@ export function ActiveModelsSection({
                   backgroundColor: `color-mix(in srgb, ${toneVar} 5%, var(--ch-card))`,
                 }}
               >
-                <div className="min-w-0">
+                <div className="min-w-0 flex flex-col justify-between gap-1">
                   <div className="flex items-center justify-between gap-1.5">
                     <div className="flex items-center gap-1.5 min-w-0">
                       {isStopping || isLoading ? (
@@ -119,8 +119,10 @@ export function ActiveModelsSection({
                       {isStopping ? "Unloading" : isLoading ? "Loading" : "Loaded"}
                     </span>
                   </div>
-                  <RoleBadges config={s} roles={roles} />
-                  <div className="text-[11px] font-mono text-[var(--ch-muted)] mt-1 truncate">
+                  <div className="h-4 flex items-center overflow-hidden">
+                    <RoleBadges config={s} roles={roles} />
+                  </div>
+                  <div className="text-[11px] font-mono text-[var(--ch-muted)] truncate">
                     {shortEngine(s.engine_component)} · {placementBadge(s)} ·{" "}
                     {Math.round(s.runtime.n_ctx / 1024)}K · {stateLabel}
                   </div>
@@ -165,7 +167,7 @@ export function ActiveModelsSection({
               return (
                 <div
                   key={id}
-                  className="rounded-xl border p-2.5 flex items-center justify-between gap-2 text-xs"
+                  className="rounded-xl border p-2.5 h-[116px] shrink-0 flex items-center justify-between gap-2 text-xs"
                   style={{
                     borderColor: `color-mix(in srgb, ${toneVar} 35%, transparent)`,
                     backgroundColor: `color-mix(in srgb, ${toneVar} 5%, transparent)`,
@@ -189,42 +191,43 @@ export function ActiveModelsSection({
               );
             })}
 
-          <button
-            type="button"
-            disabled={unloadingAll}
-            onClick={() => {
-              if (!confirmUnload) {
-                onConfirmUnloadChange(true);
-                return;
-              }
-              onConfirmUnloadChange(false);
-              void onUnloadAll();
-            }}
-            className="w-full flex items-center justify-center gap-1.5 rounded-lg border py-1.5 text-[11px] transition ch-btn disabled:opacity-70 disabled:cursor-wait"
-            style={
-              confirmUnload || unloadingAll
-                ? {
-                    borderColor: "color-mix(in srgb, var(--ch-err) 60%, transparent)",
-                    backgroundColor: "color-mix(in srgb, var(--ch-err) 16%, transparent)",
-                    color: "var(--ch-err)",
-                    fontWeight: 600,
-                  }
-                : undefined
-            }
-          >
-            {unloadingAll ? (
-              <Loader2 className="h-3 w-3 animate-spin" />
-            ) : (
-              <Square className="h-3 w-3" />
-            )}
-            {unloadingAll
-              ? "Unloading All VRAM…"
-              : confirmUnload
-                ? "Click again to Unload All VRAM"
-                : "Unload All VRAM"}
-          </button>
         </>
       )}
+
+      <button
+        type="button"
+        disabled={unloadingAll || (activeConfigs.length === 0 && activeIds.length === 0)}
+        onClick={() => {
+          if (!confirmUnload) {
+            onConfirmUnloadChange(true);
+            return;
+          }
+          onConfirmUnloadChange(false);
+          void onUnloadAll();
+        }}
+        className="w-full h-[30px] flex items-center justify-center gap-1.5 rounded-lg border py-1.5 text-[11px] transition ch-btn disabled:opacity-45 disabled:cursor-not-allowed"
+        style={
+          confirmUnload || unloadingAll
+            ? {
+                borderColor: "color-mix(in srgb, var(--ch-err) 60%, transparent)",
+                backgroundColor: "color-mix(in srgb, var(--ch-err) 16%, transparent)",
+                color: "var(--ch-err)",
+                fontWeight: 600,
+              }
+            : undefined
+        }
+      >
+        {unloadingAll ? (
+          <Loader2 className="h-3 w-3 animate-spin" />
+        ) : (
+          <Square className="h-3 w-3" />
+        )}
+        {unloadingAll
+          ? "Unloading All VRAM…"
+          : confirmUnload
+            ? "Click again to Unload All VRAM"
+            : "Unload All VRAM"}
+      </button>
     </div>
   );
 }
