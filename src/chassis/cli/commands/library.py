@@ -24,11 +24,12 @@ library_app = typer.Typer(help="Manage model library roots, scans, starters and 
 
 @template_app.command("list")
 def template_list(
+    family_id: Annotated[str | None, typer.Option("--family-id", help="Filter templates by model family ID.")] = None,
     chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
 ) -> None:
     """List registered chat templates."""
     reg = ChatTemplateRegistry(Workspace(chassis_home))
-    records = reg.list_templates()
+    records = reg.list_templates(family_id=family_id)
     typer.echo(json.dumps([r.model_dump(mode="json") for r in records], indent=2))
 
 
@@ -45,6 +46,7 @@ def template_validate(file_path: Annotated[Path, typer.Argument(help="Path to .j
 def template_import(
     source: Annotated[str, typer.Argument(help="Local .jinja path or Hugging Face repo (owner/repo)")],
     template_id: Annotated[str | None, typer.Option("--id")] = None,
+    family_id: Annotated[str | None, typer.Option("--family-id", help="Associate this template with a model family ID.")] = None,
     filename: Annotated[str, typer.Option("--filename")] = "chat_template.jinja",
     chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
 ) -> None:
@@ -53,7 +55,7 @@ def template_import(
     reg = ChatTemplateRegistry(ws)
     path = Path(source).expanduser()
     if path.is_file():
-        rec = reg.import_local(path, template_id=template_id)
+        rec = reg.import_local(path, template_id=template_id, family_id=family_id)
     else:
         from chassis.core.secrets import SecretsStore
         from chassis.library.egress_watchdog import EgressWatchdog
@@ -69,6 +71,7 @@ def template_import(
                     source,
                     filename=filename,
                     template_id=template_id,
+                    family_id=family_id,
                     hf_token=hf_token,
                     proxy_url=proxy_url,
                 )

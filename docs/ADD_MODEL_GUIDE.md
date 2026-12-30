@@ -10,6 +10,7 @@ This guide is structured for both **human users** and **coding agents** adding a
 2. **Clean 3-Tier Hierarchy:** **Models → Configs (user-defined `tags`, purely organizational) → API Roles** (pure `role -> config_id` pointers in flat `config/roles.yaml`). Reasoning mode, sampler defaults, and LoRAs live directly on the Config.
 3. **Mediated Egress Only:** All Hugging Face searches and weight/template downloads route through `EgressWatchdog` (using optional `HF_TOKEN` from `chmod 0600` `config/secrets.env`) and verify SHA-256 checksums.
 4. **Never Serve Uncalibrated Blindly:** New Configs default to `status: uncalibrated` (which compiles a conservative capacity lock in `llama-swap.yaml`). Always run a `quick` calibration + 1-second output-sanity gate before pinning a Config to an API Role.
+5. **Never Assume or Auto-Tag Models or Configs:** Never invent or silently apply tags to a Model Family or Config. Always inspect existing tags first (`./chassis tag list --json`), present those existing tags to the user as concrete options (plus custom tag or none), and ask whether they want to tag the entire **Model Family** (automatically applied to all current and future configs for that family) or just the individual config.
 
 ---
 
@@ -34,22 +35,22 @@ Choose either **Hugging Face download** (async, resumable via `EgressWatchdog`) 
    * An **Existing Model Family** (grouping it alongside sibling quants like `GGUF Q6_K`, `Basalt NVFP4`, `EXL3 4.5bpw` for apples-to-apples Benchmarks & Engine head-to-head stats), or
    * A **New Model Family** in `config/model_families.json`.
 
-### 3. Attach Scoped Files & Add-ons (on the Model Page)
+### 3. Place & Configure Companion Files (Model Page & CLI)
 
-All add-ons remain deduplicated in `data/templates/` and `data/loras/` and are linked on the Model Page:
+Companion files live in specific locations so Chassis discovers, validates, and wires them cleanly into the **Models → Family Page → Companion Files** section and the **Config Inspector → Companion Files** section:
 
-1. **Chat Template (`.jinja`):**
-   * Attach a family-default template (with optional per-quant override) if the model needs community fixes (e.g., thinking/tool-call formatting).
-   * Always run dialect validation first:
-     ```bash
-     chassis template validate path/to/template.jinja
-     ```
-2. **Compatible LoRAs:**
-   * Import via `chassis lora import <path>` (or UI) so GGUF KV / PEFT `adapter_config.json` headers tag `base_arch`, `format`, and `rank`.
-   * Verify engine LoRA capability matches (`llama.cpp`: GGUF per-request; `vllm:baseline`: PEFT per-request via `model_name` routing; `ExLlamaV3`/`Strata`: `static_config_only`; `Basalt`/`NInfer`: `none`).
-3. **Vision / `mmproj` / Audio / Media & Companion Files:**
-   * Sibling `*mmproj*`, `*vision*`, `*audio*`, `*media*`, and `*draft*`/`*dflash*`/`*mtp*` files are auto-discovered across roots (`GET /api/v1/artifacts/media`) and excluded from base LLM listings.
-   * Attach shared `mmproj`, vision, audio, media, or drafter files once at the **Model Family** level (or scoped to specific quants) via **Models → Family Page → `+ Attach mmproj / Media`** or `POST /api/v1/families/<family_id>/companions`. Individual Configs can toggle `enable_vision` / `mmproj_path` and opt-in `enable_drafter` / `drafter_path` in **Modify**.
+| Companion Category | Where to Put Files | Auto-Discovery / Import | Config Wiring (First-Class Fields) |
+| --- | --- | --- | --- |
+| **Image / Media** (`mmproj`, `vision`, `audio`, `media`) | Same directory as the model weights (or sibling quant subdir under `$CHASSIS_HOME/data/models/<family>/<format>/`) | Filename contains `mmproj`, `vision`, `clip`, `perception`, `audio`, `whisper`, `media`, or `projector`; run `./chassis library scan` (or attach external path via `POST /api/v1/families/<family_id>/companions`) | `--mmproj <path>` (`runtime.enable_vision`, `runtime.mmproj_path`) |
+| **Drafters** (Speculative / DFlash) | Same directory as the model weights (or sibling quant subdir) | Filename contains `dflash`, `draft`, or `mtp`; run `./chassis library scan` (or attach via `/families/<id>/companions` with `kind: "drafter"`) | `--drafter <path>` + `--engine-override spec_type=draft-dflash` (`runtime.enable_drafter`, `runtime.drafter_path`) |
+| **Abliteration / Decensor** | Same directory as the model weights (or sibling quant subdir) | Case-insensitive `.gguf` filename containing `decensor`, `abliterat`, `control-vector`, `control_vector`, or `cvec`; run `./chassis library scan` (or attach via `/families/<id>/companions` with `kind: "abliteration"`) | `--abliteration <path\|auto>` + `--abliteration-mode auto\|decensor\|control_vector` + `--abliteration-scale <float>` (`runtime.enable_abliteration`, `abliteration_path`, `abliteration_mode`, `abliteration_scale`) |
+| **Chat Templates** (`.jinja`) | `$CHASSIS_HOME/data/templates/` (managed — never drop raw `.jinja` into `data/models/`) | Validate with `./chassis template validate <file>` and import with `./chassis template import <path_or_hf_repo> --family-id <family_id>` (or `POST /api/v1/templates` with `family_id`) | `--chat-template <template_id>` (`runtime.chat_template_id`) |
+| **LoRAs** | `$CHASSIS_HOME/data/loras/` (managed) | Import via `./chassis lora import <path>` (or `POST /api/v1/loras`); check engine capability (`llama.cpp`: per-request GGUF; `vllm:baseline`: per-request PEFT; `ExLlamaV3`/`Strata`: `static_config_only`; `Basalt`/`NInfer`: `none`) | `runtime.loaded_loras` (toggle in **Config Inspector → Companion Files → LoRAs**) |
+
+> **Important Companion Invariants:**
+> - **Never put companion flags in `--extra-arg`** (`--mmproj`, `-md`, `--decensor`, `--control-vector`, `--chat-template-file`). Always use the first-class CLI flags / `runtime.*` fields above so the Config Inspector's on/off toggles and file pickers stay accurate.
+> - **Always rescan after placing files:** Run `./chassis library scan` (or `POST /api/v1/artifacts/scan`) after dropping any weight or companion file into a model folder so `artifacts_index.json` classifies companions properly and excludes them from base model listings.
+> - **On the Model Page:** All four per-family companion categories (**Image / Media**, **Drafters**, **Abliteration**, **Chat Templates**) appear under **Companion Files**, each with its own **+ Add** button.
 
 ### 4. Select a Hardware-Matched Engine
 
@@ -60,14 +61,18 @@ Inspect compatible engines and per-GPU rankings via `GET /api/v1/engines` + `POS
 * **Blackwell (`sm_120` / `sm_120a`):** `strata:basalt` (`.basalt` NVFP4, requires CUDA 13 cuBLAS) or `ninfer:official` (`.ninfer`), plus `vllm:baseline` (native FP8/NVFP4/MXFP4) and `llama.cpp:baseline`.
 * Confirm the selected engine passes its native `doctor` check (`POST /api/v1/engines/<engine_id>/doctor` or `chassis engine doctor <engine_id>`) before creating a Config.
 
-### 5. Create the Config (`RunConfig`) & Assign Tags
+### 5. Create the Config (`RunConfig`) & Ask User About Tags
 
 1. Run the Memory Budget Simulator (`POST /api/v1/memory/simulate`, passing `engine_component`) with your target `n_ctx`, `parallel`, `kv_quant`, `offload_strategy`, and GPU pool(s) to confirm fit within usable VRAM + host RAM.
-2. Create the Config (`POST /api/v1/configs` or `chassis config create <config_id> --artifact ... --tag ...`):
-   * Set **Context (`n_ctx`)**, **Reasoning** (`off` / `low` / `medium` / `high`), **Sampler** defaults, `strip_params`, `template`, and any `loras`.
-   * Add user-defined **`tags`** (e.g., `coding-candidate`, `dflash`) — organizational only, zero routing side effects.
-   * Star the config if it should appear in **Starred Launches** on Launchpad.
-3. Validate and apply to `llama-swap` (`POST /api/v1/router/apply`). Verify zero validation errors from `llama-swap -config llama-swap.pending.yaml -validate`.
+2. **Ask the user how they want to tag the model/config (never auto-tag):**
+   * Run `./chassis tag list --json` first to inspect all existing role tags, family tags, and custom tags.
+   * Present those existing tags to the user as concrete options (plus custom tag or no tags) and ask whether they want to tag:
+     * The **whole Model Family** (`./chassis tag add <tag> --family <family_id>` or `PUT /api/v1/families/<family_id>/tags` — automatically applies to all current and future configs in that family), or
+     * Just this **individual Config** (`--tag <tag>` on `config create`, or `./chassis tag add <tag> --config <config_id>`).
+3. Create the Config (`POST /api/v1/configs` or `./chassis config create <config_id> --artifact ...`):
+   * Set **Context (`n_ctx`)**, **Reasoning** (`off` / `low` / `medium` / `high`), **Sampler** settings, `strip_params`, and first-class companion flags (`--chat-template`, `--mmproj`, `--drafter`, `--abliteration`).
+   * Verify rendered engine flags before launching with `./chassis config show <config_id> --launch-spec`.
+4. Validate and apply to `llama-swap` (`POST /api/v1/router/apply`). Verify zero validation errors from `llama-swap -config llama-swap.pending.yaml -validate`.
 
 ### 6. Calibrate Memory & Run Output-Sanity Gate
 
@@ -88,7 +93,7 @@ If this Config should serve external API clients under a stable model-agnostic A
 
 1. Ensure the Role exists in flat `config/roles.yaml` (`chassis role create <role_id>`) and does not collide with an existing `config_id`.
 2. Pin `<role_id> -> <config_id>` (`chassis role set <role_id> <config_id>` or `PUT /api/v1/roles/{role_id}`); the router recompiles automatically. Deleting/disabling the Config unpins referencing Roles.
-3. Confirm with a quick smoke request against `:8080/v1/chat/completions` (or the Inspector's **Quick Test** tab).
+3. Confirm with a quick smoke request against `:8080/v1/chat/completions` (or Launchpad's **Quick Test** button).
 
 ---
 
@@ -99,9 +104,9 @@ When adding code-level support for a brand-new open-weights architecture (e.g., 
 1. **GGUF Architecture & Hybrid-Attention Metadata (`src/chassis/library/artifacts.py`):**
    * Confirm the exact `general.architecture` string from upstream `src/llama-arch.cpp` (e.g., `"nemochonk"`, `"muse-glimmer"`).
    * For **hybrid linear-attention** or **sliding-window attention (SWA)** models with >64 layers, verify `parse_gguf_header()` captures per-layer `attention.head_count_kv` arrays (cap is currently `256`) and emits `attention_layer_count`, `sliding_window`, and `effective_kv_ratio` (e.g., `0.25` for 3:1 SWA) into `artifact.metadata` so both `bench/estimator.py` and the Web UI compute accurate 128K–1M context VRAM estimates automatically.
-2. **Quantization & Companion Filename Patterns (`src/chassis/library/artifacts.py`):**
-   * Verify any new quant naming conventions (e.g., Unsloth `UD-*`, `*_XL`, `IQ4_NL`, `MXFP4`) and GGML tensor type IDs match `_GGML_TYPE_NAMES`, `_QUANT_FILENAME_RE`, and the shared `infer_family_name()` normalizer in `artifacts.py` so sibling quants auto-group into one `ModelFamily` and per-GPU compatibility rules evaluate accurately.
-   * Verify any new multimodal/speculative companion naming (e.g., `*perception*.gguf`, `*dflash*.gguf`, `*mtp*.gguf`) is included in `_find_all_companion_files()` and `_is_companion_gguf_filename()` so companions attach automatically instead of showing up as standalone base models.
+2. **Quantization & Companion Filename Patterns (`src/chassis/library/artifacts.py` & `src/chassis/library/inspectors.py`):**
+   * Verify any new quant naming conventions (e.g., Unsloth `UD-*`, `*_XL`, `IQ4_NL`, `MXFP4`) and GGML tensor type IDs match `_GGML_TYPE_NAMES`, `_QUANT_FILENAME_RE`, and the shared `infer_family_name()` normalizer in `artifacts.py` / `inspectors.py` so sibling quants auto-group into one `ModelFamily` and per-GPU compatibility rules evaluate accurately.
+   * Verify any new multimodal/speculative/abliteration companion naming (e.g., `*perception*.gguf`, `*dflash*.gguf`, `*mtp*.gguf`, `*decensor*.gguf`, `*abliterat*.gguf`, `*control-vector*.gguf`) is included in `_find_all_companion_files()` and `_is_companion_gguf_filename()` in `src/chassis/library/inspectors.py` so companions attach automatically instead of showing up as standalone base models.
 3. **Starter Models Catalog Hygiene (`src/chassis/library/starter_models.json`):**
    * Always provide a real `hf_repo` (entries with empty `hf_repo` are hidden from the `chassis init` wizard) and an explicit `estimated_kv_mib` for hybrid/SWA architectures whose KV footprint differs from dense-model heuristics. Engine compatibility is ranked dynamically from engine manifests rather than hardcoded per-fork lists.
 4. **Synthetic GGUF Contract Test (`tests/contract/test_adapter_llama_cpp.py`, `tests/unit/test_phase_b_artifacts.py`):**

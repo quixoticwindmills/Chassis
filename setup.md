@@ -36,8 +36,10 @@ exception:
    decision or state-changing step: `CHASSIS_HOME` path, gitignore handling,
    `setup.sh`/`setup.ps1`, `chassis init`, `chassis engine install` (including
    `llama-swap`), `HF_TOKEN` setup, `chassis library roots add` / `download`
-   (including exact repo, file, quant, and size), `chassis config create` (config ID,
-   `n_ctx`, `parallel`, GPU binding), `chassis role set`,
+   (including exact repo, file, quant, and size), companion files (`mmproj`,
+   `drafter`, `abliteration`, chat templates), `chassis config create` (config ID,
+   `n_ctx`, `parallel`, GPU binding), **tags** (never assume or auto-tag — list
+   existing tags via `chassis tag list --json` and ask the user), `chassis role set`,
    `chassis security configure`, `chassis power verify` remediation, and service
    start. Present concrete options with a recommended default and trade-offs.
 4. **Execute one atomic step at a time.** Never batch multiple phases or
@@ -269,22 +271,32 @@ chassis library download <repo> --file <glob> --chassis-home <path> --json
 Then run `chassis library scan --chassis-home <path> --json` if needed to obtain
 the new `artifact_id`.
 
-## 7. Phase 4 — Initial Config & API Role Design
+## 7. Phase 4 — Initial Config, Companion Files, Tags & API Role Design
 
-Propose hardware-tailored configs (one per model/engine/GPU binding, with user-defined `tags`) and
-API Roles (`chatting`, `coding`, …) in flat `config/roles.yaml`. On multi-GPU rigs, confirm which GPU(s) to
-bind (for example, preferring a headless GPU like `gpu1` over a display-attached
-`gpu0`) and pass `--gpu` (repeatable; accepts pool name `gpu1`, PCI Bus ID
-`0000:0a:00.0`, or GPU UUID):
+Before tagging any model family or config, **inspect existing tags first and ask the user** — never assume or auto-tag:
+
+```sh
+chassis tag list --chassis-home <path> --json
+```
+
+Present the existing tags (role tags + custom tags) as options and ask whether the user wants to tag the entire **Model Family** (applied to all current and future configs for that family) or only the individual config (or leave untagged).
+
+Propose hardware-tailored configs (one per model/engine/GPU binding) and API Roles (`chatting`, `coding`, …) in flat `config/roles.yaml`. On multi-GPU rigs, confirm which GPU(s) to bind (for example, preferring a headless GPU like `gpu1` over a display-attached `gpu0`) and pass `--gpu` (repeatable; accepts pool name `gpu1`, PCI Bus ID `0000:0a:00.0`, or GPU UUID).
+
+For **companion files**, place `mmproj`, `drafter`/`dflash`, and `abliteration`/`decensor` GGUFs alongside the model weights (then run `chassis library scan`), import `.jinja` chat templates with `chassis template import <src> --family-id <family_id>`, and always wire companions via first-class CLI flags (`--mmproj`, `--drafter`, `--abliteration`, `--chat-template`) rather than raw `--extra-arg`:
 
 ```sh
 # Single-GPU default (binds first GPU)
 chassis config create <config_id> --artifact <artifact_id> --engine llama.cpp:baseline --n-ctx 8192 --parallel 1 --validate --chassis-home <path> --json
 
-# Explicit GPU placement, KV cache quant, DFlash/speculative drafter, and engine overrides
-chassis config create <config_id> --artifact <artifact_id> --engine llama.cpp:llamAmpere --gpu gpu1 --n-ctx 131072 --parallel 1 --kv-quant sjkvarn4 --drafter /path/to/dflash.gguf --engine-override spec_type=draft-dflash --validate --chassis-home <path> --json
+# Explicit GPU placement, KV cache quant, DFlash drafter, abliteration, chat template, and engine overrides
+chassis config create <config_id> --artifact <artifact_id> --engine llama.cpp:llamAmpere --gpu gpu1 --n-ctx 131072 --parallel 1 --kv-quant sjkvarn4 --drafter /path/to/dflash.gguf --engine-override spec_type=draft-dflash --abliteration /path/to/decensor.gguf --chat-template <template_id> --validate --chassis-home <path> --json
 
-# Update runtime settings (n_ctx, kv_quant, drafter, overrides, tags) on an existing config without hand-editing YAML
+# Apply user-confirmed tags to a Model Family (syncs to existing & future configs) or a single Config
+chassis tag add coding --family <family_id> --chassis-home <path> --json
+chassis tag add coding --config <config_id> --chassis-home <path> --json
+
+# Update runtime settings (n_ctx, kv_quant, drafter, abliteration, chat-template, overrides) without hand-editing YAML
 chassis config configure <config_id> --kv-quant q8_0:q4_0 --drafter /path/to/dflash.gguf --engine-override spec_type=draft-dflash --validate --chassis-home <path> --json
 
 # Update GPU placement on an existing config without hand-editing YAML

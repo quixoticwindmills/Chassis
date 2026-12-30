@@ -43,6 +43,7 @@ def config_create(
     kv_v: Annotated[str | None, typer.Option("--kv-v", help="KV cache quant for V (overrides --kv-quant).")] = None,
     drafter: Annotated[Path | None, typer.Option("--drafter", help="Path to a speculative/DFlash draft model GGUF; enables drafter automatically.")] = None,
     mmproj: Annotated[Path | None, typer.Option("--mmproj", help="Path to a vision/multimodal projector file.")] = None,
+    chat_template: Annotated[str | None, typer.Option("--chat-template", help="Registered chat template ID to attach to this config.")] = None,
     abliteration: Annotated[str | None, typer.Option("--abliteration", help="Path to an abliteration/decensor/control-vector GGUF, or 'auto' for llamAmpere --decensor auto.")] = None,
     abliteration_mode: Annotated[str, typer.Option("--abliteration-mode", help="Abliteration mode: auto, decensor, or control_vector.")] = "auto",
     abliteration_scale: Annotated[float | None, typer.Option("--abliteration-scale", help="Optional abliteration strength/scale (-5.0 to 5.0).")] = None,
@@ -112,6 +113,7 @@ def config_create(
         "tags": merged_tags, "expose_in_api": expose_in_api, "power_profile": power_profile,
         "placement": ConfigPlacement(**placement_kwargs),
         "runtime": ConfigRuntime(n_ctx=n_ctx, parallel=parallel, kv_quant=_KV(k=k_val, v=v_val),
+            chat_template_id=chat_template,
             enable_drafter=bool(drafter_str), drafter_path=drafter_str, mmproj_path=mmproj_str,
             enable_abliteration=bool(abliteration_str), abliteration_path=abliteration_str,
             abliteration_mode=abliteration_mode, abliteration_scale=abliteration_scale,
@@ -147,6 +149,8 @@ def config_configure(
     drafter: Annotated[Path | None, typer.Option("--drafter")] = None,
     no_drafter: Annotated[bool, typer.Option("--no-drafter", help="Disable and clear drafter_path on this config.")] = False,
     mmproj: Annotated[Path | None, typer.Option("--mmproj")] = None,
+    chat_template: Annotated[str | None, typer.Option("--chat-template", help="Registered chat template ID to attach to this config.")] = None,
+    no_chat_template: Annotated[bool, typer.Option("--no-chat-template", help="Clear chat_template_id on this config (revert to model native).")] = False,
     abliteration: Annotated[str | None, typer.Option("--abliteration", help="Path to an abliteration/decensor/control-vector GGUF, or 'auto'.")] = None,
     no_abliteration: Annotated[bool, typer.Option("--no-abliteration", help="Disable and clear abliteration settings on this config.")] = False,
     abliteration_mode: Annotated[str | None, typer.Option("--abliteration-mode", help="Abliteration mode: auto, decensor, or control_vector.")] = None,
@@ -211,6 +215,12 @@ def config_configure(
             cfg.runtime.enable_drafter = True
         if mmproj is not None:
             cfg.runtime.mmproj_path = _resolve_companion_path(mmproj, flag_name='--mmproj')
+        if chat_template is not None and no_chat_template:
+            raise ValueError("Cannot pass both --chat-template and --no-chat-template")
+        if no_chat_template:
+            cfg.runtime.chat_template_id = None
+        elif chat_template is not None:
+            cfg.runtime.chat_template_id = chat_template.strip() or None
         if abliteration is not None and no_abliteration:
             raise ValueError("Cannot pass both --abliteration and --no-abliteration")
         if no_abliteration:

@@ -339,3 +339,32 @@ def test_family_default_tags_sync_and_seed(tmp_path: Path) -> None:
         assert set(res2.json()["updated_config_ids"]) == {"cfg-a", "cfg-b"}
         assert client.get("/api/v1/configs/cfg-a").json()["tags"] == ["custom", "coding"]
         assert client.get("/api/v1/configs/cfg-b").json()["tags"] == ["coding"]
+
+    # CLI: chassis tag list / add / remove / set across configs and families
+    runner = _CliRunner()
+    r_list = runner.invoke(_cli_app, ["tag", "list", "--json", "--chassis-home", str(ws.root)])
+    assert r_list.exit_code == 0, r_list.output
+    import json as _json
+    tags_payload = _json.loads(r_list.output)
+    tag_names = {item["tag"] for item in tags_payload["tags"]}
+    assert {"coding", "chatting", "custom"}.issubset(tag_names)
+
+    r_add = runner.invoke(
+        _cli_app, ["tag", "add", "reasoning", "--family", "fam-alpha", "--json", "--chassis-home", str(ws.root)]
+    )
+    assert r_add.exit_code == 0, r_add.output
+    assert "reasoning" in store.load_config("cfg-a").tags
+    assert "reasoning" in store.load_config("cfg-b").tags
+
+    r_rem = runner.invoke(
+        _cli_app, ["tag", "remove", "reasoning", "--family", "fam-alpha", "--json", "--chassis-home", str(ws.root)]
+    )
+    assert r_rem.exit_code == 0, r_rem.output
+    assert "reasoning" not in store.load_config("cfg-a").tags
+    assert "reasoning" not in store.load_config("cfg-b").tags
+
+    r_set = runner.invoke(
+        _cli_app, ["tag", "set", "fast", "--config", "cfg-b", "--json", "--chassis-home", str(ws.root)]
+    )
+    assert r_set.exit_code == 0, r_set.output
+    assert store.load_config("cfg-b").tags == ["fast"]

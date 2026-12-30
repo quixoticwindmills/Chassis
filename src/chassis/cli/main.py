@@ -31,6 +31,7 @@ from chassis.cli.commands.system import (
     secrets_app,
     security_app,
 )
+from chassis.cli.commands.tags import tag_app
 from chassis.cli.common import _try_daemon_request  # noqa: F401  # re-exported for monkeypatching
 from chassis.cli.worker_cmds import register_worker_commands
 from chassis.daemon.app import create_app  # noqa: F401  # re-exported for monkeypatching
@@ -65,6 +66,7 @@ app.add_typer(router_app, name="router")
 app.add_typer(template_app, name="template")
 app.add_typer(lora_app, name="lora")
 app.add_typer(role_app, name="role")
+app.add_typer(tag_app, name="tag")
 app.add_typer(bench_app, name="bench")
 app.add_typer(power_app, name="power")
 app.add_typer(update_app, name="update")

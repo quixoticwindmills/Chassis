@@ -36,11 +36,14 @@ Hardware-adaptive local LLM serving and optimization control plane. Always use `
 ./chassis library scan                              # Re-index model roots
 ./chassis library list [--json]                     # List artifact_id, format, quant, size, path
 
-# Configs & API Roles (3-tier: Models -> Configs with user-defined tags -> API Roles)
+# Configs, Tags & API Roles (3-tier: Models -> Configs with user-defined tags -> API Roles)
 ./chassis config list [--tag <tag>]                 # List configs (CONFIG_ID, ENGINE, QUANT, GPUS, CTX, TAGS, ROLES, STATUS)
 ./chassis config show <config_id> [--launch-spec]   # Inspect YAML or rendered argv + env
-./chassis config create / configure / placement     # Create or update configs (--tag, --expose-in-api, --power-profile)
+./chassis config create / configure / placement     # Create or update configs (--tag, --chat-template, --mmproj, --drafter, --abliteration, --expose-in-api, --power-profile)
 ./chassis config enable / disable / delete <id>     # Delete/disable unpins referencing API Roles
+./chassis tag list [--json]                         # List all existing tags across Roles, Families, and Configs
+./chassis tag add / remove / set <tag> --family <id> | --config <id>  # Manage family-wide (synced) or per-config tags
+./chassis template import <src> --family-id <id>    # Import & validate a .jinja chat template scoped to a model family
 ./chassis role list                                 # ROLE_ID, LABEL, CONFIG_ID, ENGINE, STATUS
 ./chassis role create <id> [--config <id>]          # Create an API Role, optionally pinned
 ./chassis role set <role_id> <config_id>            # Pin (validates config exists & enabled)
@@ -60,16 +63,21 @@ Hardware-adaptive local LLM serving and optimization control plane. Always use `
   2. If `src/chassis/engines/manifest.py` changed, regenerate the schema: `./chassis engine schema --out docs/engine_manifest.schema.json`.
   3. Add the engine ID to `ALL_COMPONENT_IDS` in `tests/contract/test_all_adapters.py`.
   4. Verify with `chassis engine validate`, `install`, `doctor`, and `.venv/bin/pytest tests/unit/test_declarative_engines.py tests/contract/test_all_adapters.py`.
-- **Add a model quant or drafter** (see [docs/ADD_MODEL_GUIDE.md](docs/ADD_MODEL_GUIDE.md)):
-  - Download via `./chassis library download` (or `huggingface_hub` with `hf_xet` in `.venv`, never raw `curl` for multi-GB HuggingFace files).
-  - Run `./chassis library scan && ./chassis library list` to get the `artifact_id`.
-  - Verify rendered flags before launching with `./chassis config show <config_id> --launch-spec`.
+- **Add a model quant or companion** (see [docs/ADD_MODEL_GUIDE.md](docs/ADD_MODEL_GUIDE.md)):
+  - Download weights via `./chassis library download` (or `huggingface_hub` with `hf_xet` in `.venv`, never raw `curl` for multi-GB HuggingFace files).
+  - **Companion file placement**:
+    - `mmproj` / `vision` / `audio` / `media`, `drafter` (`*dflash*`, `*draft*`, `*mtp*`), and `abliteration` (`*decensor*`, `*abliterat*`, `*control-vector*`, `*cvec*`) GGUFs go in the **same folder as the model weights** (or a sibling quant subdir under `$CHASSIS_HOME/data/models/<family>/<format>/`), then run `./chassis library scan` so they are indexed as companions (not base models). Never copy/move files inside user external roots — attach them via `POST /api/v1/families/<family_id>/companions`.
+    - Chat templates (`.jinja`) go into `$CHASSIS_HOME/data/templates/` via `./chassis template import <path_or_hf_repo> --family-id <family_id>` (never drop raw `.jinja` files into `data/models/`).
+    - LoRAs go into `$CHASSIS_HOME/data/loras/` via `./chassis lora import <path>`.
+  - **Configure companions with first-class fields** (`--mmproj`, `--drafter` + `--engine-override spec_type=...`, `--abliteration <path|auto>` + `--abliteration-mode` + `--abliteration-scale`, `--chat-template <id>`). Never pass raw `--mmproj`, `-md`, `--decensor`, `--control-vector`, or `--chat-template-file` in `--extra-arg`.
+  - Run `./chassis library scan && ./chassis library list` to get the `artifact_id`, and verify rendered flags before launching with `./chassis config show <config_id> --launch-spec`.
 - **Benchmark two configs**:
   - Run `./chassis bench run --config <config_id> --profile quick` on each config, then `./chassis bench compare <run_a> <run_b>`.
   - Always check both `status` and `SANITY` (`sanity_passed`) — a trial can complete speed measurements while failing the output-sanity gate.
 
 ## Invariants & Gotchas
 
+- **Never assume or auto-tag a model or config**: Before setting tags on any new Model Family or Config, run `./chassis tag list` (or `./chassis tag list --json`), present all existing tags as concrete options (plus custom tag or none), and ask the user how they want to tag it — and whether to apply tags to the whole **Model Family** (`./chassis tag add <tag> --family <family_id>`) or only to the individual config (`./chassis tag add <tag> --config <config_id>`).
 - **No `LD_LIBRARY_PATH` in `extra_env`**: `src/chassis/worker/supervisor.py` forbids `LD_LIBRARY_PATH`. Staged Linux binaries must resolve colocated libraries and any local CUDA toolkit (`~/cuda*/lib64`, `/usr/local/cuda/lib64`) via ELF `$ORIGIN` / `RUNPATH` (`provisioner.py` handles this automatically when `patchelf` is on PATH).
 - **Env precedence**: Static `launch.env` provides defaults; config `engine_config_overrides` (`override_map`) take precedence over `launch.env`.
 - **Schema lockstep**: `tests/contract/test_all_adapters.py` asserts `docs/engine_manifest.schema.json` matches `export_engine_manifest_json_schema()`.
