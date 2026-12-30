@@ -562,6 +562,7 @@ export function ModelsPage({
   if (activeFamily && activeVariant) {
     return (
       <VariantDetailView
+        key={activeVariant.artifact_id}
         family={activeFamily}
         variant={activeVariant}
         configs={configs}
@@ -589,6 +590,7 @@ export function ModelsPage({
   if (activeFamily) {
     return (
       <FamilyDetailView
+        key={activeFamily.family_id}
         family={activeFamily}
         configs={configs}
         engines={engines}

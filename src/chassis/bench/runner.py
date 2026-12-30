@@ -16,6 +16,7 @@ import httpx
 
 from chassis.bench.corpus import build_corpus_prompt, make_cold_prompt
 from chassis.bench.plan import (
+    PROFILES_DIR,
     BenchProfile,
     _apply_trial_flags,
     _expand_tuning_knob_kv_quants,
@@ -70,6 +71,7 @@ __all__ = [
     "BenchmarkRunner",
     "BenchProfile",
     "NvmlSession",
+    "PROFILES_DIR",
     "load_bench_profile",
     "measure_sse_completion",
     "_ActiveTrialSampler",

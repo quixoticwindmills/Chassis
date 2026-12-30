@@ -358,6 +358,7 @@ export function EnginesPage({
   if (selectedEngineId) {
     return (
       <EngineDetailView
+        key={selectedEngineId}
         selectedEngineId={selectedEngineId}
         engineList={engineList}
         families={families}

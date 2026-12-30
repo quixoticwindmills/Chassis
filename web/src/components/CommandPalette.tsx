@@ -50,6 +50,11 @@ export function CommandPalette({
     setActiveIndex(0);
   }, [query]);
 
+  useEffect(() => {
+    if (!open) return;
+    itemRefs.current[activeIndex]?.scrollIntoView({ block: "nearest" });
+  }, [open, activeIndex]);
+
   if (!open) return null;
 
   const items: CommandItem[] = [
@@ -111,10 +116,6 @@ export function CommandPalette({
       onClose();
     }
   };
-
-  useEffect(() => {
-    itemRefs.current[activeIndex]?.scrollIntoView({ block: "nearest" });
-  }, [activeIndex]);
 
   return (
     <div

@@ -319,7 +319,7 @@ const isBenchDropActive = benchDropRoleId === role.id && canDropOnBench;
     >
       {/* Left Header Cell */}
       <div
-        className="h-11 px-4 rounded-t-[7px] lg:rounded-tr-none flex items-center justify-between gap-2 min-w-0"
+        className="min-h-11 py-1.5 px-4 rounded-t-[7px] lg:rounded-tr-none flex items-center justify-between gap-2 min-w-0"
         style={{
           backgroundColor: `color-mix(in srgb, ${roleCol} 8%, transparent)`,
         }}
@@ -376,9 +376,9 @@ const isBenchDropActive = benchDropRoleId === role.id && canDropOnBench;
         </div>
       </div>
 
-      {/* Right Header Cell — exact same single-line height with Sort, Filters popover, Search & Add */}
+      {/* Right Header Cell — aligned header bar that wraps cleanly at narrower widths */}
       <div
-        className="h-11 px-3.5 lg:rounded-tr-[7px] border-t lg:border-t-0 lg:border-l ch-divider flex items-center justify-between gap-2 min-w-0"
+        className="min-h-11 py-1.5 px-3.5 lg:rounded-tr-[7px] border-t lg:border-t-0 lg:border-l ch-divider flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 min-w-0"
         style={{
           backgroundColor:
             "color-mix(in srgb, var(--ch-surface) 65%, var(--ch-card))",
@@ -393,7 +393,7 @@ const isBenchDropActive = benchDropRoleId === role.id && canDropOnBench;
           </span>
         </div>
 
-        <div className="flex items-center gap-1.5 min-w-0" data-no-drag>
+        <div className="flex flex-wrap items-center justify-end gap-1.5 min-w-0" data-no-drag>
           {/* Compact Sort */}
           <div className="flex items-center gap-0.5 shrink-0">
             <select
@@ -584,7 +584,7 @@ const isBenchDropActive = benchDropRoleId === role.id && canDropOnBench;
           </div>
 
           {/* Compact Search */}
-          <label className="hidden sm:flex items-center gap-1 w-28 xl:w-36 rounded-md border px-2 ch-btn min-w-0">
+          <label className="hidden sm:flex items-center gap-1 w-24 sm:w-28 2xl:w-36 rounded-md border px-2 ch-btn min-w-0">
             <Search className="w-3 h-3 text-[var(--ch-muted)] shrink-0" />
             <input
               value={bf.search}
