@@ -9,21 +9,37 @@ import socket
 import statistics
 import time
 import uuid
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import httpx
-import psutil
-import yaml
 
 from chassis.bench.corpus import build_corpus_prompt, make_cold_prompt
+from chassis.bench.plan import (
+    BenchProfile,
+    _apply_trial_flags,
+    _expand_tuning_knob_kv_quants,
+    _expand_tuning_knob_variants,
+    _is_incompatible_flash_attn_kv,
+    _knob_value_allowed_for_hw,
+    _knob_value_to_flags,
+    _merge_flag_dicts,
+    load_bench_profile,
+)
 from chassis.bench.probes import (
     ProbeStepMeasurement,
     plan_mode_a_trials,
     plan_mode_b_trials,
     run_max_context_probe,
     write_calibrated_capacities_to_config,
+)
+from chassis.bench.sampler import (
+    _ActiveTrialSampler,
+    _collect_pid_tree,
+    _map_gpu_peaks_to_pools,
+    _measure_process_rss_mib,
+    _single_proc_anon_rss_bytes,
+    _snapshot_gpu_metrics,
 )
 from chassis.bench.sanity import run_sanity_gate
 from chassis.bench.sse_metrics import measure_sse_completion
@@ -35,17 +51,14 @@ from chassis.core.models import (
     RunConfig,
     utc_now_iso,
 )
-from chassis.core.paths import safe_resolve_under, validate_safe_segment
 from chassis.core.recovery import RecoveryJournalManager
 from chassis.core.workspace import Workspace
 from chassis.db.engine import Database
 from chassis.db.repos.audit_repo import AuditRepository
 from chassis.db.repos.benchmark_repo import BenchmarkRepository
 from chassis.engines.base import EngineAdapter
-from chassis.engines.declarative import eval_native_template
 from chassis.hardware.nvml import NvmlSession
 from chassis.hardware.power import PowerController
-from chassis.hardware.probe import MIB, _safe_nvml_call
 from chassis.router.client import RouterClient
 from chassis.worker.supervisor import (
     WorkerSpecFile,
@@ -53,52 +66,26 @@ from chassis.worker.supervisor import (
     spawn_ephemeral_worker,
 )
 
-PROFILES_DIR = Path(__file__).parent / "profiles"
-
-
-@dataclass
-class BenchProfile:
-    name: str
-    description: str = ""
-    warmup_tokens: int = 128
-    gen_tokens: int = 96
-    passes: int = 1
-    concurrencies: list[int] = field(default_factory=lambda: [1])
-    fill_ratios: list[float] = field(default_factory=lambda: [0.10, 0.50])
-    context_ladder: list[int] = field(default_factory=lambda: [8192, 16384, 32768, 65536])
-    measure_prefix_restore: bool = False
-    run_sanity_gate: bool = True
-    power_limits_w: list[int] = field(default_factory=list)
-
-
-def load_bench_profile(name: str, workspace: Workspace | None = None) -> BenchProfile:
-    """Load a benchmark profile from `CHASSIS_HOME/config/bench_profiles/` or bundled defaults."""
-    safe_name = validate_safe_segment(name, field_name="profile_name", allow_dot_inside=True)
-    candidates: list[Path] = []
-    if workspace is not None:
-        candidates.append(
-            safe_resolve_under(workspace.bench_profiles_dir, f"{safe_name}.yaml", allow_self=False)
-        )
-    candidates.append(safe_resolve_under(PROFILES_DIR, f"{safe_name}.yaml", allow_self=False))
-
-    for path in candidates:
-        if path.is_file():
-            data = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-            return BenchProfile(
-                name=str(data.get("name", name)),
-                description=str(data.get("description", "")),
-                warmup_tokens=int(data.get("warmup_tokens", 128)),
-                gen_tokens=int(data.get("gen_tokens", 96)),
-                passes=int(data.get("passes", 1)),
-                concurrencies=[int(c) for c in data.get("concurrencies", [1])],
-                fill_ratios=[float(r) for r in data.get("fill_ratios", [0.10, 0.50])],
-                context_ladder=[int(c) for c in data.get("context_ladder", [8192, 16384, 32768, 65536])],
-                measure_prefix_restore=bool(data.get("measure_prefix_restore", False)),
-                run_sanity_gate=bool(data.get("run_sanity_gate", True)),
-                power_limits_w=[int(w) for w in data.get("power_limits_w", [])],
-            )
-    raise FileNotFoundError(f"Benchmark profile {name!r} not found")
-
+__all__ = [
+    "BenchmarkRunner",
+    "BenchProfile",
+    "NvmlSession",
+    "load_bench_profile",
+    "measure_sse_completion",
+    "_ActiveTrialSampler",
+    "_apply_trial_flags",
+    "_collect_pid_tree",
+    "_expand_tuning_knob_kv_quants",
+    "_expand_tuning_knob_variants",
+    "_is_incompatible_flash_attn_kv",
+    "_knob_value_allowed_for_hw",
+    "_knob_value_to_flags",
+    "_map_gpu_peaks_to_pools",
+    "_measure_process_rss_mib",
+    "_merge_flag_dicts",
+    "_single_proc_anon_rss_bytes",
+    "_snapshot_gpu_metrics",
+]
 
 def _free_loopback_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -118,526 +105,6 @@ async def _wait_for_worker_ready(port: int, check_endpoint: str = "/health", tim
                 pass
             await asyncio.sleep(0.05)
     raise TimeoutError(f"Ephemeral benchmark worker on port {port} did not become ready in {timeout_s}s")
-
-
-def _collect_pid_tree(pid: int | None) -> set[int]:
-    """Return the worker PID plus all live descendant PIDs."""
-    if pid is None or pid <= 0:
-        return set()
-    pids = {int(pid)}
-    with contextlib.suppress(Exception):
-        proc = psutil.Process(int(pid))
-        for child in proc.children(recursive=True):
-            with contextlib.suppress(Exception):
-                pids.add(int(child.pid))
-    return pids
-
-
-def _snapshot_gpu_metrics(
-    nvml: Any | None,
-    hw: HardwareProfile,
-    target_uuids: set[str],
-    *,
-    worker_pids: set[int] | None = None,
-) -> dict[str, dict[str, Any]]:
-    """Read live per-GPU VRAM (preferring worker PID tree), temp, power, and throttle mask from NVML."""
-    result: dict[str, dict[str, Any]] = {}
-
-    def _fallback_zeros() -> dict[str, dict[str, Any]]:
-        out: dict[str, dict[str, Any]] = {}
-        for g in hw.gpus:
-            if not target_uuids or g.gpu_uuid in target_uuids:
-                out[g.gpu_uuid] = {
-                    "gpu_uuid": g.gpu_uuid,
-                    "pci_bus_id": g.pci_bus_id,
-                    "gpu_name": g.name,
-                    "vram_total_mib": g.vram_total_mib,
-                    "vram_used_mib": 0,
-                    "temp_c": None,
-                    "power_w": None,
-                    "power_limit_w": g.power_default_w,
-                    "throttle_mask": 0,
-                }
-        return out
-
-    try:
-        with NvmlSession(nvml) as active_nvml:
-            if active_nvml is None:
-                return _fallback_zeros()
-            temp_gpu = getattr(active_nvml, "NVML_TEMPERATURE_GPU", 0)
-            count = int(_safe_nvml_call(active_nvml.nvmlDeviceGetCount, default=0) or 0)
-            for idx in range(count):
-                h = active_nvml.nvmlDeviceGetHandleByIndex(idx)
-                raw_uuid = _safe_nvml_call(active_nvml.nvmlDeviceGetUUID, h, default=f"GPU-{idx}")
-                uuid_str = raw_uuid.decode() if isinstance(raw_uuid, bytes) else str(raw_uuid)
-                if target_uuids and uuid_str not in target_uuids:
-                    continue
-                gpu_info = hw.gpu_by_uuid(uuid_str)
-                mem = _safe_nvml_call(active_nvml.nvmlDeviceGetMemoryInfo, h)
-                vram_used_mib = int(mem.used // MIB) if mem else 0
-
-                # Prefer per-process VRAM for the ephemeral worker PID tree so desktop VRAM on display GPUs
-                # is not double-counted; fall back to device-level VRAM if the worker PID isn't reported.
-                if worker_pids and hasattr(active_nvml, "nvmlDeviceGetComputeRunningProcesses"):
-                    procs = _safe_nvml_call(active_nvml.nvmlDeviceGetComputeRunningProcesses, h)
-                    if procs:
-                        proc_bytes = 0
-                        matched = False
-                        for p in procs:
-                            p_pid = getattr(p, "pid", None)
-                            if p_pid is not None and int(p_pid) in worker_pids:
-                                used_mem = getattr(p, "usedGpuMemory", None)
-                                if isinstance(used_mem, int) and used_mem >= 0:
-                                    proc_bytes += used_mem
-                                    matched = True
-                        if matched:
-                            vram_used_mib = int(proc_bytes // MIB)
-
-                temp_c = _safe_nvml_call(active_nvml.nvmlDeviceGetTemperature, h, temp_gpu)
-                pwr_mw = _safe_nvml_call(active_nvml.nvmlDeviceGetPowerUsage, h)
-                plim_mw = _safe_nvml_call(active_nvml.nvmlDeviceGetEnforcedPowerLimit, h)
-                throttle = _safe_nvml_call(active_nvml.nvmlDeviceGetCurrentClocksThrottleReasons, h, default=0)
-                result[uuid_str] = {
-                    "gpu_uuid": uuid_str,
-                    "pci_bus_id": gpu_info.pci_bus_id if gpu_info else f"0000:{idx:02x}:00.0",
-                    "gpu_name": gpu_info.name if gpu_info else f"GPU {idx}",
-                    "vram_total_mib": int(mem.total // MIB) if mem else (gpu_info.vram_total_mib if gpu_info else 0),
-                    "vram_used_mib": vram_used_mib,
-                    "temp_c": int(temp_c) if temp_c is not None else None,
-                    "power_w": round(float(pwr_mw) / 1000.0, 2) if pwr_mw is not None else None,
-                    "power_limit_w": round(float(plim_mw) / 1000.0, 2) if plim_mw is not None else None,
-                    "throttle_mask": int(throttle or 0),
-                }
-    except Exception:
-        return _fallback_zeros()
-    return result or _fallback_zeros()
-
-
-def _single_proc_anon_rss_bytes(proc: psutil.Process) -> int:
-    """Measure anonymous RSS bytes (excluding mmap'd model weights) for a single process."""
-    status_path = Path(f"/proc/{proc.pid}/status")
-    if status_path.is_file():
-        with contextlib.suppress(Exception):
-            for line in status_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-                if line.startswith("RssAnon:"):
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        return int(parts[1]) * 1024
-    with contextlib.suppress(Exception):
-        full = proc.memory_full_info()
-        uss = getattr(full, "uss", None)
-        if isinstance(uss, int) and uss >= 0:
-            return uss
-    with contextlib.suppress(Exception):
-        return int(proc.memory_info().rss)
-    return 0
-
-
-def _measure_process_rss_mib(pid: int | None) -> int:
-    if pid is None or pid <= 0:
-        return 0
-    try:
-        proc = psutil.Process(pid)
-        total = _single_proc_anon_rss_bytes(proc)
-        for child in proc.children(recursive=True):
-            with contextlib.suppress(Exception):
-                total += _single_proc_anon_rss_bytes(child)
-        return int(total // MIB)
-    except Exception:
-        return 0
-
-
-class _ActiveTrialSampler:
-    """Async 150ms background sampler capturing live NVML VRAM/power/temp/throttle & anonymous RSS."""
-
-    def __init__(
-        self,
-        *,
-        nvml: Any | None,
-        hw: HardwareProfile,
-        target_uuids: set[str],
-        worker_pid: int | None,
-        interval_s: float = 0.15,
-        initial_gpu: dict[str, dict[str, Any]] | None = None,
-        initial_rss_mib: int = 0,
-    ) -> None:
-        self.nvml = nvml
-        self.hw = hw
-        self.target_uuids = target_uuids
-        self.worker_pid = worker_pid
-        self.interval_s = interval_s
-        self.peak_rss_mib = int(initial_rss_mib)
-        self.peak_gpu: dict[str, dict[str, Any]] = (
-            {u: dict(m) for u, m in initial_gpu.items()} if initial_gpu else {}
-        )
-        self.start_temp_c: dict[str, int | None] = {
-            u: m.get("temp_c") for u, m in self.peak_gpu.items()
-        }
-        self._power_samples: dict[str, list[float]] = {}
-        self._stop = asyncio.Event()
-        self._task: asyncio.Task[None] | None = None
-
-    def _merge_sample(self, snap: dict[str, dict[str, Any]], rss_mib: int) -> None:
-        self.peak_rss_mib = max(self.peak_rss_mib, rss_mib)
-        for u, cur in snap.items():
-            if u not in self.start_temp_c and cur.get("temp_c") is not None:
-                self.start_temp_c[u] = cur["temp_c"]
-            if cur.get("power_w") is not None:
-                self._power_samples.setdefault(u, []).append(float(cur["power_w"]))
-            if u not in self.peak_gpu:
-                self.peak_gpu[u] = dict(cur)
-            else:
-                self.peak_gpu[u]["vram_used_mib"] = max(
-                    int(self.peak_gpu[u].get("vram_used_mib") or 0),
-                    int(cur.get("vram_used_mib") or 0),
-                )
-                if cur.get("temp_c") is not None:
-                    prev_t = self.peak_gpu[u].get("temp_c")
-                    self.peak_gpu[u]["temp_c"] = (
-                        cur["temp_c"] if prev_t is None else max(prev_t, cur["temp_c"])
-                    )
-                if cur.get("power_w") is not None:
-                    prev_p = self.peak_gpu[u].get("power_w")
-                    self.peak_gpu[u]["power_w"] = (
-                        cur["power_w"] if prev_p is None else max(prev_p, cur["power_w"])
-                    )
-                self.peak_gpu[u]["throttle_mask"] = int(
-                    self.peak_gpu[u].get("throttle_mask") or 0
-                ) | int(cur.get("throttle_mask") or 0)
-
-    def _poll_blocking(self) -> tuple[dict[str, dict[str, Any]], int]:
-        pids = _collect_pid_tree(self.worker_pid)
-        snap = _snapshot_gpu_metrics(self.nvml, self.hw, self.target_uuids, worker_pids=pids)
-        rss = _measure_process_rss_mib(self.worker_pid)
-        return snap, rss
-
-    async def sample_once(self) -> None:
-        snap, rss = await asyncio.to_thread(self._poll_blocking)
-        self._merge_sample(snap, rss)
-
-    async def _run(self) -> None:
-        while not self._stop.is_set():
-            with contextlib.suppress(Exception):
-                await self.sample_once()
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._stop.wait(), timeout=self.interval_s)
-
-    def start(self) -> None:
-        if self._task is None:
-            self._task = asyncio.create_task(self._run())
-
-    async def stop(self) -> None:
-        self._stop.set()
-        if self._task is not None:
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await asyncio.wait_for(self._task, timeout=2.0)
-            self._task = None
-
-    def avg_power_w(self, gpu_uuid: str) -> float | None:
-        samples = self._power_samples.get(gpu_uuid)
-        if samples:
-            return round(statistics.fmean(samples), 2)
-        val = self.peak_gpu.get(gpu_uuid, {}).get("power_w")
-        return float(val) if val is not None else None
-
-    def total_active_power_w(self) -> float:
-        total = 0.0
-        for u in self.peak_gpu:
-            avg_p = self.avg_power_w(u)
-            if avg_p is not None:
-                total += avg_p
-        return total
-
-    def gpu_metric_rows(self) -> list[dict[str, Any]]:
-        return [
-            {
-                "gpu_uuid": u,
-                "pci_bus_id": m["pci_bus_id"],
-                "gpu_name": m["gpu_name"],
-                "vram_total_mib": m["vram_total_mib"],
-                "peak_vram_mib": m["vram_used_mib"],
-                "start_temp_c": self.start_temp_c.get(u),
-                "peak_temp_c": m["temp_c"],
-                "avg_power_w": self.avg_power_w(u),
-                "power_limit_w": m["power_limit_w"],
-                "throttle_mask": m["throttle_mask"],
-            }
-            for u, m in self.peak_gpu.items()
-        ]
-
-
-def _apply_trial_flags(trial_config: RunConfig, raw_flags: Any) -> None:
-    """Apply CLI args, engine_config_overrides, and env overrides from a trial's flags dict."""
-    flags: dict[str, Any]
-    if isinstance(raw_flags, str):
-        try:
-            parsed = json.loads(raw_flags)
-            flags = parsed if isinstance(parsed, dict) else {}
-        except Exception:
-            flags = {}
-    elif isinstance(raw_flags, dict):
-        flags = raw_flags
-    else:
-        return
-
-    if not flags:
-        return
-
-    for key, value in flags.items():
-        if key in ("extra_args", "cli_args") and isinstance(value, list):
-            trial_config.runtime.extra_args.extend(str(v) for v in value)
-        elif key in ("overrides", "engine_config_overrides") and isinstance(value, dict):
-            trial_config.runtime.engine_config_overrides.update(value)
-        elif key in ("env", "extra_env") and isinstance(value, dict):
-            for ek, ev in value.items():
-                trial_config.runtime.extra_env[str(ek)] = str(ev)
-        elif key == "quality_shortcuts" and isinstance(value, list):
-            for sc in value:
-                if str(sc) not in trial_config.runtime.quality_shortcuts:
-                    trial_config.runtime.quality_shortcuts.append(str(sc))
-        elif key.startswith("-"):
-            if value is True:
-                trial_config.runtime.extra_args.append(key)
-            elif value is False or value is None:
-                continue
-            elif isinstance(value, list):
-                for item in value:
-                    trial_config.runtime.extra_args.extend([key, str(item)])
-            else:
-                trial_config.runtime.extra_args.extend([key, str(value)])
-        else:
-            trial_config.runtime.engine_config_overrides[key] = value
-
-
-def _map_gpu_peaks_to_pools(
-    peak_gpu: dict[str, dict[str, Any]],
-    config: RunConfig,
-    hw: HardwareProfile,
-    *,
-    peak_rss_mib: int = 0,
-) -> dict[str, int]:
-    """Map NVML GPU-UUID peak VRAM measurements (and host RSS for offloaded configs) to pool names."""
-    uuid_to_pool: dict[str, str] = {g.gpu_uuid: g.pool for g in hw.gpus}
-    for binding in config.placement.gpus:
-        uuid_to_pool.setdefault(binding.gpu_uuid, binding.pool)
-
-    peaks_by_pool: dict[str, int] = {}
-    for gpu_uuid, metrics in peak_gpu.items():
-        pool = uuid_to_pool.get(gpu_uuid)
-        if pool:
-            used = int(metrics.get("vram_used_mib") or 0)
-            peaks_by_pool[pool] = max(peaks_by_pool.get(pool, 0), used)
-
-    if peak_rss_mib > 0 and config.placement.offload_strategy != "vram_only":
-        peaks_by_pool["ram"] = max(peaks_by_pool.get("ram", 0), int(peak_rss_mib))
-    return peaks_by_pool
-
-
-_KNOB_TIER_ORDER: dict[str, int] = {
-    "quick": 0,
-    "reasonable": 1,
-    "exhaustive": 2,
-}
-
-
-def _knob_value_to_flags(knob: Any, value: Any) -> dict[str, Any]:
-    """Convert a single manifest TuningKnobSpec + value into a trial flags dict."""
-    flags: dict[str, Any] = {}
-    applies_to = getattr(knob, "applies_to", None)
-    override_key = getattr(knob, "override_key", None)
-    env_key = getattr(knob, "env_key", None)
-    flag_list = list(getattr(knob, "flag", None) or [])
-    flag_true = list(getattr(knob, "flag_true", None) or [])
-    flag_false = list(getattr(knob, "flag_false", None) or [])
-    shortcut_when_not = list(getattr(knob, "quality_shortcut_when_not", None) or [])
-
-    if applies_to == "runtime.kv_quant":
-        flags["kv_quant"] = str(value)
-    elif override_key:
-        flags["overrides"] = {str(override_key): value}
-    elif env_key:
-        flags["env"] = {str(env_key): str(value)}
-    elif value is True and flag_true:
-        flags["extra_args"] = [str(eval_native_template(str(a), {"value": value})) for a in flag_true]
-    elif value is False and flag_false:
-        flags["extra_args"] = [str(eval_native_template(str(a), {"value": value})) for a in flag_false]
-    elif flag_list:
-        if isinstance(value, bool):
-            if value:
-                flags["extra_args"] = [
-                    str(eval_native_template(str(a), {"value": value})) for a in flag_list
-                ]
-        else:
-            has_placeholder = any("{{" in str(a) or "{%" in str(a) for a in flag_list)
-            args = [str(eval_native_template(str(a), {"value": value})) for a in flag_list]
-            if len(args) == 1 and not has_placeholder:
-                args.append(str(value))
-            flags["extra_args"] = args
-
-    if shortcut_when_not and value not in shortcut_when_not:
-        knob_name = str(getattr(knob, "name", "knob"))
-        tag = f"kv_quant:{value}" if applies_to == "runtime.kv_quant" else f"{knob_name}:{value}"
-        flags["quality_shortcuts"] = [tag]
-    return flags
-
-
-def _merge_flag_dicts(base: dict[str, Any], delta: dict[str, Any]) -> dict[str, Any]:
-    """Merge two trial flags dicts cleanly without mutating either input."""
-    merged: dict[str, Any] = {}
-    for key, val in base.items():
-        if isinstance(val, dict):
-            merged[key] = dict(val)
-        elif isinstance(val, list):
-            merged[key] = list(val)
-        else:
-            merged[key] = val
-    for key, val in delta.items():
-        if key in ("extra_args", "cli_args", "quality_shortcuts") and isinstance(val, list):
-            existing = list(merged.get(key) or [])
-            if key == "quality_shortcuts":
-                for item in val:
-                    if item not in existing:
-                        existing.append(item)
-            else:
-                existing.extend(val)
-            merged[key] = existing
-        elif key in ("overrides", "engine_config_overrides", "env", "extra_env") and isinstance(val, dict):
-            existing = dict(merged.get(key) or {})
-            existing.update(val)
-            merged[key] = existing
-        else:
-            merged[key] = val
-    return merged
-
-
-def _knob_value_allowed_for_hw(
-    knob: Any,
-    value: Any,
-    hw: HardwareProfile | None,
-    config: RunConfig | None,
-) -> bool:
-    min_sm_map = getattr(knob, "min_sm", None) or {}
-    req_sm = min_sm_map.get(str(value))
-    if req_sm is None or hw is None or not hw.gpus:
-        return True
-    target_uuids = {g.gpu_uuid for g in config.placement.gpus} if config and config.placement.gpus else set()
-    target_gpus = [g for g in hw.gpus if not target_uuids or g.gpu_uuid in target_uuids]
-    if not target_gpus:
-        return True
-    return all((g.sm_major, g.sm_minor) >= tuple(req_sm) for g in target_gpus)
-
-
-def _expand_tuning_knob_kv_quants(
-    adapter: EngineAdapter | None,
-    profile_name: str,
-    *,
-    hw: HardwareProfile | None = None,
-    config: RunConfig | None = None,
-) -> list[KvQuant] | None:
-    """Return KV quant candidates from any eligible `applies_to: runtime.kv_quant` knob."""
-    manifest = getattr(adapter, "manifest", None) if adapter is not None else None
-    knobs = list(getattr(manifest, "tuning_knobs", None) or [])
-    if not knobs:
-        return None
-    max_tier = _KNOB_TIER_ORDER.get(profile_name.strip().lower(), 1)
-    for knob in knobs:
-        if getattr(knob, "applies_to", None) != "runtime.kv_quant":
-            continue
-        knob_tier = _KNOB_TIER_ORDER.get(str(getattr(knob, "tier", "reasonable")), 1)
-        if knob_tier > max_tier:
-            continue
-        raw_values = list(getattr(knob, "values", None) or [])
-        eligible = [v for v in raw_values if _knob_value_allowed_for_hw(knob, v, hw, config)]
-        if eligible:
-            return [KvQuant(k=str(v), v=str(v)) for v in eligible]
-    return None
-
-
-def _expand_tuning_knob_variants(
-    adapter: EngineAdapter | None,
-    profile_name: str,
-    *,
-    hw: HardwareProfile | None = None,
-    config: RunConfig | None = None,
-) -> list[dict[str, Any]]:
-    """Expand manifest.tuning_knobs into default + one-factor-at-a-time flag variants (no duplicate flags)."""
-    manifest = getattr(adapter, "manifest", None) if adapter is not None else None
-    knobs = list(getattr(manifest, "tuning_knobs", None) or [])
-    if not knobs:
-        return [{}]
-
-    max_tier = _KNOB_TIER_ORDER.get(profile_name.strip().lower(), 1)
-    flag_knobs: list[Any] = []
-    default_assignments: dict[str, Any] = {}
-    sweepable: list[tuple[Any, list[Any], Any]] = []
-
-    for knob in knobs:
-        applies_to = getattr(knob, "applies_to", None)
-        if applies_to == "runtime.kv_quant":
-            continue
-        knob_tier = _KNOB_TIER_ORDER.get(str(getattr(knob, "tier", "reasonable")), 1)
-        raw_values = list(getattr(knob, "values", None) or [])
-        eligible_values = [v for v in raw_values if _knob_value_allowed_for_hw(knob, v, hw, config)]
-
-        flag_knobs.append(knob)
-        default_val = getattr(knob, "default", None)
-        if default_val is not None and _knob_value_allowed_for_hw(knob, default_val, hw, config):
-            default_assignments[knob.name] = default_val
-        if knob_tier <= max_tier and len(eligible_values) > 1:
-            sweepable.append((knob, eligible_values, default_val))
-
-    def _materialize(assignments: dict[str, Any]) -> dict[str, Any]:
-        combined: dict[str, Any] = {}
-        for knob in flag_knobs:
-            if knob.name in assignments:
-                combined = _merge_flag_dicts(combined, _knob_value_to_flags(knob, assignments[knob.name]))
-        return combined
-
-    variants: list[dict[str, Any]] = [_materialize(default_assignments)]
-    seen_keys: set[str] = {json.dumps(variants[0], sort_keys=True)}
-    for knob, values, default_val in sweepable:
-        for val in values:
-            if val == default_val:
-                continue
-            cand = dict(default_assignments)
-            cand[knob.name] = val
-            mat = _materialize(cand)
-            sig = json.dumps(mat, sort_keys=True)
-            if sig not in seen_keys:
-                seen_keys.add(sig)
-                variants.append(mat)
-    return variants
-
-
-_UNQUANTIZED_KV_TYPES = frozenset({"f16", "bf16", "f32", "fp16", "fp32"})
-
-
-def _is_incompatible_flash_attn_kv(spec: dict[str, Any], engine_component: str) -> str | None:
-    """Return a skip reason when a llama.cpp trial disables flash_attn with quantized V cache."""
-    if not engine_component.startswith("llama.cpp"):
-        return None
-    kv_v = str(spec.get("kv_quant_v", "f16")).strip().lower()
-    if kv_v in _UNQUANTIZED_KV_TYPES:
-        return None
-    flags = spec.get("flags") or {}
-    extra_args = [str(a) for a in (flags.get("extra_args") or [])]
-    fa_off = False
-    for idx, arg in enumerate(extra_args):
-        low = arg.lower()
-        if low in {"--flash-attn=off", "--flash-attn=0", "--flash-attn=false", "-fa=off", "-fa=0"}:
-            fa_off = True
-            break
-        if (
-            low in {"--flash-attn", "-fa"}
-            and idx + 1 < len(extra_args)
-            and extra_args[idx + 1].strip().lower() in {"off", "0", "false"}
-        ):
-            fa_off = True
-            break
-    if fa_off:
-        return f"Skipped expected_unsupported_variant: quantized V cache ({kv_v}) requires --flash-attn on"
-    return None
-
 
 class BenchmarkRunner:
     """Executes pause-isolated ephemeral `_worker` benchmark sweeps checkpointed to SQLite."""
