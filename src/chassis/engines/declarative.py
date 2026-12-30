@@ -50,7 +50,7 @@ __all__ = [
     "validate_manifest_expressions",
 ]
 
-_FLAG_RE = re.compile(r"(?<!\w)(--[a-zA-Z0-9][a-zA-Z0-9_-]*|-[a-zA-Z0-9])(?=\s|,|$|=)")
+_FLAG_RE = re.compile(r"(?<!\w)(--[a-zA-Z0-9][a-zA-Z0-9_-]*|-[a-zA-Z][a-zA-Z0-9_-]{0,7})(?=\s|,|$|=)")
 
 
 def _extract_dotted_path(payload: dict[str, Any], dotted: str) -> Any:

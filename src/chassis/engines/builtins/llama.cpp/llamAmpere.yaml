@@ -65,6 +65,7 @@ launch:
     loop_effort_map: { flag: "--loop-effort-map" }
     cvec_mode: { flag: "--cvec-mode" }
     decensor_strength: { flag: "--decensor-strength" }
+    load_mode: { flag: "--load-mode" }
   p2p_disabled:
     args: ["--split-mode", "layer"]
     conflict_flags: ["--split-mode", "-sm"]
