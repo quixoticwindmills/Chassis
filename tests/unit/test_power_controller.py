@@ -28,7 +28,7 @@ from chassis.hardware.power import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-HELPER_SCRIPT = REPO_ROOT / "scripts" / "linux" / "chassis-priv-helper"
+HELPER_SCRIPT = REPO_ROOT / "src" / "chassis" / "hardware" / "scripts" / "chassis-priv-helper"
 
 
 def _load_helper_module() -> types.ModuleType:

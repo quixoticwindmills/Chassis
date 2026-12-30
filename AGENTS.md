@@ -20,7 +20,7 @@ Hardware-adaptive local LLM serving and optimization control plane. Always use `
 
 ```bash
 ./chassis info                                      # Paths, versions, environment
-./chassis doctor                                    # Host & installation checks
+./chassis doctor env                                # Host & installation checks
 
 # Engines
 ./chassis engine list                               # All resolved engines + HW match

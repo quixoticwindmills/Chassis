@@ -29,7 +29,7 @@ from chassis.core.models import (
 )
 from chassis.hardware.power import PowerControlError, validate_power_targets
 
-HELPER_SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "linux" / "chassis-priv-helper"
+HELPER_SCRIPT = Path(__file__).resolve().parents[2] / "src" / "chassis" / "hardware" / "scripts" / "chassis-priv-helper"
 
 
 def _hw() -> HardwareProfile:
@@ -176,7 +176,7 @@ def test_power_clamping_psu_cap_and_priv_helper_validation() -> None:
     with pytest.raises(PowerControlError, match="PSU cap"):
         validate_power_targets(hw, {"0000:09:00.0": 300, "0000:0a:00.0": 300}, psu_cap_w=550)
 
-    # Load scripts/linux/chassis-priv-helper and verify strict CLI argument rejection
+    # Load src/chassis/hardware/scripts/chassis-priv-helper and verify strict CLI argument rejection
     loader = SourceFileLoader("chassis_priv_helper", str(HELPER_SCRIPT))
     spec = importlib.util.spec_from_loader(loader.name, loader)
     assert spec is not None

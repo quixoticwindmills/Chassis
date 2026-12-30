@@ -14,8 +14,8 @@ Use this playbook for a fresh install, a clean-room install (ignoring pre-instal
 system LLM binaries and caches), a re-provision after a hardware change, or a
 partial-setup resume (see Phase 7). For the one-shot interactive wizard, run
 `chassis init` (or `chassis init --ignore-system-binaries` for clean-room
-isolation); for the full specification see [docs/SPEC.md](docs/SPEC.md), and for
-the build/verification plan see [IMPLEMENTATION.md](IMPLEMENTATION.md).
+isolation). For an overview of the architecture and prerequisites, see
+[README.md](README.md).
 
 ## 2. Agent Operating Rules (Strict Step-by-Step Protocol)
 

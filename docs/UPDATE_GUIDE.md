@@ -62,7 +62,7 @@ chassis update assess <component> \
   --source <release_url_or_local_archive> \
   --binary-relpath <relpath_inside_pkg> \
   --sha256 <expected_sha256> \
-  --slot <optional_canary_slot_id>
+  --config <optional_canary_config_id>
 ```
 
 Inspect the emitted JSON and Markdown reports under `$CHASSIS_HOME/data/logs/updates/<component>_<version>.assessment.{json,md}`:

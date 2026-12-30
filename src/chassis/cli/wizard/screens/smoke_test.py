@@ -30,7 +30,6 @@ class SmokeTestScreen(Screen[None]):
         cfg = self.app.wizard_config  # type: ignore[attr-defined]
         hw = self.app.hardware  # type: ignore[attr-defined]
         api_roles = [r.id for r in cfg.roles]
-        org_roles: list[str] = []
 
         starters = cfg.effective_starter_models()
         customs = cfg.effective_custom_hf_urls()
@@ -64,8 +63,7 @@ class SmokeTestScreen(Screen[None]):
             f"  External Roots: {', '.join(cfg.external_model_roots) or 'none'}",
             f"  HF Token      : {'provided (chmod 0600 secrets.env)' if cfg.hf_token else 'not set'}",
             f"  GPUs Probed   : {len(hw.gpus) if hw else 0} (P2P: {'ready' if (hw and hw.p2p_ready) else 'auto-gated/single'})",
-            f"  API Roles     : {', '.join(api_roles) or 'none'}"
-            + (f"  |  Org-only: {', '.join(org_roles)}" if org_roles else ""),
+            f"  API Roles     : {', '.join(api_roles) or 'none'}",
             f"  Models        : {starter_desc}",
             f"  Power Tuning  : {'enabled (' + prof_names + ')' if cfg.power_enabled else 'disabled (zero-sudo telemetry)'}"
             + (f" · PSU cap {cfg.power_psu_cap_w}W" if cfg.power_psu_cap_w else ""),
