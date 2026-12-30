@@ -153,8 +153,8 @@ def test_cli_signatures_use_config_not_slot() -> None:
     assert "config" in inspect.signature(run_engine_canary).parameters
     assert "slot" not in inspect.signature(BenchmarkRunner.create_sweep_run).parameters
     assert "slot" not in inspect.signature(run_engine_canary).parameters
-    src = _Path(__file__).resolve().parents[2] / "src" / "chassis" / "cli" / "main.py"
-    text = src.read_text(encoding="utf-8")
+    cli_dir = _Path(__file__).resolve().parents[2] / "src" / "chassis" / "cli"
+    text = "\n".join(p.read_text(encoding="utf-8") for p in sorted(cli_dir.rglob("*.py")))
     assert "slot=cfg" not in text
     assert text.count("config=cfg") >= 5
 
