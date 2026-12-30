@@ -132,8 +132,8 @@ Prefer to have an AI coding agent (Claude Code, Codex, Cursor, Gemini CLI, Pi, e
 
 This starts the control-plane daemon at `http://127.0.0.1:8420` (and opens your browser unless `--no-open` is passed). The Web SPA provides seven core tabs plus a dynamic plugin rail and `Ctrl/Cmd+K` Command Palette:
 
-1. **Launchpad** — API-Role-first launch bays (pin/swap Configs by user-defined tags, Quick Test, Launch/Stop) plus an All Configs section filterable by tags/starred/search.
-2. **Models** — `ModelFamily` browser, family-level `mmproj`/drafter/template/LoRA attachment, zero-copy external roots, and in-app Hugging Face browser & resumable downloader.
+1. **Launchpad** — API-Role-first launch bays with role-colored Swap Bench cards (pin/swap Configs by user-defined tags, Quick Test, Launch/Stop), a 5-section **Config Inspector** (unified context combobox, companion toggles/pickers, YAML export), and an All Configs section filterable by tags/starred/search.
+2. **Models** — `ModelFamily` browser with family-level default tags (synced to family configs), organized **Companion Files** (`Image / Media`, `Drafters`, `Abliteration`, per-family `Chat Templates`), zero-copy external roots, and an in-app Hugging Face browser & resumable downloader.
 3. **Engines** — Hardware-matched engine catalog, `doctor` diagnostics, staged candidate update diffs, and 1-click promote/rollback.
 4. **Benchmarks** — Spreadsheet-style Performance Matrix (local SQLite runs + imported external CSV/TSV/JSONL sheets), sweep launcher, 1-click **Copy TSV**, and `.chassis-recipe.json` import/export.
 5. **Rig** — Live N-GPU instrument cards, PCIe/P2P topology, Host RAM/swap pressure, flat API Roles (`config/roles.yaml`), optional power profiles, and live log tailer.
@@ -166,8 +166,13 @@ After running `setup.sh` / `setup.ps1`, use the generated confined launcher `./c
 ./chassis library scan --json
 ./chassis library starters --fit --json
 
-# Create configs (with optional multi-GPU pinning & tags), pin API Roles, and calibrate
-./chassis config create my-model --artifact <artifact_id> --engine llama.cpp:baseline --gpu gpu0 --n-ctx 8192 --tag coding-candidate --validate --json
+# Manage tags (family-wide or per-config) and per-family chat templates
+./chassis tag list --json
+./chassis tag add coding --family <family_id> --json
+./chassis template import <path_or_hf_repo> --family-id <family_id>
+
+# Create configs (with GPU pinning, companions & tags), pin API Roles, and calibrate
+./chassis config create my-model --artifact <artifact_id> --engine llama.cpp:baseline --gpu gpu0 --n-ctx 8192 --chat-template <template_id> --abliteration /path/to/decensor.gguf --validate --json
 ./chassis config placement my-model --gpu gpu1 --validate --json
 ./chassis role set chatting my-model --json
 ./chassis bench quick --config my-model --calibrate --json
