@@ -94,6 +94,7 @@ class TemplateDialectReport(BaseModel):
 class ChatTemplateRecord(BaseModel):
     schema_version: int = 1
     template_id: str
+    family_id: str | None = None
     source: str
     path: str
     sha256: str
@@ -232,6 +233,7 @@ class ChatTemplateRegistry:
         jinja_source: str,
         *,
         source: str = "inline",
+        family_id: str | None = None,
         strict: bool = True,
     ) -> ChatTemplateRecord:
         """Validate, hash, and persist a `.jinja` template with sidecar metadata."""
@@ -247,6 +249,7 @@ class ChatTemplateRegistry:
 
         record = ChatTemplateRecord(
             template_id=safe_id,
+            family_id=family_id.strip() if family_id and family_id.strip() else None,
             source=source,
             path=str(tpl_path.resolve()),
             sha256=sha256,
@@ -260,6 +263,7 @@ class ChatTemplateRegistry:
         file_path: Path,
         *,
         template_id: str | None = None,
+        family_id: str | None = None,
         strict: bool = True,
     ) -> ChatTemplateRecord:
         resolved = Path(file_path).expanduser().resolve()
@@ -267,7 +271,9 @@ class ChatTemplateRegistry:
             raise FileNotFoundError(f"Template file not found: {resolved}")
         source_text = resolved.read_text(encoding="utf-8")
         tid = template_id or resolved.stem
-        return self.register_source(tid, source_text, source=f"local:{resolved}", strict=strict)
+        return self.register_source(
+            tid, source_text, source=f"local:{resolved}", family_id=family_id, strict=strict
+        )
 
     async def import_from_hf(
         self,
@@ -275,6 +281,7 @@ class ChatTemplateRegistry:
         *,
         filename: str = "chat_template.jinja",
         template_id: str | None = None,
+        family_id: str | None = None,
         hf_token: str | None = None,
         proxy_url: str | None = None,
         strict: bool = True,
@@ -309,14 +316,23 @@ class ChatTemplateRegistry:
             stem = re.sub(r"[^A-Za-z0-9._-]+", "-", Path(safe_filename).stem).strip("-")
             repo_slug = safe_repo.replace("/", "-")
             tid = f"{repo_slug}-{stem}" if stem else repo_slug
-        return self.register_source(tid, jinja_text, source=f"hf:{safe_repo}/{safe_filename}", strict=strict)
+        return self.register_source(
+            tid,
+            jinja_text,
+            source=f"hf:{safe_repo}/{safe_filename}",
+            family_id=family_id,
+            strict=strict,
+        )
 
-    def list_templates(self) -> list[ChatTemplateRecord]:
+    def list_templates(self, *, family_id: str | None = None) -> list[ChatTemplateRecord]:
         if not self.workspace.templates_dir.is_dir():
             return []
         records: list[ChatTemplateRecord] = []
         for meta_file in sorted(self.workspace.templates_dir.glob("*.meta.json")):
-            records.append(ChatTemplateRecord.model_validate(read_json(meta_file)))
+            rec = ChatTemplateRecord.model_validate(read_json(meta_file))
+            if family_id is not None and rec.family_id != family_id:
+                continue
+            records.append(rec)
         return records
 
     def get_template(self, template_id: str) -> ChatTemplateRecord | None:

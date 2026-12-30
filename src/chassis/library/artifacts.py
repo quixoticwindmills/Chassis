@@ -257,7 +257,7 @@ class ArtifactRegistry:
                 continue
 
             if matched_fmt == "gguf":
-                # Skip companion mmproj/vision/projector files and non-first GGUF shards
+                # Skip companion files and non-first GGUF shards
                 if _is_companion_gguf_filename(low):
                     continue
                 shard_m = _SHARD_RE.match(path.name)
@@ -271,8 +271,11 @@ class ArtifactRegistry:
                         "whisper",
                         "audio",
                         "draft",
+                        "abliteration",
+                        "decensor",
+                        "control_vector",
                     }:
-                        continue  # LoRA adapters & mmproj/vision/audio/draft companions are not base LLMs
+                        continue  # LoRA adapters & companion files are not base LLMs
                     art = inspect_gguf_artifact(
                         path,
                         root_id=root_id,
@@ -325,7 +328,7 @@ class ArtifactRegistry:
         return None
 
     def scan_media_companions(self) -> list[dict[str, Any]]:
-        """Discover all standalone mmproj, vision, audio, media, and drafter files across all roots."""
+        """Discover all standalone companion files across all roots."""
         results: list[dict[str, Any]] = []
         seen: set[str] = set()
         for root in self.list_roots():

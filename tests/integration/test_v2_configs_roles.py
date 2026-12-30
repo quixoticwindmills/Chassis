@@ -9,13 +9,14 @@ from pathlib import Path
 from pathlib import Path as _Path
 from types import SimpleNamespace
 
+import yaml
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner as _CliRunner
 
 from chassis.bench.runner import BenchmarkRunner
 from chassis.cli.main import app as _cli_app
 from chassis.core.config_store import ConfigStore
-from chassis.core.models import ApiRole, PowerProfile, RolesConfig, RunConfig
+from chassis.core.models import ApiRole, ConfigRuntime, PowerProfile, RolesConfig, RunConfig
 from chassis.core.workspace import Workspace
 from chassis.daemon.app import create_app
 from chassis.hardware.probe import probe_hardware
@@ -80,6 +81,26 @@ def test_roles_crud_and_pin_validation(tmp_path: Path) -> None:
         # ID collision: config_id == role.id -> 400
         assert client.post("/api/v1/configs", json=_config("coding").model_dump(mode="json")).status_code == 400
         assert (ws.configs_dir / "cfg-1.yaml").is_file()
+
+
+def test_config_yaml_export(tmp_path: Path) -> None:
+    _ws, store, app = _make_app(tmp_path)
+    config = _config(
+        "cfg-export",
+        runtime=ConfigRuntime(
+            enable_abliteration=True,
+            abliteration_path="auto",
+            abliteration_scale=0.5,
+        ),
+    )
+    store.save_config(config)
+    with TestClient(app, base_url="http://127.0.0.1:8420") as client:
+        response = client.get("/api/v1/configs/cfg-export/export")
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("application/x-yaml")
+        assert response.headers["content-disposition"] == 'attachment; filename="cfg-export.yaml"'
+        assert yaml.safe_load(response.text) == config.model_dump(mode="json")
+        assert client.get("/api/v1/configs/missing/export").status_code == 404
 
 
 def test_delete_and_disable_config_unpin_roles(tmp_path: Path) -> None:
@@ -271,3 +292,50 @@ def test_role_pin_and_create_auto_populate_matching_tag(tmp_path: Path) -> None:
     res = runner.invoke(_cli_app, ["role", "unset", "research", "--json", "--chassis-home", str(ws2.root)])
     assert res.exit_code == 0, res.output
     assert store2.load_config("c2").tags == ["research"]
+
+
+def test_family_default_tags_sync_and_seed(tmp_path: Path) -> None:
+    from chassis.core.models import ModelFamiliesConfig, ModelFamilyRecord
+
+    ws, store, app = _make_app(tmp_path)
+    store.save_model_families(
+        ModelFamiliesConfig(
+            families=[
+                ModelFamilyRecord(
+                    family_id="fam-alpha",
+                    name="Alpha",
+                    artifact_ids=["sha256:abc"],
+                )
+            ]
+        )
+    )
+    with TestClient(app, base_url="http://127.0.0.1:8420") as client:
+        assert (
+            client.post("/api/v1/configs", json=_config("cfg-a", tags=["custom"]).model_dump(mode="json")).status_code
+            == 201
+        )
+
+        # Adding family tags syncs to existing configs in the family without removing custom tags
+        res = client.put(
+            "/api/v1/families/fam-alpha/tags",
+            json={"tags": ["coding", "chatting"], "sync_existing": True},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert body["updated_config_ids"] == ["cfg-a"]
+        assert client.get("/api/v1/configs/cfg-a").json()["tags"] == ["custom", "coding", "chatting"]
+
+        # New configs for artifacts in that family automatically receive family default_tags
+        created = client.post("/api/v1/configs", json=_config("cfg-b").model_dump(mode="json"))
+        assert created.status_code == 201
+        assert created.json()["tags"] == ["coding", "chatting"]
+
+        # Removing a family tag removes it from existing configs in the family while keeping other tags
+        res2 = client.put(
+            "/api/v1/families/fam-alpha/tags",
+            json={"tags": ["coding"], "sync_existing": True},
+        )
+        assert res2.status_code == 200
+        assert set(res2.json()["updated_config_ids"]) == {"cfg-a", "cfg-b"}
+        assert client.get("/api/v1/configs/cfg-a").json()["tags"] == ["custom", "coding"]
+        assert client.get("/api/v1/configs/cfg-b").json()["tags"] == ["coding"]

@@ -173,7 +173,7 @@ export interface ModelArtifact {
   metadata: Record<string, unknown>;
 }
 
-export type CompanionKind = "mmproj" | "vision" | "audio" | "media" | "drafter";
+export type CompanionKind = "mmproj" | "vision" | "audio" | "media" | "drafter" | "abliteration";
 
 export interface CompanionAsset {
   asset_id: string;
@@ -205,6 +205,7 @@ export interface ModelFamily {
   default_template_id: string | null;
   default_mmproj_path: string | null;
   companions: CompanionAsset[];
+  default_tags?: string[];
   has_vision?: boolean;
   has_audio?: boolean;
   artifact_ids: string[];
@@ -249,6 +250,10 @@ export interface ConfigRuntime {
   mmproj_path: string | null;
   enable_drafter?: boolean;
   drafter_path?: string | null;
+  enable_abliteration?: boolean;
+  abliteration_path?: string | null;
+  abliteration_mode?: "auto" | "decensor" | "control_vector";
+  abliteration_scale?: number | null;
   quality_shortcuts: string[];
   strip_params: string[];
   loaded_loras: { id: number; lora_id: string; default_scale: number }[];
@@ -326,6 +331,15 @@ export interface EngineAcceptRule {
   quants_deny?: string[];
   min_sm_by_quant?: Record<string, [number, number]>;
   quant_schemes?: string[];
+  companions?: Record<
+    string,
+    {
+      formats?: string[];
+      flag?: string | null;
+      when?: string | null;
+      capability?: string | null;
+    }
+  >;
   [key: string]: unknown;
 }
 
@@ -369,6 +383,7 @@ export interface EngineSummary {
   protocols: string[];
   check_endpoint: string;
   startup_timeout_s: number;
+  has_reasoning?: boolean;
   exclusive_gpu_pool_default?: boolean;
   lora_capability: string;
   lora_routing_mode: string;
@@ -536,11 +551,19 @@ export interface MatrixRow {
 
 export interface ChatTemplateRecord {
   template_id: string;
-  name: string;
+  name?: string;
+  family_id?: string | null;
+  source?: string;
   path: string;
   sha256: string;
   minja_ok?: boolean;
   jinja2_ok?: boolean;
+  dialect?: {
+    jinja2_ok?: boolean;
+    minja_ok?: boolean;
+    supports_thinking?: boolean;
+    supports_tools?: boolean;
+  };
 }
 
 export interface LoraRecord {

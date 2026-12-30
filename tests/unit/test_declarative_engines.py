@@ -361,6 +361,146 @@ def test_symlink_preserving_venv_confinement_and_per_slot_compiler_resilience(tm
     assert any("custom:deleted_engine" in w for w in compiled.warnings)
 
 
+def _build_llama_launch_spec(
+    registry,
+    tmp_path: Path,
+    engine_id: str,
+    runtime: ConfigRuntime,
+):
+    model = tmp_path / "model.gguf"
+    model.write_bytes(b"weights")
+    companion = tmp_path / "vector.gguf"
+    companion.write_bytes(b"vector")
+    artifact = ModelArtifact(
+        artifact_id="sha256:abliteration",
+        name="model",
+        path=str(model),
+        format="gguf",
+        size_bytes=7,
+    )
+    config = RunConfig(
+        config_id="abliteration",
+        artifact_id=artifact.artifact_id,
+        engine_component=engine_id,
+        runtime=runtime,
+    )
+    return registry.get(engine_id).build_launch_spec(
+        config=config,
+        artifact=artifact,
+        binary_path=tmp_path / "llama-server",
+        port=18080,
+        hw=_make_heterogeneous_hw(),
+        synth_dir=tmp_path / "synth",
+        template_path=None,
+        lora_paths={},
+    ), companion
+
+
+def test_abliteration_defaults_and_llamampere_decensor_rendering(tmp_path: Path) -> None:
+    defaults = ConfigRuntime()
+    assert defaults.enable_abliteration is False
+    assert defaults.abliteration_path is None
+    assert defaults.abliteration_mode == "auto"
+    assert defaults.abliteration_scale is None
+    legacy = RunConfig.model_validate(
+        {
+            "schema_version": 2,
+            "config_id": "legacy",
+            "artifact_id": "sha256:legacy",
+            "engine_component": "llama.cpp:baseline",
+            "runtime": {"n_ctx": 4096},
+        }
+    )
+    assert legacy.runtime.enable_abliteration is False
+
+    registry = build_registry()
+    manifest = registry.get_manifest("llama.cpp:llamAmpere")
+    assert {"mmproj", "drafter", "lora", "template", "control_vector", "decensor"} <= set(
+        manifest.accepts[0].companions
+    )
+    companion = tmp_path / "vector.gguf"
+    spec, companion = _build_llama_launch_spec(
+        registry,
+        tmp_path,
+        "llama.cpp:llamAmpere",
+        ConfigRuntime(
+            enable_abliteration=True,
+            abliteration_path=str(companion),
+            abliteration_scale=0.75,
+        ),
+    )
+    assert spec.argv[spec.argv.index("--decensor") + 1] == str(companion)
+    assert spec.argv[spec.argv.index("--decensor-strength") + 1] == "0.75"
+    assert spec.argv.count("--decensor") == 1
+    assert "--control-vector" not in spec.argv
+    assert "--control-vector-scaled" not in spec.argv
+
+    automatic, _ = _build_llama_launch_spec(
+        registry,
+        tmp_path,
+        "llama.cpp:llamAmpere",
+        ConfigRuntime(enable_abliteration=True),
+    )
+    assert automatic.argv[automatic.argv.index("--decensor") + 1] == "auto"
+
+    disabled, _ = _build_llama_launch_spec(
+        registry,
+        tmp_path,
+        "llama.cpp:llamAmpere",
+        ConfigRuntime(abliteration_path="auto", abliteration_scale=1.0),
+    )
+    assert "--decensor" not in disabled.argv
+    assert "--decensor-strength" not in disabled.argv
+    assert "--control-vector" not in disabled.argv
+    assert "--control-vector-scaled" not in disabled.argv
+
+
+def test_abliteration_override_precedence_and_baseline_control_vector_rendering(tmp_path: Path) -> None:
+    registry = build_registry()
+    companion = tmp_path / "vector.gguf"
+    spec, companion = _build_llama_launch_spec(
+        registry,
+        tmp_path,
+        "llama.cpp:baseline",
+        ConfigRuntime(
+            enable_abliteration=True,
+            abliteration_mode="control_vector",
+            abliteration_path=str(companion),
+            abliteration_scale=1.25,
+        ),
+    )
+    assert spec.argv[spec.argv.index("--control-vector-scaled") + 1] == f"{companion}:1.25"
+    assert "--control-vector" not in spec.argv
+    assert "--decensor" not in spec.argv
+
+    unscaled, _ = _build_llama_launch_spec(
+        registry,
+        tmp_path,
+        "llama.cpp:baseline",
+        ConfigRuntime(
+            enable_abliteration=True,
+            abliteration_path=str(companion),
+            extra_args=["--control-vector", "custom.gguf"],
+        ),
+    )
+    assert unscaled.argv.count(str(companion)) == 0
+    assert unscaled.argv.count("custom.gguf") == 1
+
+    overridden, _ = _build_llama_launch_spec(
+        registry,
+        tmp_path,
+        "llama.cpp:llamAmpere",
+        ConfigRuntime(
+            enable_abliteration=True,
+            abliteration_scale=0.5,
+            engine_config_overrides={"decensor_strength": 2.0, "cvec_mode": "auto"},
+        ),
+    )
+    assert overridden.argv[overridden.argv.index("--decensor-strength") + 1] == "2.0"
+    assert "0.5" not in overridden.argv
+    assert overridden.argv[overridden.argv.index("--cvec-mode") + 1] == "auto"
+
+
 def test_live_egress_allowlist_reload_and_hook_toggle_blocked_over_http(tmp_path: Path) -> None:
     ws = Workspace(tmp_path / "ws")
     ws.ensure_layout()

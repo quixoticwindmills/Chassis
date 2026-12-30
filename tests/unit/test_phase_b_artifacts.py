@@ -21,6 +21,7 @@ from chassis.library.artifacts import (
     parse_gguf_header,
     slugify_family_name,
 )
+from chassis.library.inspectors import _find_all_companion_files
 from tests.fakes.gguf_builder import write_synthetic_gguf
 
 
@@ -252,6 +253,33 @@ def test_scanner_hygiene_and_no_duplicate_children(tmp_path: Path) -> None:
     assert len(artifacts) == 2
     assert "qwen3-awq" in names
     assert any("valid-model" in n for n in names)
+
+
+def test_mixed_case_abliteration_companions_discovered_and_excluded_from_base_artifacts(tmp_path: Path) -> None:
+    ws = Workspace(tmp_path / "chassis_home")
+    ws.ensure_layout()
+    registry = ArtifactRegistry(ws, ConfigStore(ws), engine_registry=build_registry(ws))
+    model = write_synthetic_gguf(
+        ws.models_dir / "Mistral-5-Nano-Q4_K_M.gguf",
+        {"general.architecture": "llama", "general.file_type": 15},
+    )
+    companion_names = (
+        "Mistral-5-Nano-95B-A7B-Decensor-Project-L8-32.gguf",
+        "Mistral-5-Nano-ABLITERATION-Q4.gguf",
+        "Mistral-5-Nano-Control-Vector.gguf",
+        "Mistral-5-Nano-Control_Vector.gguf",
+        "Mistral-5-Nano-CVec.gguf",
+    )
+    for name in companion_names:
+        write_synthetic_gguf(
+            ws.models_dir / name,
+            {"general.architecture": "abliteration"},
+        )
+
+    companions = _find_all_companion_files(model.parent)
+    assert {item["name"] for item in companions if item["kind"] == "abliteration"} == set(companion_names)
+    artifacts = registry.scan(compute_sha256=False)
+    assert [artifact.path for artifact in artifacts] == [str(model.resolve())]
 
 
 def test_directory_artifact_id_stable_when_companion_added(tmp_path: Path) -> None:

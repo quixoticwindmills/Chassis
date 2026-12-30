@@ -138,11 +138,15 @@ export function ModelsPage({
     }
   }, [wsDownloads, onRefreshAll]);
 
-  const openCompanionModal = (fam: ModelFamily, preselectVariant = "all") => {
+  const openCompanionModal = (
+    fam: ModelFamily,
+    preselectVariant?: string,
+    preselectKind?: CompanionKind,
+  ) => {
     setCompanionModalFamily(fam);
-    setCompanionKind("mmproj");
+    setCompanionKind(preselectKind ?? "mmproj");
     setCompanionPath("");
-    setCompanionVariantId(preselectVariant);
+    setCompanionVariantId(preselectVariant ?? "all");
     api
       .getDiscoveredMedia()
       .then((res) => setDiscoveredMedia(res.media))
@@ -176,6 +180,50 @@ export function ModelsPage({
     }
   };
 
+  const handleDeleteTemplate = async (templateId: string) => {
+    try {
+      await api.deleteTemplate(templateId);
+      await onRefreshAll();
+      onToast(`Deleted chat template ${templateId}`);
+    } catch (err) {
+      onToast(`Delete template failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleUpdateFamilyTags = async (familyId: string, tags: string[]) => {
+    try {
+      const res = await api.updateFamilyTags(familyId, tags, true);
+      await onRefreshAll();
+      const updatedCount = res.updated_config_ids?.length ?? 0;
+      onToast(
+        updatedCount > 0
+          ? `Family tags updated — synced to ${updatedCount} config${updatedCount === 1 ? "" : "s"}`
+          : "Family tags updated",
+      );
+    } catch (err) {
+      onToast(`Family tags update failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleImportTemplate = async (body: {
+    template_id?: string;
+    family_id?: string | null;
+    jinja_source?: string;
+    local_path?: string;
+    hf_repo?: string;
+    filename?: string;
+    strict?: boolean;
+  }) => {
+    try {
+      const rec = await api.importTemplate(body);
+      await onRefreshAll();
+      onToast(`Imported chat template ${rec.template_id}`);
+    } catch (err) {
+      onToast(`Template import failed: ${err instanceof Error ? err.message : String(err)}`);
+      throw err;
+    }
+  };
+
   const renderCompanionModal = () =>
     companionModalFamily ? (
       <div
@@ -191,7 +239,7 @@ export function ModelsPage({
         >
           <div className="flex items-center justify-between">
             <h2 className="text-base font-semibold">
-              Attach mmproj / Media — {companionModalFamily.name}
+              Add Companion File — {companionModalFamily.name}
             </h2>
             <button
               type="button"
@@ -241,6 +289,7 @@ export function ModelsPage({
                 <option value="audio">Audio Encoder</option>
                 <option value="media">Other Media File</option>
                 <option value="drafter">Speculative Drafter</option>
+                <option value="abliteration">Abliteration / Decensor</option>
               </select>
             </label>
             <label className="space-y-1">
@@ -604,6 +653,11 @@ export function ModelsPage({
         }}
         onOpenCompanionModal={openCompanionModal}
         onDetachCompanion={(familyId, assetId) => void handleDetachCompanion(familyId, assetId)}
+        templates={templates}
+        onDeleteTemplate={(templateId) => void handleDeleteTemplate(templateId)}
+        onImportTemplate={handleImportTemplate}
+        roles={roles}
+        onUpdateFamilyTags={(familyId, tags) => void handleUpdateFamilyTags(familyId, tags)}
         companionModal={renderCompanionModal()}
         addModal={renderAddModal()}
         downloadsTracker={renderDownloadsTracker()}

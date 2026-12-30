@@ -80,7 +80,7 @@ def resolve_families_with_artifacts(
         variants_objs = [artifact_map[aid] for aid in fam.artifact_ids if aid in artifact_map]
         variants = [v.model_dump(mode="json") for v in variants_objs]
 
-        # Merge persisted family companions with auto-discovered variant mmproj/media/drafter files
+        # Merge persisted family companions with auto-discovered variant companions
         merged_companions: list[dict[str, Any]] = [c.model_dump(mode="json") for c in fam.companions]
         seen_paths: set[str] = {str(c.path) for c in fam.companions}
 
@@ -156,6 +156,11 @@ class CompanionAttachRequest(BaseModel):
     hf_repo: str | None = None
     variant_ids: list[str] = []
     set_as_default_mmproj: bool = True
+
+
+class FamilyTagsUpdateRequest(BaseModel):
+    tags: list[str] = []
+    sync_existing: bool = True
 
 
 class AuthSessionRequest(BaseModel):
@@ -472,7 +477,7 @@ async def assign_artifact_to_family(
 
 @router.get("/artifacts/media", dependencies=[Depends(require_admin)])
 async def list_discovered_media_companions(request: Request) -> dict[str, Any]:
-    """List standalone mmproj, vision, audio, media, and drafter files discovered across model roots."""
+    """List standalone companion files discovered across model roots."""
     state = request.app.state.chassis
     return {"media": state.artifact_registry.scan_media_companions()}
 
@@ -487,7 +492,7 @@ async def attach_family_companion(
     body: CompanionAttachRequest,
     request: Request,
 ) -> dict[str, Any]:
-    """Attach an mmproj, vision, audio, media, or drafter file to a Model Family (or specific variants)."""
+    """Attach a companion file to a Model Family (or specific variants)."""
     state = request.app.state.chassis
     resolved_path = Path(body.path).expanduser().resolve()
     if not resolved_path.exists():
@@ -558,6 +563,83 @@ async def detach_family_companion(
     state.config_store.save_model_families(saved)
     artifacts = state.artifact_registry.list_artifacts()
     return {"families": resolve_families_with_artifacts(saved, artifacts), "deleted": True}
+
+
+@router.put(
+    "/families/{family_id}/tags",
+    dependencies=[Depends(require_admin)],
+)
+async def update_family_tags(
+    family_id: str,
+    body: FamilyTagsUpdateRequest,
+    request: Request,
+) -> dict[str, Any]:
+    """Update default tags for a Model Family and optionally sync additions/removals to its configs."""
+    state = request.app.state.chassis
+    saved = state.config_store.load_model_families()
+    artifacts = state.artifact_registry.list_artifacts()
+    resolved = resolve_families_with_artifacts(saved, artifacts)
+    resolved_fam = next((f for f in resolved if f["family_id"] == family_id), None)
+    target = next((f for f in saved.families if f.family_id == family_id), None)
+
+    if target is None:
+        if resolved_fam is None:
+            raise HTTPException(status_code=404, detail=f"Model family {family_id!r} not found")
+        target = ModelFamilyRecord(
+            family_id=family_id,
+            name=resolved_fam["name"],
+            origin=resolved_fam.get("origin", ""),
+            hf_repo=resolved_fam.get("hf_repo"),
+            arch=resolved_fam.get("arch"),
+            artifact_ids=list(resolved_fam.get("artifact_ids", [])),
+        )
+        saved.families.append(target)
+
+    old_tags = list(target.default_tags)
+    old_lower = {t.lower() for t in old_tags}
+
+    normalized: list[str] = []
+    seen_new: set[str] = set()
+    for raw in body.tags:
+        tag = str(raw).strip()
+        if tag and tag.lower() not in seen_new:
+            seen_new.add(tag.lower())
+            normalized.append(tag)
+
+    added = [t for t in normalized if t.lower() not in old_lower]
+    removed_lower = {t.lower() for t in old_tags if t.lower() not in seen_new}
+
+    target.default_tags = normalized
+    state.config_store.save_model_families(saved)
+
+    updated_config_ids: list[str] = []
+    if body.sync_existing and (added or removed_lower):
+        family_artifact_ids = set(target.artifact_ids)
+        if resolved_fam:
+            family_artifact_ids.update(resolved_fam.get("artifact_ids", []))
+        for cfg in state.config_store.list_configs():
+            if cfg.artifact_id not in family_artifact_ids:
+                continue
+            next_tags = [t for t in cfg.tags if t.lower() not in removed_lower]
+            existing_lower = {t.lower() for t in next_tags}
+            for tag in added:
+                if tag.lower() not in existing_lower:
+                    next_tags.append(tag)
+                    existing_lower.add(tag.lower())
+            if next_tags != cfg.tags:
+                cfg.tags = next_tags
+                state.config_store.save_config(cfg)
+                updated_config_ids.append(cfg.config_id)
+        if updated_config_ids:
+            if hasattr(state.telemetry, "invalidate_configs_cache"):
+                state.telemetry.invalidate_configs_cache()
+            with contextlib.suppress(Exception):
+                await state.apply_router_config(force=False)
+
+    return {
+        "families": resolve_families_with_artifacts(saved, artifacts),
+        "updated_config_ids": updated_config_ids,
+    }
 
 
 @router.get("/router/logs/stream", dependencies=[Depends(require_admin)])

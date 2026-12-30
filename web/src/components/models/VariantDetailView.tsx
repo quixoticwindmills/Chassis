@@ -207,7 +207,7 @@ export function VariantDetailView({
               if (!hasAny) {
                 return (
                   <div className="text-[var(--ch-muted)]">
-                    No compatible LoRAs, mmproj/vision, audio, or drafter files linked yet.
+                    No compatible LoRAs, mmproj/vision, audio, drafter, or abliteration files linked yet.
                   </div>
                 );
               }

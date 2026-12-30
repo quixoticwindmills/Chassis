@@ -27,6 +27,7 @@ class ExternalRootRequest(BaseModel):
 
 class TemplateImportRequest(BaseModel):
     template_id: str | None = None
+    family_id: str | None = None
     jinja_source: str | None = None
     local_path: str | None = None
     hf_repo: str | None = None
@@ -109,9 +110,9 @@ async def remove_external_root(body: ExternalRootRequest, request: Request) -> d
 
 
 @router.get("/templates")
-async def list_templates(request: Request) -> list[dict[str, Any]]:
+async def list_templates(request: Request, family_id: str | None = None) -> list[dict[str, Any]]:
     state = request.app.state.chassis
-    return [t.model_dump(mode="json") for t in state.template_registry.list_templates()]
+    return [t.model_dump(mode="json") for t in state.template_registry.list_templates(family_id=family_id)]
 
 
 @router.post("/templates/validate")
@@ -127,11 +128,18 @@ async def import_template(body: TemplateImportRequest, request: Request) -> dict
             if not body.template_id:
                 raise HTTPException(status_code=400, detail="template_id required for inline source")
             rec = state.template_registry.register_source(
-                body.template_id, body.jinja_source, source="api:inline", strict=body.strict
+                body.template_id,
+                body.jinja_source,
+                source="api:inline",
+                family_id=body.family_id,
+                strict=body.strict,
             )
         elif body.local_path is not None:
             rec = state.template_registry.import_local(
-                Path(body.local_path), template_id=body.template_id, strict=body.strict
+                Path(body.local_path),
+                template_id=body.template_id,
+                family_id=body.family_id,
+                strict=body.strict,
             )
         elif body.hf_repo is not None:
             proxy_url = state.egress_watchdog.proxy_url if state.egress_watchdog.bound_port else None
@@ -139,6 +147,7 @@ async def import_template(body: TemplateImportRequest, request: Request) -> dict
                 body.hf_repo,
                 filename=body.filename,
                 template_id=body.template_id,
+                family_id=body.family_id,
                 hf_token=state.hf_client.get_token(),
                 proxy_url=proxy_url,
                 strict=body.strict,

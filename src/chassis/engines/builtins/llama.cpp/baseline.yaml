@@ -56,6 +56,7 @@ accepts:
       drafter: { formats: ["gguf"], flag: "-md", when: "config.runtime.enable_drafter" }
       lora: { formats: ["gguf"], capability: "per_request" }
       template: { formats: ["jinja"], flag: "--chat-template-file" }
+      control_vector: { formats: ["gguf"], flag: "--control-vector", when: "config.runtime.enable_abliteration" }
 
 serving:
   protocols: ["openai", "anthropic"]

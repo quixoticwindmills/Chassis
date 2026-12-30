@@ -246,6 +246,10 @@ class ConfigRuntime(BaseModel):
     mmproj_path: str | None = None
     enable_drafter: bool = False
     drafter_path: str | None = None
+    enable_abliteration: bool = False
+    abliteration_path: str | None = None
+    abliteration_mode: Literal["auto", "decensor", "control_vector"] = "auto"
+    abliteration_scale: float | None = Field(default=None, ge=-5.0, le=5.0)
     quality_shortcuts: list[str] = Field(default_factory=list)
     strip_params: list[str] = Field(default_factory=list)
     loaded_loras: list[LoadedLora] = Field(default_factory=list)
@@ -462,7 +466,7 @@ class PendingDownload(BaseModel):
     engine_hint: str | None = None
 
 
-CompanionKind = Literal["mmproj", "vision", "audio", "media", "drafter"]
+CompanionKind = Literal["mmproj", "vision", "audio", "media", "drafter", "abliteration"]
 
 
 class CompanionAsset(BaseModel):
@@ -486,8 +490,23 @@ class ModelFamilyRecord(BaseModel):
     params: str = ""
     default_template_id: str | None = None
     default_mmproj_path: str | None = None
+    default_tags: list[str] = Field(default_factory=list)
     companions: list[CompanionAsset] = Field(default_factory=list)
     artifact_ids: list[str] = Field(default_factory=list)
+
+    @field_validator("default_tags", mode="before")
+    @classmethod
+    def _normalize_default_tags(cls, v: Any) -> list[str]:
+        if v is None:
+            return []
+        seen: set[str] = set()
+        result: list[str] = []
+        for item in v:
+            tag = str(item).strip()
+            if tag and tag.lower() not in seen:
+                seen.add(tag.lower())
+                result.append(tag)
+        return result
 
 
 class ModelFamiliesConfig(BaseModel):

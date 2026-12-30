@@ -127,6 +127,15 @@ export const api = {
   getConfigs: () => req<RunConfig[]>("/api/v1/configs"),
   getConfig: (configId: string) =>
     req<RunConfig>(`/api/v1/configs/${encodeURIComponent(configId)}`),
+  exportConfigYaml: async (configId: string): Promise<string> => {
+    const res = await fetch(
+      `/api/v1/configs/${encodeURIComponent(configId)}/export`,
+      { headers: authHeaders() },
+    );
+    if (res.status === 401) authRequiredListeners.forEach((fn) => fn());
+    if (!res.ok) throw new Error(`Failed to export config: ${res.status} ${res.statusText}`);
+    return res.text();
+  },
   createConfig: (config: RunConfig) =>
     req<RunConfig>("/api/v1/configs", { method: "POST", body: JSON.stringify(config) }),
   updateConfig: (configId: string, config: RunConfig) =>
@@ -234,6 +243,11 @@ export const api = {
       body: JSON.stringify({ path }),
     }),
   getFamilies: () => req<{ families: ModelFamily[] }>("/api/v1/families"),
+  updateFamilyTags: (familyId: string, tags: string[], syncExisting = true) =>
+    req<{ families: ModelFamily[]; updated_config_ids: string[] }>(
+      `/api/v1/families/${encodeURIComponent(familyId)}/tags`,
+      { method: "PUT", body: JSON.stringify({ tags, sync_existing: syncExisting }) },
+    ),
   getDiscoveredMedia: () => req<{ media: DiscoveredMediaFile[] }>("/api/v1/artifacts/media"),
   attachFamilyCompanion: (
     familyId: string,
@@ -275,8 +289,9 @@ export const api = {
       "/api/v1/templates/validate",
       { method: "POST", body: JSON.stringify({ jinja_source }) },
     ),
-  importTemplate: (payload: {
+  importTemplate: (body: {
     template_id?: string;
+    family_id?: string | null;
     jinja_source?: string;
     local_path?: string;
     hf_repo?: string;
@@ -285,7 +300,7 @@ export const api = {
   }) =>
     req<ChatTemplateRecord>("/api/v1/templates", {
       method: "POST",
-      body: JSON.stringify(payload),
+      body: JSON.stringify(body),
     }),
   deleteTemplate: (templateId: string) =>
     req<{ deleted: boolean; template_id: string }>(

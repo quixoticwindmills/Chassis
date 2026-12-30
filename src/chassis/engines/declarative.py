@@ -431,12 +431,50 @@ class DeclarativeEngineAdapter:
             self.manifest.accepts[0] if self.manifest.accepts else None,
         )
         if accept_spec is not None:
+            companion_names = set(accept_spec.companions)
+            abliteration_args: list[str] = []
+            if config.runtime.enable_abliteration:
+                use_decensor = "decensor" in companion_names and (
+                    config.runtime.abliteration_mode in {"auto", "decensor"}
+                )
+                if use_decensor:
+                    target = config.runtime.abliteration_path or "auto"
+                    if "--decensor" not in extra_flag_names and "--auto-decensor" not in extra_flag_names:
+                        abliteration_args.extend(["--decensor", target])
+                    if (
+                        config.runtime.abliteration_scale is not None
+                        and "--decensor-strength" not in extra_flag_names
+                        and "decensor_strength" not in config.runtime.engine_config_overrides
+                    ):
+                        abliteration_args.extend(
+                            ["--decensor-strength", str(config.runtime.abliteration_scale)]
+                        )
+                elif (
+                    "control_vector" in companion_names
+                    and config.runtime.abliteration_path
+                    and config.runtime.abliteration_path != "auto"
+                    and "--control-vector" not in extra_flag_names
+                    and "--control-vector-scaled" not in extra_flag_names
+                ):
+                    if config.runtime.abliteration_scale is not None:
+                        abliteration_args.extend(
+                            [
+                                "--control-vector-scaled",
+                                f"{config.runtime.abliteration_path}:{config.runtime.abliteration_scale}",
+                            ]
+                        )
+                    else:
+                        abliteration_args.extend(["--control-vector", config.runtime.abliteration_path])
+            argv.extend(abliteration_args)
+
             companion_values = {
                 "template": tpl_resolved,
                 "mmproj": mmproj_resolved,
                 "drafter": drafter_resolved,
             }
             for cname, crule in accept_spec.companions.items():
+                if cname in {"decensor", "control_vector"}:
+                    continue
                 cval = companion_values.get(cname)
                 if not cval or not crule.flag:
                     continue

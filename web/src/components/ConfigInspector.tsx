@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Copy, Play, Save, Square, Trash2, X } from "lucide-react";
+import { Copy, Download, Play, Save, Square, Trash2, X } from "lucide-react";
 import { api } from "../api/client";
 import type {
   ChatTemplateRecord,
@@ -22,14 +22,14 @@ import {
   resolveRoleColor,
 } from "../utils/format";
 import { MemoryBar } from "./MemoryBar";
-import {
-  GeneralAndPowerSection,
-  parseContextInput,
-} from "./inspector/GeneralAndPowerSection";
-import { HardwareAndRuntimeSection } from "./inspector/HardwareAndRuntimeSection";
+import { CompanionFilesSection } from "./inspector/CompanionFilesSection";
+import { EngineAndComputeSection, parseContextInput } from "./inspector/EngineAndComputeSection";
+import { IdentityAndRoutingSection } from "./inspector/IdentityAndRoutingSection";
 import { SamplerSettingsSection } from "./inspector/SamplerSettingsSection";
+import { SectionCard } from "./inspector/SectionCard";
+import { SystemAndSchedulingSection } from "./inspector/SystemAndSchedulingSection";
 
-interface ConfigInspectorProps {
+export interface ConfigInspectorProps {
   config: RunConfig | null;
   hardware: HardwareProfile | null;
   settings: SettingsConfig;
@@ -76,6 +76,7 @@ export function ConfigInspector({
 }: ConfigInspectorProps) {
   const [draft, setDraft] = useState<RunConfig | null>(config);
   const [saving, setSaving] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [sim, setSim] = useState<MemorySimulation | null>(null);
   const [compatMap, setCompatMap] = useState<Record<string, CompatibilityResult>>({});
   const [compatibleLoras, setCompatibleLoras] = useState<LoraRecord[] | null>(null);
@@ -95,7 +96,6 @@ export function ConfigInspector({
     setExtraArgsDraft(config?.runtime.extra_args.join(" ") ?? "");
   }, [config]);
 
-  // Fetch per-engine compatibility badges for the config's artifact
   useEffect(() => {
     if (!draft?.artifact_id || engines.length === 0) {
       setCompatMap({});
@@ -107,9 +107,7 @@ export function ConfigInspector({
       .then((res) => {
         if (cancelled) return;
         const map: Record<string, CompatibilityResult> = {};
-        for (const r of res.results ?? []) {
-          map[r.engine_id] = r;
-        }
+        for (const result of res.results ?? []) map[result.engine_id] = result;
         setCompatMap(map);
       })
       .catch(() => {
@@ -120,9 +118,8 @@ export function ConfigInspector({
     };
   }, [draft?.artifact_id, engines.length]);
 
-  // Fetch engine+artifact-filtered compatible LoRAs
   useEffect(() => {
-    if (!draft?.artifact_id || !draft?.engine_component) {
+    if (!draft?.artifact_id || !draft.engine_component) {
       setCompatibleLoras(null);
       return;
     }
@@ -142,21 +139,20 @@ export function ConfigInspector({
 
   const gpus = hardware?.gpus ?? [];
   const poolVramMib =
-    draft?.placement.gpus.reduce((acc, b) => {
-      const g = gpus.find((x) => x.pool === b.pool || x.gpu_uuid === b.gpu_uuid);
-      return acc + (g?.vram_usable_mib ?? 24576);
+    draft?.placement.gpus.reduce((total, binding) => {
+      const gpu = gpus.find((item) => item.pool === binding.pool || item.gpu_uuid === binding.gpu_uuid);
+      return total + (gpu?.vram_usable_mib ?? 24576);
     }, 0) ||
     gpus[0]?.vram_usable_mib ||
     24576;
   const targetRamMib = hardware?.host_memory.ram_usable_mib ?? 65536;
-
-  // Live Memory Simulation (hits /api/v1/memory/simulate, falls back cleanly to client estimator)
-  const selectedEngine = engines.find((e) => e.id === draft?.engine_component);
+  const selectedEngine = engines.find((engine) => engine.id === draft?.engine_component);
   const kvOptions = kvOptionsForEngine(selectedEngine);
+
   useEffect(() => {
     if (!draft) return;
-    const localEst = estimateClientMemory(artifact, draft, poolVramMib, targetRamMib, selectedEngine);
-    setSim(localEst);
+    const localEstimate = estimateClientMemory(artifact, draft, poolVramMib, targetRamMib, selectedEngine);
+    setSim(localEstimate);
     if (!artifact) return;
 
     let cancelled = false;
@@ -164,7 +160,7 @@ export function ConfigInspector({
       api
         .simulateMemory({
           artifact_id: draft.artifact_id,
-          gpu_pools: draft.placement.gpus.map((g) => g.pool),
+          gpu_pools: draft.placement.gpus.map((binding) => binding.pool),
           n_ctx: draft.runtime.n_ctx,
           parallel: draft.runtime.parallel,
           kv_quant_k: draft.runtime.kv_quant.k,
@@ -175,9 +171,7 @@ export function ConfigInspector({
         .then((res) => {
           if (!cancelled) setSim(res);
         })
-        .catch(() => {
-          // keep local analytical estimate
-        });
+        .catch(() => undefined);
     }, 150);
 
     return () => {
@@ -192,7 +186,7 @@ export function ConfigInspector({
     draft?.runtime.kv_quant.k,
     draft?.runtime.kv_quant.v,
     draft?.placement.offload_strategy,
-    draft?.placement.gpus.map((g) => g.pool).join(","),
+    draft?.placement.gpus.map((binding) => binding.pool).join(","),
     artifact,
     selectedEngine,
     poolVramMib,
@@ -202,73 +196,65 @@ export function ConfigInspector({
   if (!config || !draft) return null;
 
   const apiRoles = roles?.roles ?? [];
-  const pinnedRoles = apiRoles.filter((r) => r.config_id === draft.config_id);
-  const pinnedRoleIds = new Set(pinnedRoles.map((r) => r.id.toLowerCase()));
-  const roleTagIds = apiRoles.map((r) => r.id);
-  const roleTagSet = new Set(roleTagIds.map((t) => t.toLowerCase()));
-  const customTags = [...new Set(allConfigs.flatMap((c) => c.tags ?? []))]
-    .filter((t) => !roleTagSet.has(t.toLowerCase()))
+  const pinnedRoles = apiRoles.filter((role) => role.config_id === draft.config_id);
+  const pinnedRoleIds = new Set(pinnedRoles.map((role) => role.id.toLowerCase()));
+  const roleTagIds = apiRoles.map((role) => role.id);
+  const roleTagSet = new Set(roleTagIds.map((tag) => tag.toLowerCase()));
+  const customTags = [...new Set(allConfigs.flatMap((item) => item.tags ?? []))]
+    .filter((tag) => !roleTagSet.has(tag.toLowerCase()))
     .sort();
   const suggestedTags = [...roleTagIds, ...customTags];
-  const memorySim = sim ?? estimateClientMemory(artifact, draft, poolVramMib, targetRamMib, selectedEngine);
+  const memorySim =
+    sim ?? estimateClientMemory(artifact, draft, poolVramMib, targetRamMib, selectedEngine);
 
   const toggleGpuPool = (pool: string) => {
-    const gpu = gpus.find((g) => g.pool === pool);
+    const gpu = gpus.find((item) => item.pool === pool);
     if (!gpu) return;
-    setDraft((prev) => {
-      if (!prev) return prev;
-      const exists = prev.placement.gpus.some((b) => b.pool === pool);
+    setDraft((previous) => {
+      if (!previous) return previous;
+      const exists = previous.placement.gpus.some((binding) => binding.pool === pool);
       const next = exists
-        ? prev.placement.gpus.filter((b) => b.pool !== pool)
+        ? previous.placement.gpus.filter((binding) => binding.pool !== pool)
         : [
-            ...prev.placement.gpus,
+            ...previous.placement.gpus,
             { pool: gpu.pool, pci_bus_id: gpu.pci_bus_id, gpu_uuid: gpu.gpu_uuid },
           ];
       return {
-        ...prev,
+        ...previous,
         placement: {
-          ...prev.placement,
-          gpus: next.length > 0 ? next : prev.placement.gpus,
+          ...previous.placement,
+          gpus: next.length > 0 ? next : previous.placement.gpus,
         },
       };
     });
   };
 
   const toggleLora = (loraId: string) => {
-    setDraft((prev) => {
-      if (!prev) return prev;
-      const exists = prev.runtime.loaded_loras.some((l) => l.lora_id === loraId);
+    setDraft((previous) => {
+      if (!previous) return previous;
+      const exists = previous.runtime.loaded_loras.some((lora) => lora.lora_id === loraId);
       const next = exists
-        ? prev.runtime.loaded_loras.filter((l) => l.lora_id !== loraId)
+        ? previous.runtime.loaded_loras.filter((lora) => lora.lora_id !== loraId)
         : [
-            ...prev.runtime.loaded_loras,
-            { id: prev.runtime.loaded_loras.length, lora_id: loraId, default_scale: 1.0 },
+            ...previous.runtime.loaded_loras,
+            { id: previous.runtime.loaded_loras.length, lora_id: loraId, default_scale: 1.0 },
           ];
-      return { ...prev, runtime: { ...prev.runtime, loaded_loras: next } };
+      return { ...previous, runtime: { ...previous.runtime, loaded_loras: next } };
     });
   };
 
   const parseStripParams = (raw: string): string[] =>
-    raw
-      .split(",")
-      .map((x) => x.trim())
-      .filter(Boolean);
+    raw.split(",").map((value) => value.trim()).filter(Boolean);
 
   const parseExtraArgs = (raw: string): string[] =>
     raw.trim() ? raw.trim().split(/\s+/) : [];
-
-  const commitTagInput = (current: RunConfig, raw: string): { draft: RunConfig; committed: boolean } => {
-    const tag = raw.trim();
-    if (!tag || (current.tags ?? []).includes(tag)) return { draft: current, committed: Boolean(tag) };
-    return { draft: { ...current, tags: [...(current.tags ?? []), tag] }, committed: true };
-  };
 
   const commitContextInput = (raw: string) => {
     const parsed = parseContextInput(raw);
     if (parsed !== null) {
       const clamped = Math.max(256, parsed);
-      setDraft((prev) =>
-        prev ? { ...prev, runtime: { ...prev.runtime, n_ctx: clamped } } : prev,
+      setDraft((previous) =>
+        previous ? { ...previous, runtime: { ...previous.runtime, n_ctx: clamped } } : previous,
       );
       setNCtxInput(String(clamped));
     } else {
@@ -285,15 +271,15 @@ export function ConfigInspector({
           ? [...(draft.tags ?? []), pendingTag]
           : [...(draft.tags ?? [])];
       if (pendingTag) setTagInput("");
-      const parsedCtx = parseContextInput(nCtxInput);
-      const finalCtx = parsedCtx !== null ? Math.max(256, parsedCtx) : draft.runtime.n_ctx;
-      setNCtxInput(String(finalCtx));
+      const parsedContext = parseContextInput(nCtxInput);
+      const finalContext = parsedContext !== null ? Math.max(256, parsedContext) : draft.runtime.n_ctx;
+      setNCtxInput(String(finalContext));
       const nextDraft: RunConfig = {
         ...draft,
         tags: finalTags,
         runtime: {
           ...draft.runtime,
-          n_ctx: finalCtx,
+          n_ctx: finalContext,
           strip_params: parseStripParams(stripParamsDraft),
           extra_args: parseExtraArgs(extraArgsDraft),
         },
@@ -301,10 +287,41 @@ export function ConfigInspector({
       setDraft(nextDraft);
       await onSaveConfig(nextDraft);
       onToast(`Saved ${nextDraft.display_name || nextDraft.config_id}`);
-    } catch (err) {
-      onToast(`Save failed: ${err instanceof Error ? err.message : String(err)}`);
+    } catch (error) {
+      onToast(`Save failed: ${error instanceof Error ? error.message : String(error)}`);
     } finally {
       setSaving(false);
+    }
+  };
+
+  const isDirty =
+    JSON.stringify(draft) !== JSON.stringify(config) ||
+    stripParamsDraft !== (config.runtime.strip_params.join(", ")) ||
+    extraArgsDraft !== (config.runtime.extra_args.join(" ")) ||
+    nCtxInput !== String(config.runtime.n_ctx);
+
+  const handleExport = async () => {
+    setExporting(true);
+    try {
+      const yaml = await api.exportConfigYaml(draft.config_id);
+      const blob = new Blob([yaml], { type: "application/x-yaml" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `${draft.config_id}.yaml`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+      onToast(
+        isDirty
+          ? `Exported saved ${draft.config_id}.yaml (unsaved edits not included)`
+          : `Exported ${draft.config_id}.yaml`,
+      );
+    } catch (error) {
+      onToast(`Export failed: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      setExporting(false);
     }
   };
 
@@ -315,57 +332,53 @@ export function ConfigInspector({
       aria-label={`Modify Config: ${draft.display_name || draft.config_id}`}
       className="fixed inset-0 z-50 flex justify-end"
       style={{ backgroundColor: "rgba(0,0,0,0.45)" }}
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose();
       }}
     >
       <div
         className="w-full max-w-xl h-full overflow-hidden border-l ch-divider flex flex-col"
         style={{ backgroundColor: "var(--ch-bg)" }}
       >
-        {/* Header */}
         <div className="shrink-0 p-5 border-b ch-divider flex items-start justify-between gap-3">
           <div className="space-y-1 min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
               <h2 className="text-base font-semibold truncate">
                 {draft.display_name || draft.config_id}
               </h2>
-              {pinnedRoles.map((pr) => {
-                const roleCol = resolveRoleColor(pr.color);
+              {pinnedRoles.map((role) => {
+                const color = resolveRoleColor(role.color);
                 return (
                   <span
-                    key={pr.id}
+                    key={role.id}
                     className="inline-flex items-center px-1.5 py-0.5 rounded-[4px] text-[11px] font-medium border"
                     style={{
-                      backgroundColor: `color-mix(in srgb, ${roleCol} 16%, transparent)`,
-                      borderColor: `color-mix(in srgb, ${roleCol} 36%, transparent)`,
-                      color: roleCol,
+                      backgroundColor: `color-mix(in srgb, ${color} 16%, transparent)`,
+                      borderColor: `color-mix(in srgb, ${color} 36%, transparent)`,
+                      color,
                     }}
                   >
-                    {pr.label}
+                    {role.label}
                   </span>
                 );
               })}
               {(draft.tags ?? [])
-                .filter((t) => !pinnedRoleIds.has(t.toLowerCase()))
+                .filter((tag) => !pinnedRoleIds.has(tag.toLowerCase()))
                 .map((tag) => {
                   const matched = findRoleByTag(apiRoles, tag);
-                  const matchedCol = matched ? resolveRoleColor(matched.color) : null;
+                  const color = matched ? resolveRoleColor(matched.color) : null;
                   return (
                     <span
                       key={tag}
                       className="px-1.5 py-0.5 rounded-[4px] text-[11px] font-mono border"
                       style={
-                        matchedCol
+                        color
                           ? {
-                              borderColor: `color-mix(in srgb, ${matchedCol} 45%, transparent)`,
-                              backgroundColor: `color-mix(in srgb, ${matchedCol} 7%, transparent)`,
-                              color: matchedCol,
+                              borderColor: `color-mix(in srgb, ${color} 45%, transparent)`,
+                              backgroundColor: `color-mix(in srgb, ${color} 7%, transparent)`,
+                              color,
                             }
-                          : {
-                              borderColor: "var(--ch-border)",
-                              color: "var(--ch-muted)",
-                            }
+                          : { borderColor: "var(--ch-border)", color: "var(--ch-muted)" }
                       }
                     >
                       {tag}
@@ -403,20 +416,23 @@ export function ConfigInspector({
           </button>
         </div>
 
-        {/* Single Consolidated Body */}
         <div className="p-5 space-y-4 flex-1 overflow-y-auto text-xs">
-          {/* Live Segmented Memory Budget Simulator */}
-          <div className="ch-card rounded-xl p-4">
-            <MemoryBar
-              sim={memorySim}
-              poolLabel={draft.placement.gpus.map((g) => g.pool).join("+") || "gpu0"}
+          <SectionCard title="Identity & Routing">
+            <IdentityAndRoutingSection
+              draft={draft}
+              setDraft={setDraft}
+              apiRoles={apiRoles}
+              suggestedTags={suggestedTags}
+              tagInput={tagInput}
+              setTagInput={setTagInput}
+              onPinToRole={onPinToRole}
+              onUnpinRole={onUnpinRole}
+              onToast={onToast}
             />
-          </div>
+          </SectionCard>
 
-          {/* Section 1: Run Settings */}
-          <div className="ch-card rounded-xl p-4 space-y-3.5">
-            <div className="font-semibold text-sm">Run Settings</div>
-            <GeneralAndPowerSection
+          <SectionCard title="Engine & Compute">
+            <EngineAndComputeSection
               draft={draft}
               setDraft={setDraft}
               engines={engines}
@@ -424,38 +440,35 @@ export function ConfigInspector({
               selectedEngine={selectedEngine}
               kvOptions={kvOptions}
               gpus={gpus}
-              settings={settings}
-              apiRoles={apiRoles}
-              suggestedTags={suggestedTags}
+              artifact={artifact}
               nCtxInput={nCtxInput}
               setNCtxInput={setNCtxInput}
-              tagInput={tagInput}
-              setTagInput={setTagInput}
-              commitTagInput={commitTagInput}
               commitContextInput={commitContextInput}
+              toggleGpuPool={toggleGpuPool}
+              memoryBar={
+                <MemoryBar
+                  sim={memorySim}
+                  poolLabel={draft.placement.gpus.map((binding) => binding.pool).join("+") || "gpu0"}
+                />
+              }
             />
-            <HardwareAndRuntimeSection
+          </SectionCard>
+
+          <SectionCard title="Companion Files">
+            <CompanionFilesSection
               draft={draft}
               setDraft={setDraft}
-              gpus={gpus}
-              templates={templates}
-              loras={loras}
-              compatibleLoras={compatibleLoras}
               selectedEngine={selectedEngine}
               artifact={artifact}
               family={family}
-              roles={roles}
-              toggleGpuPool={toggleGpuPool}
+              templates={templates}
+              loras={loras}
+              compatibleLoras={compatibleLoras}
               toggleLora={toggleLora}
-              onPinToRole={onPinToRole}
-              onUnpinRole={onUnpinRole}
-              onToast={onToast}
             />
-          </div>
+          </SectionCard>
 
-          {/* Section 2: Full Sampler & Output Settings */}
-          <div className="ch-card rounded-xl p-4 space-y-3.5">
-            <div className="font-semibold text-sm">Sampler &amp; Output Settings</div>
+          <SectionCard title="Sampler & Output">
             <SamplerSettingsSection
               draft={draft}
               setDraft={setDraft}
@@ -467,15 +480,32 @@ export function ConfigInspector({
               parseStripParams={parseStripParams}
               parseExtraArgs={parseExtraArgs}
             />
-          </div>
+          </SectionCard>
+
+          <SectionCard title="System & Scheduling">
+            <SystemAndSchedulingSection
+              draft={draft}
+              setDraft={setDraft}
+              hardware={hardware}
+              settings={settings}
+            />
+          </SectionCard>
         </div>
 
-        {/* Footer */}
         <div
           className="shrink-0 p-4 border-t ch-divider flex items-center justify-between gap-2 text-xs"
           style={{ backgroundColor: "var(--ch-sidebar)" }}
         >
           <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={exporting}
+              onClick={() => void handleExport()}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg ch-btn disabled:opacity-50"
+            >
+              <Download className="w-3.5 h-3.5" />
+              {exporting ? "Exporting..." : "Export"}
+            </button>
             <button
               type="button"
               onClick={() => onDuplicateConfig(draft)}
@@ -497,7 +527,7 @@ export function ConfigInspector({
             <button
               type="button"
               disabled={saving}
-              onClick={handleSave}
+              onClick={() => void handleSave()}
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg font-semibold ch-btn-primary"
             >
               <Save className="w-3.5 h-3.5" />
@@ -506,9 +536,7 @@ export function ConfigInspector({
             <button
               type="button"
               onClick={() => onToggleLaunch(draft, isLoaded)}
-              className={`inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg font-semibold cursor-pointer ${
-                isLoaded ? "ch-btn-running" : "ch-btn-launch"
-              }`}
+              className={`inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg font-semibold cursor-pointer ${isLoaded ? "ch-btn-running" : "ch-btn-launch"}`}
             >
               {isLoaded ? (
                 <>

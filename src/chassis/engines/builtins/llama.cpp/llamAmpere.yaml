@@ -26,6 +26,11 @@ provisioning:
       cmake_args: ["-DGGML_CUDA=ON", "-DLLAMA_BUILD_SERVER=ON"]
       stage_dir: "build/bin"
 
+accepts:
+  - format: "gguf"
+    companions:
+      decensor: { formats: ["gguf"], flag: "--decensor", when: "config.runtime.enable_abliteration" }
+
 launch:
   override_map:
     preset: { flag: "--preset", mode: "spread" }
@@ -58,6 +63,8 @@ launch:
     moe_cache: { flag: "--moe-cache" }
     cpu_moe: { flag_true: ["--cpu-moe"] }
     loop_effort_map: { flag: "--loop-effort-map" }
+    cvec_mode: { flag: "--cvec-mode" }
+    decensor_strength: { flag: "--decensor-strength" }
   p2p_disabled:
     args: ["--split-mode", "layer"]
     conflict_flags: ["--split-mode", "-sm"]

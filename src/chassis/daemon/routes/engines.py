@@ -82,6 +82,7 @@ def serialize_engine_summary(state: Any, engine_id: str) -> dict[str, Any]:
         "protocols": list(manifest.serving.protocols),
         "check_endpoint": manifest.serving.check_endpoint,
         "startup_timeout_s": manifest.serving.startup_timeout_s,
+        "has_reasoning": manifest.launch.reasoning_map is not None,
         "exclusive_gpu_pool_default": manifest.serving.exclusive_gpu_pool_default,
         "lora_capability": manifest.serving.lora_capability,
         "lora_routing_mode": manifest.serving.lora_routing_mode,

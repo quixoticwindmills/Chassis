@@ -101,7 +101,7 @@ def _find_all_companion_files(
     *,
     stem_prefix: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Discover sibling mmproj/vision/audio/media/drafter files in a model directory."""
+    """Discover sibling companion files in a model directory."""
     patterns: tuple[tuple[str, tuple[str, ...]], ...] = (
         ("mmproj", ("*mmproj*.gguf", "*mmproj*.safetensors", "*mmproj*.bin")),
         ("vision", ("*vision*.gguf", "*clip*.gguf", "*perception*.gguf")),
@@ -109,31 +109,39 @@ def _find_all_companion_files(
         ("media", ("*media*.gguf", "*projector*.gguf")),
         ("drafter", ("*draft*.gguf", "*dflash*.gguf", "*dflash*.basalt", "*mtp*.gguf")),
     )
+    abliteration_tokens = ("decensor", "abliterat", "control-vector", "control_vector", "cvec")
     discovered: list[dict[str, Any]] = []
     seen: set[str] = set()
     for search_dir in _companion_search_dirs(directory):
         allow_unprefixed = True
         if stem_prefix and search_dir == directory and _count_base_models_in_dir(search_dir) > 1:
             allow_unprefixed = False
+        candidates: list[tuple[str, Path]] = []
         for kind, globs in patterns:
             for pat in globs:
-                for match in sorted(search_dir.glob(pat)):
-                    if not match.is_file():
-                        continue
-                    if stem_prefix and not allow_unprefixed and not match.name.lower().startswith(stem_prefix):
-                        continue
-                    resolved = str(match.resolve())
-                    if resolved in seen:
-                        continue
-                    seen.add(resolved)
-                    discovered.append(
-                        {
-                            "kind": kind,
-                            "name": match.name,
-                            "path": resolved,
-                            "size_bytes": match.stat().st_size,
-                        }
-                    )
+                candidates.extend((kind, match) for match in search_dir.glob(pat))
+        for match in search_dir.iterdir():
+            if match.suffix.lower() == ".gguf" and any(
+                token in match.name.lower() for token in abliteration_tokens
+            ):
+                candidates.append(("abliteration", match))
+        for kind, match in sorted(candidates, key=lambda item: item[1].name.lower()):
+            if not match.is_file():
+                continue
+            if stem_prefix and not allow_unprefixed and not match.name.lower().startswith(stem_prefix):
+                continue
+            resolved = str(match.resolve())
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            discovered.append(
+                {
+                    "kind": kind,
+                    "name": match.name,
+                    "path": resolved,
+                    "size_bytes": match.stat().st_size,
+                }
+            )
     return discovered
 
 
@@ -152,6 +160,11 @@ def _is_companion_gguf_filename(name_lower: str) -> bool:
             "audio_encoder",
             "whisper",
             "dflash",
+            "decensor",
+            "abliterat",
+            "control-vector",
+            "control_vector",
+            "cvec",
             "-draft",
             "_draft",
             "-mtp",

@@ -43,6 +43,9 @@ def config_create(
     kv_v: Annotated[str | None, typer.Option("--kv-v", help="KV cache quant for V (overrides --kv-quant).")] = None,
     drafter: Annotated[Path | None, typer.Option("--drafter", help="Path to a speculative/DFlash draft model GGUF; enables drafter automatically.")] = None,
     mmproj: Annotated[Path | None, typer.Option("--mmproj", help="Path to a vision/multimodal projector file.")] = None,
+    abliteration: Annotated[str | None, typer.Option("--abliteration", help="Path to an abliteration/decensor/control-vector GGUF, or 'auto' for llamAmpere --decensor auto.")] = None,
+    abliteration_mode: Annotated[str, typer.Option("--abliteration-mode", help="Abliteration mode: auto, decensor, or control_vector.")] = "auto",
+    abliteration_scale: Annotated[float | None, typer.Option("--abliteration-scale", help="Optional abliteration strength/scale (-5.0 to 5.0).")] = None,
     engine_override: Annotated[list[str] | None, typer.Option("--engine-override", "--override", help="Repeatable KEY=VALUE engine config override (e.g. spec_type=draft-dflash).")] = None,
     extra_arg: Annotated[list[str] | None, typer.Option("--extra-arg", help="Repeatable raw CLI argument passed to the engine.")] = None,
     extra_env: Annotated[list[str] | None, typer.Option("--extra-env", help="Repeatable KEY=VALUE environment variable for the worker.")] = None,
@@ -74,6 +77,13 @@ def config_create(
         k_val, v_val = _parse_kv_quant(kv_quant, kv_k, kv_v)
         drafter_str = _resolve_companion_path(drafter, flag_name="--drafter")
         mmproj_str = _resolve_companion_path(mmproj, flag_name="--mmproj")
+        abliteration_str = (
+            "auto"
+            if abliteration == "auto"
+            else _resolve_companion_path(Path(abliteration), flag_name="--abliteration")
+            if abliteration is not None
+            else None
+        )
         overrides = _parse_key_value_items(engine_override, flag_name="--engine-override", coerce=True)
         env_map = _parse_key_value_items(extra_env, flag_name="--extra-env", coerce=False)
     except ValueError as exc:
@@ -82,14 +92,29 @@ def config_create(
     placement_kwargs: dict[str, Any] = {"gpus": gpu_bindings}
     if offload_strategy:
         placement_kwargs['offload_strategy'] = offload_strategy
+    family_default_tags: list[str] = []
+    if artifact:
+        families_cfg = store.load_model_families()
+        matched_fam = next((f for f in families_cfg.families if artifact in f.artifact_ids), None)
+        if matched_fam:
+            family_default_tags = list(matched_fam.default_tags)
+    merged_tags: list[str] = []
+    seen_tags: set[str] = set()
+    for raw_tag in [*family_default_tags, *(tag or [])]:
+        t = raw_tag.strip()
+        if t and t.lower() not in seen_tags:
+            seen_tags.add(t.lower())
+            merged_tags.append(t)
     cfg_kwargs: dict[str, Any] = {
         "config_id": config_id, "display_name": display_name or config_id,
         "artifact_id": artifact or "unknown", "engine_component": engine or "llama.cpp:baseline",
         "sandbox_profile": sandbox or settings.sandbox_default,
-        "tags": list(tag or []), "expose_in_api": expose_in_api, "power_profile": power_profile,
+        "tags": merged_tags, "expose_in_api": expose_in_api, "power_profile": power_profile,
         "placement": ConfigPlacement(**placement_kwargs),
         "runtime": ConfigRuntime(n_ctx=n_ctx, parallel=parallel, kv_quant=_KV(k=k_val, v=v_val),
             enable_drafter=bool(drafter_str), drafter_path=drafter_str, mmproj_path=mmproj_str,
+            enable_abliteration=bool(abliteration_str), abliteration_path=abliteration_str,
+            abliteration_mode=abliteration_mode, abliteration_scale=abliteration_scale,
             extra_args=list(extra_arg or []), engine_config_overrides=overrides, extra_env=env_map),
     }
     if reasoning_mode:
@@ -122,6 +147,10 @@ def config_configure(
     drafter: Annotated[Path | None, typer.Option("--drafter")] = None,
     no_drafter: Annotated[bool, typer.Option("--no-drafter", help="Disable and clear drafter_path on this config.")] = False,
     mmproj: Annotated[Path | None, typer.Option("--mmproj")] = None,
+    abliteration: Annotated[str | None, typer.Option("--abliteration", help="Path to an abliteration/decensor/control-vector GGUF, or 'auto'.")] = None,
+    no_abliteration: Annotated[bool, typer.Option("--no-abliteration", help="Disable and clear abliteration settings on this config.")] = False,
+    abliteration_mode: Annotated[str | None, typer.Option("--abliteration-mode", help="Abliteration mode: auto, decensor, or control_vector.")] = None,
+    abliteration_scale: Annotated[float | None, typer.Option("--abliteration-scale", help="Optional abliteration strength/scale (-5.0 to 5.0).")] = None,
     engine_override: Annotated[list[str] | None, typer.Option("--engine-override", "--override", help="Repeatable KEY=VALUE override (use KEY=null to remove).")] = None,
     extra_arg: Annotated[list[str] | None, typer.Option("--extra-arg", help="Replace extra_args with these repeatable raw CLI arguments.")] = None,
     extra_env: Annotated[list[str] | None, typer.Option("--extra-env", help="Repeatable KEY=VALUE worker env override.")] = None,
@@ -182,6 +211,23 @@ def config_configure(
             cfg.runtime.enable_drafter = True
         if mmproj is not None:
             cfg.runtime.mmproj_path = _resolve_companion_path(mmproj, flag_name='--mmproj')
+        if abliteration is not None and no_abliteration:
+            raise ValueError("Cannot pass both --abliteration and --no-abliteration")
+        if no_abliteration:
+            cfg.runtime.enable_abliteration = False
+            cfg.runtime.abliteration_path = None
+            cfg.runtime.abliteration_scale = None
+        elif abliteration is not None:
+            cfg.runtime.abliteration_path = (
+                "auto"
+                if abliteration == "auto"
+                else _resolve_companion_path(Path(abliteration), flag_name="--abliteration")
+            )
+            cfg.runtime.enable_abliteration = True
+        if abliteration_mode is not None:
+            cfg.runtime.abliteration_mode = abliteration_mode
+        if abliteration_scale is not None:
+            cfg.runtime.abliteration_scale = abliteration_scale
         if engine_override is not None:
             for k, v in _parse_key_value_items(engine_override, flag_name="--engine-override", coerce=True).items():
                 if v is None:
