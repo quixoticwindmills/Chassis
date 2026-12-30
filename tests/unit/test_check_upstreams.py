@@ -19,8 +19,10 @@ COMPAT_PATH = REPO_ROOT / "docs" / "upstream_compat.json"
 def _load_script_module():
     # scripts/check_upstreams.py still uses v1 names; alias them to v2 before exec.
     import chassis.core.models as _m
-    _m.SlotConfig = _m.RunConfig; _m.SlotGpuBinding = _m.ConfigGpuBinding
-    _m.SlotPlacement = _m.ConfigPlacement; _m.SlotRuntime = _m.ConfigRuntime
+    _m.SlotConfig = _m.RunConfig
+    _m.SlotGpuBinding = _m.ConfigGpuBinding
+    _m.SlotPlacement = _m.ConfigPlacement
+    _m.SlotRuntime = _m.ConfigRuntime
     _m.VirtualAlias = type("VirtualAlias", (), {})
     spec = importlib.util.spec_from_file_location("check_upstreams", SCRIPT_PATH)
     assert spec is not None and spec.loader is not None

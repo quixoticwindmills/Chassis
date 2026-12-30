@@ -16,18 +16,18 @@ from chassis.bench.runner import (
 )
 from chassis.core.config_store import ConfigStore
 from chassis.core.models import (
+    ApiRole,
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigScheduling,
     HardwareProfile,
     HostMemoryInfo,
     ModelArtifact,
     PluginManifest,
     PowerProfile,
-    ApiRole,
     RolesConfig,
-    SettingsConfig,
     RunConfig,
-    ConfigGpuBinding,
-    ConfigPlacement,
-    ConfigScheduling,
+    SettingsConfig,
     utc_now_iso,
 )
 from chassis.core.recovery import RecoveryJournalManager

@@ -16,11 +16,11 @@ import pytest
 
 from chassis.core.config_store import ConfigStore
 from chassis.core.models import (
-    RolesConfig,
-    SettingsConfig,
-    RunConfig,
     ConfigGpuBinding,
     ConfigPlacement,
+    RolesConfig,
+    RunConfig,
+    SettingsConfig,
 )
 from chassis.core.recovery import RecoveryJournalManager
 from chassis.core.secrets import SecretsStore

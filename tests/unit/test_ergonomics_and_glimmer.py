@@ -12,13 +12,13 @@ from typer.testing import CliRunner
 
 from chassis.cli.main import app
 from chassis.core.models import (
+    ConfigPlacement,
+    ConfigRuntime,
     GpuInfo,
     HardwareProfile,
     HostMemoryInfo,
     ModelArtifact,
     RunConfig,
-    ConfigPlacement,
-    ConfigRuntime,
 )
 from chassis.engines.declarative import DeclarativeEngineAdapter
 from chassis.engines.manifest import EngineManifest

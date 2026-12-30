@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
 import yaml
 
 from chassis.core.config_store import ConfigStore, read_json, read_yaml
@@ -68,7 +67,8 @@ def _settings(**over) -> dict:
 
 
 def test_slot_to_config_conversion_and_archive(tmp_path: Path) -> None:
-    ws = Workspace(tmp_path / "ws"); ws.ensure_layout()
+    ws = Workspace(tmp_path / "ws")
+    ws.ensure_layout()
     _write_yaml(ws.config_dir / "slots.d" / "muse-glimmer.yaml", _slot_yaml())
     report = migrate_workspace_v2(ws)
     assert report.migrated_configs == ["muse-glimmer"]
@@ -90,7 +90,8 @@ def test_slot_to_config_conversion_and_archive(tmp_path: Path) -> None:
 
 
 def test_slot_ready_with_calibration_stays_ready_and_expose_preserved(tmp_path: Path) -> None:
-    ws = Workspace(tmp_path / "ws"); ws.ensure_layout()
+    ws = Workspace(tmp_path / "ws")
+    ws.ensure_layout()
     _write_yaml(ws.config_dir / "slots.d" / "cal.yaml", _slot_yaml(
         slot_id="cal", role_id=None, expose_in_api=True,
         placement={"gpus": [], "calibrated_capacities_mib": {"gpu0": 12000}}))
@@ -104,7 +105,8 @@ def test_slot_ready_with_calibration_stays_ready_and_expose_preserved(tmp_path: 
 
 
 def test_slot_without_role_id_gets_empty_tags(tmp_path: Path) -> None:
-    ws = Workspace(tmp_path / "ws"); ws.ensure_layout()
+    ws = Workspace(tmp_path / "ws")
+    ws.ensure_layout()
     _write_yaml(ws.config_dir / "slots.d" / "plain.yaml", _slot_yaml(slot_id="plain", role_id=None, status="uncalibrated"))
     migrate_workspace_v2(ws)
     raw = read_yaml(ws.configs_dir / "plain.yaml")
@@ -112,7 +114,8 @@ def test_slot_without_role_id_gets_empty_tags(tmp_path: Path) -> None:
 
 
 def test_legacy_roles_and_settings_to_flat_v2(tmp_path: Path) -> None:
-    ws = Workspace(tmp_path / "ws"); ws.ensure_layout()
+    ws = Workspace(tmp_path / "ws")
+    ws.ensure_layout()
     _write_yaml(ws.config_dir / "slots.d" / "muse-glimmer.yaml", _slot_yaml())
     _write_yaml(ws.roles_yaml, _legacy_roles())
     _write_json(ws.settings_json, _settings())
@@ -133,7 +136,8 @@ def test_legacy_roles_and_settings_to_flat_v2(tmp_path: Path) -> None:
 
 
 def test_explicit_reconcile_aliases(tmp_path: Path) -> None:
-    ws = Workspace(tmp_path / "ws"); ws.ensure_layout()
+    ws = Workspace(tmp_path / "ws")
+    ws.ensure_layout()
     _write_yaml(ws.roles_yaml, _legacy_roles())
     _write_json(ws.settings_json, _settings())
     migrate_workspace_v2(ws, reconcile_role_aliases={"coder": "coding"})
@@ -143,7 +147,8 @@ def test_explicit_reconcile_aliases(tmp_path: Path) -> None:
 
 
 def test_unpinned_extra_role_from_metadata_only_not_created(tmp_path: Path) -> None:
-    ws = Workspace(tmp_path / "ws"); ws.ensure_layout()
+    ws = Workspace(tmp_path / "ws")
+    ws.ensure_layout()
     _write_json(ws.settings_json, _settings())
     report = migrate_workspace_v2(ws)
     assert report.roles_migrated is True
@@ -153,7 +158,8 @@ def test_unpinned_extra_role_from_metadata_only_not_created(tmp_path: Path) -> N
 
 
 def test_journal_paused_and_lease_targets(tmp_path: Path) -> None:
-    ws = Workspace(tmp_path / "ws"); ws.ensure_layout()
+    ws = Workspace(tmp_path / "ws")
+    ws.ensure_layout()
     _write_json(ws.recovery_journal_json, {
         "paused_slots": ["a", "b"], "paused_configs": ["b", "c"],
         "active_leases": {"l1": {"lease_id": "l1", "target_slot_id": "a"}, "l2": {"lease_id": "l2", "target_config_id": "x"}},
@@ -167,7 +173,8 @@ def test_journal_paused_and_lease_targets(tmp_path: Path) -> None:
 
 
 def test_second_run_strictly_idempotent(tmp_path: Path) -> None:
-    ws = Workspace(tmp_path / "ws"); ws.ensure_layout()
+    ws = Workspace(tmp_path / "ws")
+    ws.ensure_layout()
     _write_yaml(ws.config_dir / "slots.d" / "muse-glimmer.yaml", _slot_yaml())
     _write_yaml(ws.roles_yaml, _legacy_roles())
     _write_json(ws.settings_json, _settings())
@@ -184,7 +191,8 @@ def test_second_run_strictly_idempotent(tmp_path: Path) -> None:
 
 
 def test_empty_and_already_v2_workspace_noop(tmp_path: Path) -> None:
-    ws = Workspace(tmp_path / "ws"); ws.ensure_layout()
+    ws = Workspace(tmp_path / "ws")
+    ws.ensure_layout()
     assert migrate_workspace_v2(ws).changed is False
     store = ConfigStore(ws)
     store.save_config(RunConfig(config_id="c1", artifact_id="sha256:1", engine_component="llama.cpp:baseline"))
@@ -193,7 +201,8 @@ def test_empty_and_already_v2_workspace_noop(tmp_path: Path) -> None:
 
 
 def test_active_mode_fallback_to_first_mode(tmp_path: Path) -> None:
-    ws = Workspace(tmp_path / "ws"); ws.ensure_layout()
+    ws = Workspace(tmp_path / "ws")
+    ws.ensure_layout()
     _write_yaml(ws.roles_yaml, {"active_mode": "missing", "modes": {"only": {"roles": {"coding": "cfg-1"}}}})
     migrate_workspace_v2(ws)
     assert ConfigStore(ws).load_roles().get("coding").config_id == "cfg-1"

@@ -17,16 +17,16 @@ from typer.testing import CliRunner
 from chassis.bench.probes import ProbeStepMeasurement, run_max_context_probe
 from chassis.cli.main import power_app
 from chassis.core.models import (
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
     GpuInfo,
     HardwareProfile,
     HostMemoryInfo,
     ModelArtifact,
     RolesConfig,
-    SettingsConfig,
     RunConfig,
-    ConfigGpuBinding,
-    ConfigPlacement,
-    ConfigRuntime,
+    SettingsConfig,
 )
 from chassis.core.secrets import SecretsStore, apply_owner_only_acl, hash_api_key
 from chassis.core.workspace import Workspace

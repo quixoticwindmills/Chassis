@@ -8,16 +8,16 @@ from fastapi.testclient import TestClient
 
 from chassis.core.config_store import ConfigStore
 from chassis.core.models import (
+    ApiRole,
     ComponentLock,
     ComponentVersion,
-    KvQuant,
-    LoadedLora,
-    ApiRole,
-    RolesConfig,
-    RunConfig,
     ConfigGpuBinding,
     ConfigPlacement,
     ConfigRuntime,
+    KvQuant,
+    LoadedLora,
+    RolesConfig,
+    RunConfig,
     UpstreamLock,
 )
 from chassis.core.workspace import Workspace

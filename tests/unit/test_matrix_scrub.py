@@ -20,12 +20,12 @@ from chassis.bench.matrix import (
     import_external_matrix,
 )
 from chassis.core.models import (
+    ConfigGpuBinding,
+    ConfigPlacement,
     GpuInfo,
     HardwareProfile,
     HostMemoryInfo,
     ModelArtifact,
-    ConfigGpuBinding,
-    ConfigPlacement,
 )
 from chassis.hardware.power import PowerControlError, validate_power_targets
 

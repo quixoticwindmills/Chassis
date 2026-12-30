@@ -21,15 +21,15 @@ from typer.testing import CliRunner
 from chassis.cli.worker_cmds import register_worker_commands
 from chassis.core.config_store import ConfigStore
 from chassis.core.models import (
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
     GpuInfo,
     HardwareProfile,
     HostMemoryInfo,
     LoadedLora,
     ModelArtifact,
     RunConfig,
-    ConfigGpuBinding,
-    ConfigPlacement,
-    ConfigRuntime,
 )
 from chassis.core.workspace import Workspace
 from chassis.engines.base import LaunchSpec

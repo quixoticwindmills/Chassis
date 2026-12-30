@@ -15,10 +15,10 @@ import pytest
 
 from chassis.core.config_store import ConfigStore
 from chassis.core.models import (
+    ConfigRuntime,
     LoadedLora,
     ModelArtifact,
     RunConfig,
-    ConfigRuntime,
 )
 from chassis.core.secrets import SecretsStore
 from chassis.core.workspace import Workspace

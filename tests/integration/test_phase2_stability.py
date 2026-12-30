@@ -11,17 +11,17 @@ import pytest
 
 from chassis.core.config_store import ConfigStore
 from chassis.core.models import (
+    ApiRole,
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
     GpuInfo,
     HardwareProfile,
     HostMemoryInfo,
     KvQuant,
-    ApiRole,
     RolesConfig,
-    SettingsConfig,
     RunConfig,
-    ConfigGpuBinding,
-    ConfigPlacement,
-    ConfigRuntime,
+    SettingsConfig,
 )
 from chassis.core.recovery import AUTH_NOT_EXISTED_SENTINEL, RecoveryJournalManager
 from chassis.core.secrets import SecretsStore

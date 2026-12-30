@@ -205,10 +205,8 @@ class RouterClient:
         raw_data = payload.get("data")
         # Real llama-swap v285+ encodes `data` as a JSON string inside the outer JSON envelope
         if isinstance(raw_data, str) and raw_data.strip()[:1] in {"[", "{"}:
-            try:
+            with contextlib.suppress(json.JSONDecodeError):
                 raw_data = json.loads(raw_data)
-            except json.JSONDecodeError:
-                pass
         event_data = raw_data if isinstance(raw_data, dict) else payload
 
         if ev_type in ("ProcessStateChange", "modelStatus"):

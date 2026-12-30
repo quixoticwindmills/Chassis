@@ -21,15 +21,15 @@ from chassis.core.config_store import ConfigStore
 from chassis.core.models import (
     ComponentLock,
     ComponentVersion,
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
     GpuInfo,
     HardwareProfile,
     HostMemoryInfo,
     ModelArtifact,
-    SettingsConfig,
     RunConfig,
-    ConfigGpuBinding,
-    ConfigPlacement,
-    ConfigRuntime,
+    SettingsConfig,
     UpstreamLock,
 )
 from chassis.core.recovery import RecoveryJournalManager

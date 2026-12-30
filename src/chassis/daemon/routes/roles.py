@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -19,10 +20,8 @@ def _invalidate_configs_cache(state: Any) -> None:
 
 
 async def _apply_router_best_effort(state: Any) -> None:
-    try:
+    with contextlib.suppress(Exception):
         await state.apply_router_config(force=False)
-    except Exception:
-        pass
 
 
 def _validate_roles_against_configs(roles: RolesConfig, store: ConfigStore) -> None:

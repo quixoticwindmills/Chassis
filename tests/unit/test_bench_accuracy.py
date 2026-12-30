@@ -28,14 +28,14 @@ from chassis.bench.sanity import (
 )
 from chassis.bench.sse_metrics import measure_sse_completion
 from chassis.core.models import (
+    ConfigPlacement,
+    ConfigRuntime,
     GpuInfo,
     HardwareProfile,
     HostMemoryInfo,
     KvQuant,
     ModelArtifact,
     RunConfig,
-    ConfigPlacement,
-    ConfigRuntime,
 )
 
 

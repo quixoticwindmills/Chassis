@@ -9,14 +9,14 @@ from fastapi.testclient import TestClient
 
 from chassis.core.config_store import ConfigStore
 from chassis.core.models import (
+    ApiRole,
     PluginManifest,
     PluginRuntimeConfig,
     PluginUiConfig,
     PowerProfile,
-    ApiRole,
     RolesConfig,
-    SettingsConfig,
     RunConfig,
+    SettingsConfig,
 )
 from chassis.core.workspace import Workspace
 from chassis.daemon.app import create_app

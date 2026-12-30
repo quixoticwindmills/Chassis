@@ -2,17 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 from contextlib import asynccontextmanager
 from pathlib import Path
+from pathlib import Path as _Path
 from types import SimpleNamespace
 
 from fastapi.testclient import TestClient
+from typer.testing import CliRunner as _CliRunner
 
+from chassis.bench.runner import BenchmarkRunner
+from chassis.cli.main import app as _cli_app
 from chassis.core.config_store import ConfigStore
-from chassis.core.models import ApiRole, RolesConfig, RunConfig
+from chassis.core.models import ApiRole, PowerProfile, RolesConfig, RunConfig
 from chassis.core.workspace import Workspace
 from chassis.daemon.app import create_app
 from chassis.hardware.probe import probe_hardware
+from chassis.router.client import RouterEvent
+from chassis.updates.canary import run_engine_canary
 from tests.fakes.fake_llama_swap import validate_llama_swap_yaml
 from tests.fakes.fake_nvml import make_single_3090_nvml
 
@@ -133,18 +141,6 @@ def test_router_warm_config_and_role(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # Regression: v2 audit findings
 # ---------------------------------------------------------------------------
-
-import asyncio
-import inspect
-from pathlib import Path as _Path
-
-from typer.testing import CliRunner as _CliRunner
-
-from chassis.bench.runner import BenchmarkRunner
-from chassis.cli.main import app as _cli_app
-from chassis.core.models import PowerProfile, SettingsConfig
-from chassis.router.client import RouterEvent
-from chassis.updates.canary import run_engine_canary
 
 
 def test_cli_signatures_use_config_not_slot() -> None:

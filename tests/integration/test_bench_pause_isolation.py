@@ -17,14 +17,14 @@ from chassis.bench.matrix import query_local_matrix_rows
 from chassis.bench.runner import BenchmarkRunner
 from chassis.core.config_store import ConfigStore
 from chassis.core.models import (
-    HardwareProfile,
-    KvQuant,
-    RolesConfig,
-    SettingsConfig,
-    RunConfig,
     ConfigGpuBinding,
     ConfigPlacement,
     ConfigRuntime,
+    HardwareProfile,
+    KvQuant,
+    RolesConfig,
+    RunConfig,
+    SettingsConfig,
 )
 from chassis.core.recovery import RecoveryJournalManager
 from chassis.core.workspace import Workspace

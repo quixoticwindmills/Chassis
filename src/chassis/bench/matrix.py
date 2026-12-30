@@ -9,13 +9,13 @@ import re
 from typing import Any
 
 from chassis.core.models import (
+    ConfigPlacement,
+    ConfigRuntime,
     HardwareProfile,
     KvQuant,
     ModelArtifact,
     OffloadStrategy,
     RunConfig,
-    ConfigPlacement,
-    ConfigRuntime,
 )
 from chassis.db.engine import Database
 

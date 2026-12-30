@@ -10,11 +10,11 @@ from fastapi.testclient import TestClient
 
 from chassis.core.config_store import ConfigStore
 from chassis.core.models import (
-    RolesConfig,
-    SettingsConfig,
-    RunConfig,
     ConfigGpuBinding,
     ConfigPlacement,
+    RolesConfig,
+    RunConfig,
+    SettingsConfig,
 )
 from chassis.core.recovery import RecoveryJournalManager
 from chassis.core.secrets import SecretsStore, hash_api_key

@@ -6,11 +6,11 @@ from pathlib import Path
 
 from chassis.core.config_store import ConfigStore
 from chassis.core.models import (
-    HostMemoryInfo,
-    SettingsConfig,
-    RunConfig,
     ConfigGpuBinding,
     ConfigPlacement,
+    HostMemoryInfo,
+    RunConfig,
+    SettingsConfig,
 )
 from chassis.core.workspace import Workspace
 from chassis.hardware.drift import reconcile_hardware_drift

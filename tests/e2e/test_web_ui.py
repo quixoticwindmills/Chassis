@@ -17,11 +17,11 @@ import uvicorn
 from chassis.core.config_store import ConfigStore
 from chassis.core.models import (
     ApiRole,
-    RolesConfig,
-    SamplerSettings,
-    RunConfig,
     ConfigGpuBinding,
     ConfigPlacement,
+    RolesConfig,
+    RunConfig,
+    SamplerSettings,
 )
 from chassis.core.workspace import Workspace
 from chassis.daemon.app import create_app

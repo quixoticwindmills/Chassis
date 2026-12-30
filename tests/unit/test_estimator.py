@@ -14,15 +14,15 @@ from chassis.bench.estimator import (
 from chassis.bench.probes import ProbeStepMeasurement, run_max_context_probe
 from chassis.core.config_store import ConfigStore
 from chassis.core.models import (
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
     GpuInfo,
     HardwareProfile,
     HostMemoryInfo,
     KvQuant,
     ModelArtifact,
     RunConfig,
-    ConfigGpuBinding,
-    ConfigPlacement,
-    ConfigRuntime,
 )
 from chassis.core.workspace import Workspace
 

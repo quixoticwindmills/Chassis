@@ -17,12 +17,12 @@ from chassis.core.config_store import ConfigStore
 from chassis.core.hashing import sha256_file
 from chassis.core.models import (
     ComponentLock,
-    KvQuant,
-    SamplerSettings,
-    RunConfig,
     ConfigGpuBinding,
     ConfigPlacement,
     ConfigRuntime,
+    KvQuant,
+    RunConfig,
+    SamplerSettings,
     UpstreamLock,
 )
 from chassis.core.workspace import Workspace

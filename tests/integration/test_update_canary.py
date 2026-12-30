@@ -12,11 +12,11 @@ import pytest
 
 from chassis.core.config_store import ConfigStore
 from chassis.core.models import (
-    KvQuant,
-    RunConfig,
     ConfigGpuBinding,
     ConfigPlacement,
     ConfigRuntime,
+    KvQuant,
+    RunConfig,
 )
 from chassis.core.recovery import RecoveryJournalManager
 from chassis.core.workspace import Workspace

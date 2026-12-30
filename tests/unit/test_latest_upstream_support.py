@@ -12,14 +12,14 @@ import httpx
 import pytest
 
 from chassis.core.models import (
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
     GpuInfo,
     HardwareProfile,
     HostMemoryInfo,
     ModelArtifact,
     RunConfig,
-    ConfigGpuBinding,
-    ConfigPlacement,
-    ConfigRuntime,
 )
 from chassis.core.workspace import Workspace
 from chassis.engines.provisioner import _match_release_asset, _resolve_release_asset_sha256

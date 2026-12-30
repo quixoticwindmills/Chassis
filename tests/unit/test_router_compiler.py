@@ -10,15 +10,15 @@ import yaml
 
 from chassis.core.models import (
     ApiRole,
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
+    ConfigScheduling,
     GpuInfo,
     HardwareProfile,
     HostMemoryInfo,
     RolesConfig,
     RunConfig,
-    ConfigGpuBinding,
-    ConfigPlacement,
-    ConfigRuntime,
-    ConfigScheduling,
 )
 from chassis.core.workspace import Workspace
 from chassis.router.compiler import (
@@ -64,7 +64,8 @@ def _roles(**pins) -> RolesConfig:
 
 
 def test_compiler_pins_unlisted_default_and_auth(tmp_path: Path) -> None:
-    ws = Workspace(tmp_path / "ws"); ws.ensure_layout()
+    ws = Workspace(tmp_path / "ws")
+    ws.ensure_layout()
     ws.auth_yaml.write_text("roles: []\nkeys: []\n", encoding="utf-8")
     compiled = compile_llama_swap_config(
         workspace=ws, hw=_hw(), configs=[_config()], roles=_roles(coding="qwen4-35b-gpu1", chatting=None), target_os="posix")
@@ -87,7 +88,8 @@ def test_compiler_pins_unlisted_default_and_auth(tmp_path: Path) -> None:
 
 
 def test_expose_in_api_omits_unlisted(tmp_path: Path) -> None:
-    ws = Workspace(tmp_path / "ws"); ws.ensure_layout()
+    ws = Workspace(tmp_path / "ws")
+    ws.ensure_layout()
     compiled = compile_llama_swap_config(workspace=ws, hw=_hw(), configs=[_config(expose_in_api=True)], roles=RolesConfig())
     assert "unlisted" not in compiled.config["models"]["qwen4-35b-gpu1"]
     assert "profiles" not in compiled.config
@@ -95,7 +97,8 @@ def test_expose_in_api_omits_unlisted(tmp_path: Path) -> None:
 
 
 def test_multiple_roles_same_config(tmp_path: Path) -> None:
-    ws = Workspace(tmp_path / "ws"); ws.ensure_layout()
+    ws = Workspace(tmp_path / "ws")
+    ws.ensure_layout()
     compiled = compile_llama_swap_config(
         workspace=ws, hw=_hw(), configs=[_config()],
         roles=_roles(coding="qwen4-35b-gpu1", review="qwen4-35b-gpu1", chatting=None))
@@ -104,14 +107,16 @@ def test_multiple_roles_same_config(tmp_path: Path) -> None:
 
 
 def test_windows_cmd_stop(tmp_path: Path) -> None:
-    ws = Workspace(tmp_path / "ws"); ws.ensure_layout()
+    ws = Workspace(tmp_path / "ws")
+    ws.ensure_layout()
     compiled = compile_llama_swap_config(workspace=ws, hw=_hw(), configs=[_config()], roles=RolesConfig(), target_os="nt")
     stop = compiled.config["models"]["qwen4-35b-gpu1"]["cmdStop"]
     assert "_worker-stop" in stop and "--chassis-home" in stop and "--config" in stop
 
 
 def test_compiler_uncalibrated_never_emits_empty_capacities(tmp_path: Path) -> None:
-    ws = Workspace(tmp_path / "ws"); ws.ensure_layout()
+    ws = Workspace(tmp_path / "ws")
+    ws.ensure_layout()
     slot = RunConfig(config_id="uncal", status="uncalibrated", artifact_id="sha256:xyz",
                      engine_component="llama.cpp:baseline",
                      placement=ConfigPlacement(gpus=[ConfigGpuBinding(pool="gpu0", pci_bus_id="0000:09:00.0", gpu_uuid="GPU-0000")], calibrated_capacities_mib={}))
@@ -123,13 +128,15 @@ def test_compiler_uncalibrated_never_emits_empty_capacities(tmp_path: Path) -> N
 
 
 def test_global_uniqueness_config_vs_role(tmp_path: Path) -> None:
-    ws = Workspace(tmp_path / "ws"); ws.ensure_layout()
+    ws = Workspace(tmp_path / "ws")
+    ws.ensure_layout()
     with pytest.raises(RouterCompileError, match="Global identifier collision"):
         compile_llama_swap_config(workspace=ws, hw=_hw(), configs=[_config("coder")], roles=_roles(coder="coder"))
 
 
 def test_dangling_role_target(tmp_path: Path) -> None:
-    ws = Workspace(tmp_path / "ws"); ws.ensure_layout()
+    ws = Workspace(tmp_path / "ws")
+    ws.ensure_layout()
     with pytest.raises(RouterCompileError, match="Dangling role target"):
         compile_llama_swap_config(workspace=ws, hw=_hw(), configs=[_config()], roles=_roles(coding="missing-config"))
     # Disabled config is not a valid target
@@ -138,7 +145,8 @@ def test_dangling_role_target(tmp_path: Path) -> None:
 
 
 def test_validation_gate_and_staging(tmp_path: Path) -> None:
-    ws = Workspace(tmp_path / "ws"); ws.ensure_layout()
+    ws = Workspace(tmp_path / "ws")
+    ws.ensure_layout()
     compiled = compile_llama_swap_config(workspace=ws, hw=_hw(), configs=[_config("s1")], roles=RolesConfig())
     with pytest.raises(RouterValidationError, match="bad yaml"):
         stage_and_promote_router_config(workspace=ws, compiled=compiled, validator=lambda _p: (False, "bad yaml"))
@@ -153,7 +161,8 @@ def test_real_llama_swap_validate_if_present(tmp_path: Path) -> None:
     binary = shutil.which("llama-swap")
     if not binary:
         pytest.skip("llama-swap binary not on PATH")
-    ws = Workspace(tmp_path / "ws"); ws.ensure_layout()
+    ws = Workspace(tmp_path / "ws")
+    ws.ensure_layout()
     compiled = compile_llama_swap_config(workspace=ws, hw=_hw(), configs=[_config()], roles=_roles(coding="qwen4-35b-gpu1"))
     path = ws.llama_swap_yaml
     path.write_text(compiled.yaml_text, encoding="utf-8")

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from chassis.core.config_store import ConfigStore
-from chassis.core.models import SettingsConfig, RunConfig, ConfigGpuBinding, ConfigPlacement
+from chassis.core.models import ConfigGpuBinding, ConfigPlacement, RunConfig, SettingsConfig
 from chassis.core.workspace import Workspace
 from chassis.db.engine import Database
 from chassis.db.repos.audit_repo import AuditRepository

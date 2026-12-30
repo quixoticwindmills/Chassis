@@ -9,15 +9,15 @@ import pytest
 from chassis.core.config_store import ConfigStore
 from chassis.core.models import (
     ApiRole,
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
+    ConfigScheduling,
     KvQuant,
     LoadedLora,
     PluginManifest,
     RolesConfig,
     RunConfig,
-    ConfigGpuBinding,
-    ConfigPlacement,
-    ConfigRuntime,
-    ConfigScheduling,
     SettingsConfig,
     normalize_pci_bus_id,
 )

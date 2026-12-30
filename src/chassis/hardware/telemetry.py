@@ -12,7 +12,7 @@ from typing import Any
 import psutil
 
 from chassis.core.config_store import ConfigStore
-from chassis.core.models import SettingsConfig, RunConfig, normalize_pci_bus_id
+from chassis.core.models import RunConfig, SettingsConfig, normalize_pci_bus_id
 from chassis.db.engine import Database
 from chassis.db.repos.telemetry_repo import (
     GpuTelemetrySample,

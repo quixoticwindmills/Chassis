@@ -34,6 +34,7 @@ from chassis.core.recovery import (
 from chassis.core.secrets import SecretsStore
 from chassis.core.workspace import Workspace
 from chassis.daemon.routes import bench as bench_routes
+from chassis.daemon.routes import configs as configs_routes
 from chassis.daemon.routes import engines as engines_routes
 from chassis.daemon.routes import hardware as hardware_routes
 from chassis.daemon.routes import leases as leases_routes
@@ -42,7 +43,6 @@ from chassis.daemon.routes import plugins as plugins_routes
 from chassis.daemon.routes import provenance as provenance_routes
 from chassis.daemon.routes import roles as roles_routes
 from chassis.daemon.routes import router as router_routes
-from chassis.daemon.routes import configs as configs_routes
 from chassis.daemon.routes import system as system_routes
 from chassis.daemon.routes import updates as updates_routes
 from chassis.daemon.routes import ws as ws_routes

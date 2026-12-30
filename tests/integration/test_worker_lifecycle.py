@@ -15,13 +15,13 @@ import httpx
 import pytest
 
 from chassis.core.models import (
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
     GpuInfo,
     HardwareProfile,
     HostMemoryInfo,
     RunConfig,
-    ConfigGpuBinding,
-    ConfigPlacement,
-    ConfigRuntime,
 )
 from chassis.core.secrets import SecretsStore
 from chassis.core.workspace import Workspace

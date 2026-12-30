@@ -11,6 +11,9 @@ from fastapi.testclient import TestClient
 from chassis.core.models import (
     ComponentLock,
     ComponentVersion,
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
     GpuInfo,
     HardwareProfile,
     HostMemoryInfo,
@@ -18,12 +21,9 @@ from chassis.core.models import (
     LoadedLora,
     ModelArtifact,
     RolesConfig,
+    RunConfig,
     SamplerSettings,
     SettingsConfig,
-    RunConfig,
-    ConfigGpuBinding,
-    ConfigPlacement,
-    ConfigRuntime,
     UpstreamLock,
 )
 from chassis.core.workspace import Workspace, WorkspaceError

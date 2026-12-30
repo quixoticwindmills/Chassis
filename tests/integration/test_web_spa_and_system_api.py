@@ -7,13 +7,13 @@ from pathlib import Path
 from fastapi.testclient import TestClient
 
 from chassis.core.models import (
-    PowerProfile,
     ApiRole,
-    SamplerSettings,
-    SettingsConfig,
-    RunConfig,
     ConfigGpuBinding,
     ConfigPlacement,
+    PowerProfile,
+    RunConfig,
+    SamplerSettings,
+    SettingsConfig,
 )
 from chassis.core.workspace import Workspace
 from chassis.daemon.app import create_app
@@ -171,13 +171,12 @@ def test_adapters_wire_sampler_reasoning_mmproj_and_compiler_filters_non_api_rol
     import yaml
 
     from chassis.core.models import (
+        ConfigRuntime,
         GpuInfo,
         HardwareProfile,
         HostMemoryInfo,
         ModelArtifact,
-        ApiRole,
         RolesConfig,
-        ConfigRuntime,
     )
     from chassis.engines.registry import build_registry
     from chassis.router.compiler import compile_llama_swap_config

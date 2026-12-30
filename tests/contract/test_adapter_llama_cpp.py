@@ -8,15 +8,15 @@ from pathlib import Path
 import pytest
 
 from chassis.core.models import (
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
     GpuInfo,
     HardwareProfile,
     HostMemoryInfo,
     KvQuant,
     LoadedLora,
     RunConfig,
-    ConfigGpuBinding,
-    ConfigPlacement,
-    ConfigRuntime,
 )
 from chassis.engines.base import EngineAdapter
 from chassis.engines.registry import build_registry

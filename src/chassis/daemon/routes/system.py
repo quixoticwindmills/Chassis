@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac as _hmac
 from dataclasses import asdict
@@ -204,10 +205,8 @@ async def update_settings(body: SettingsConfig, request: Request) -> dict[str, A
         if body.router_auth_enabled is True and not state.workspace.auth_yaml.exists():
             state.secrets.ensure_router_admin_token()
             state.secrets.write_auth_keys([], include_admin=True)
-        try:
+        with contextlib.suppress(Exception):
             await state.apply_router_config(force=False)
-        except Exception:
-            pass
     await state.audit_repo.record(
         category="router",
         actor=request.scope.get("chassis_auth_actor", "user"),
@@ -324,10 +323,8 @@ async def create_router_api_key(body: RouterKeyCreateRequest, request: Request) 
     if settings.router_auth_enabled is False:
         updated = settings.model_copy(update={"router_auth_enabled": True})
         state.config_store.save_settings(updated)
-    try:
+    with contextlib.suppress(Exception):
         await state.apply_router_config(force=False)
-    except Exception:
-        pass
     return {"key": plaintext, "hash_prefix": hashed[:19]}
 
 
@@ -348,10 +345,8 @@ async def delete_router_api_key(hash_prefix: str, request: Request) -> dict[str,
     if len(remaining) == len(hashes):
         raise HTTPException(status_code=404, detail="Matching client API key not found")
     state.secrets.write_auth_keys(remaining, include_admin=True)
-    try:
+    with contextlib.suppress(Exception):
         await state.apply_router_config(force=False)
-    except Exception:
-        pass
     return {"deleted": hash_prefix, "remaining_count": len(remaining)}
 
 

@@ -12,15 +12,15 @@ import yaml
 
 from chassis.core.config_store import ConfigStore
 from chassis.core.models import (
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
     GpuInfo,
     HardwareProfile,
     HostMemoryInfo,
     KvQuant,
     ModelArtifact,
     RunConfig,
-    ConfigGpuBinding,
-    ConfigPlacement,
-    ConfigRuntime,
 )
 from chassis.core.workspace import Workspace
 from chassis.engines.base import EngineAdapter

@@ -17,18 +17,18 @@ from starlette.websockets import WebSocketDisconnect
 
 from chassis.core.config_store import ConfigStore
 from chassis.core.models import (
+    ApiRole,
     ComponentLock,
+    ConfigGpuBinding,
+    ConfigPlacement,
+    ConfigRuntime,
     GpuInfo,
     HardwareProfile,
     HostMemoryInfo,
     LeaseRecord,
-    ApiRole,
     RolesConfig,
-    SettingsConfig,
     RunConfig,
-    ConfigGpuBinding,
-    ConfigPlacement,
-    ConfigRuntime,
+    SettingsConfig,
     UpstreamLock,
     normalize_pci_bus_id,
 )

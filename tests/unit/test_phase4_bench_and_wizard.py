@@ -19,12 +19,12 @@ from chassis.cli.wizard.app import ChassisWizardApp
 from chassis.cli.wizard.state import WizardConfig, apply_wizard_config
 from chassis.core.config_store import ConfigStore
 from chassis.core.models import (
-    KvQuant,
-    SettingsConfig,
-    RunConfig,
     ConfigGpuBinding,
     ConfigPlacement,
     ConfigRuntime,
+    KvQuant,
+    RunConfig,
+    SettingsConfig,
 )
 from chassis.core.recovery import RecoveryJournalManager
 from chassis.core.workspace import Workspace
