@@ -874,9 +874,10 @@ const isBenchDropActive = benchDropRoleId === role.id && canDropOnBench;
                     );
                     onClearAllDrag();
                   }}
-                  className={`relative h-[48px] shrink-0 rounded-lg border ch-divider ch-card px-3 py-1.5 flex items-center justify-between gap-2.5 text-xs hover:brightness-105 transition select-none ${
+                  className={`relative h-[48px] shrink-0 rounded-lg border ch-card px-3 py-1.5 flex items-center justify-between gap-2.5 text-xs hover:brightness-105 transition select-none ${
                     canDragBenchRows ? "cursor-grab active:cursor-grabbing" : ""
                   } ${isDraggingRow ? "opacity-45" : ""}`}
+                  style={{ borderColor: roleCol }}
                 >
                   {rowDropBefore && (
                     <div
