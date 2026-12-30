@@ -38,7 +38,7 @@ interface EnginesPageProps {
   onOpenModelsForEngine: (component: string) => void;
   onOpenBenchmarksForEngine: (component: string) => void;
   onOpenVariant: (familyId: string, artifactId: string) => void;
-  onInspectConfig: (configId: string, tab: "overview" | "modify") => void;
+  onInspectConfig: (configId: string) => void;
   onRefreshAll: () => Promise<void>;
   onToast: (msg: string) => void;
 }
@@ -857,7 +857,7 @@ export function EnginesPage({
                 <button
                   key={s.config_id}
                   type="button"
-                  onClick={() => onInspectConfig(s.config_id, "overview")}
+                  onClick={() => onInspectConfig(s.config_id)}
                   className="ch-card ch-card-interactive rounded-xl p-3.5 text-left flex items-center justify-between gap-2"
                 >
                   <div className="min-w-0">

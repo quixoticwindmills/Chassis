@@ -7,18 +7,23 @@ import {
   Copy,
   Download,
   Gauge,
+  GripVertical,
   Loader2,
-  MessageSquare,
   Package,
   Play,
+  Plus,
   Power,
   RefreshCw,
+  Search,
   SlidersHorizontal,
   Square,
+  Star,
   Terminal,
+  X,
   Zap,
 } from "lucide-react";
 import { api } from "../api/client";
+import { resolveRoleColor } from "../utils/format";
 import type {
   DownloadJob,
   RolesConfig,
@@ -62,13 +67,30 @@ interface ServingDrawerProps {
   onResumeAll: () => void | Promise<void>;
   onLoadConfig: (config: RunConfig) => void | Promise<void>;
   onStopConfig: (configId: string) => void | Promise<void>;
-  onTestConfig: (configId: string) => void;
+  onInspectConfig: (configId: string) => void;
   onOpenConnect: () => void;
   onActivatePowerProfile?: (profileId: string) => Promise<void>;
 }
 
+const QUICK_SWITCH_MIN_SLOTS = 4;
+const EMPTY_SLOT_BORDER = "color-mix(in srgb, var(--ch-muted) 50%, var(--ch-border))";
+const QUICK_SWITCH_EXTRAS_STORAGE = "chassis.quickSwitchExtras";
+const QUICK_SWITCH_ORDER_STORAGE = "chassis.quickSwitchOrder";
+
+function readStringListStorage(key: string): string[] {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
 function configAccentColor(config: RunConfig, roles: RolesConfig | null): string | null {
-  return roles?.roles.find((r) => r.config_id === config.config_id)?.color ?? null;
+  const raw = roles?.roles.find((r) => r.config_id === config.config_id)?.color;
+  return raw ? resolveRoleColor(raw) : null;
 }
 function pinnedRolesFor(config: RunConfig, roles: RolesConfig | null) {
   return (roles?.roles ?? []).filter((r) => r.config_id === config.config_id);
@@ -76,7 +98,26 @@ function pinnedRolesFor(config: RunConfig, roles: RolesConfig | null) {
 function RoleBadges({ config, roles }: { config: RunConfig; roles: RolesConfig | null }) {
   const rs = pinnedRolesFor(config, roles);
   if (!rs.length) return null;
-  return <span className="flex gap-1 flex-wrap">{rs.map((r) => <span key={r.id} className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-medium" style={{ backgroundColor: `color-mix(in srgb, ${r.color} 18%, transparent)`, color: r.color }}><span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: r.color }} />{r.label}</span>)}</span>;
+  return (
+    <div className="flex gap-1 flex-wrap mt-1">
+      {rs.map((r) => {
+        const col = resolveRoleColor(r.color);
+        return (
+          <span
+            key={r.id}
+            className="inline-flex items-center px-1.5 py-0.5 rounded-[4px] text-[10px] font-medium border leading-none"
+            style={{
+              backgroundColor: `color-mix(in srgb, ${col} 16%, transparent)`,
+              borderColor: `color-mix(in srgb, ${col} 38%, transparent)`,
+              color: col,
+            }}
+          >
+            {r.label}
+          </span>
+        );
+      })}
+    </div>
+  );
 }
 
 function isActiveStatus(status: string): boolean {
@@ -126,7 +167,7 @@ export function ServingDrawer({
   onResumeAll,
   onLoadConfig,
   onStopConfig,
-  onTestConfig,
+  onInspectConfig,
   onOpenConnect,
   onActivatePowerProfile,
 }: ServingDrawerProps) {
@@ -147,6 +188,51 @@ export function ServingDrawer({
   const [benchRuns, setBenchRuns] = useState<BenchmarkRunItem[]>([]);
   const [updates, setUpdates] = useState<UpdatesPayload | null>(null);
   const [loadingJobs, setLoadingJobs] = useState(false);
+
+  // Curated Quick Switch extras + drag-reorder state (all API role configs are always auto-included)
+  const [quickSwitchExtras, setQuickSwitchExtras] = useState<string[]>(() =>
+    readStringListStorage(QUICK_SWITCH_EXTRAS_STORAGE),
+  );
+  const [quickSwitchOrder, setQuickSwitchOrder] = useState<string[]>(() =>
+    readStringListStorage(QUICK_SWITCH_ORDER_STORAGE),
+  );
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerSearch, setPickerSearch] = useState("");
+  const [dragRowId, setDragRowId] = useState<string | null>(null);
+  const [rowDropTarget, setRowDropTarget] = useState<{
+    id: string;
+    pos: "before" | "after";
+  } | null>(null);
+  const [externalDropOver, setExternalDropOver] = useState(false);
+
+  const persistQuickSwitchExtras = (next: string[]) => {
+    setQuickSwitchExtras(next);
+    try {
+      window.localStorage.setItem(QUICK_SWITCH_EXTRAS_STORAGE, JSON.stringify(next));
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const persistQuickSwitchOrder = (next: string[]) => {
+    setQuickSwitchOrder(next);
+    try {
+      window.localStorage.setItem(QUICK_SWITCH_ORDER_STORAGE, JSON.stringify(next));
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const addQuickSwitchExtra = (configId: string) => {
+    if (!quickSwitchExtras.includes(configId)) {
+      persistQuickSwitchExtras([...quickSwitchExtras, configId]);
+    }
+  };
+
+  const removeQuickSwitchExtra = (configId: string) => {
+    persistQuickSwitchExtras(quickSwitchExtras.filter((id) => id !== configId));
+    persistQuickSwitchOrder(quickSwitchOrder.filter((id) => id !== configId));
+  };
 
   useEffect(() => {
     if (!confirmUnload) return;
@@ -219,7 +305,61 @@ export function ServingDrawer({
 
   const enabledConfigs = configs.filter((s) => s.enabled);
   const activeConfigs = enabledConfigs.filter((s) => activeSet.has(s.config_id));
-  const inactiveConfigs = enabledConfigs.filter((s) => !activeSet.has(s.config_id));
+
+  // Quick Switch list: automatically includes every API-role-pinned config + user-added extras
+  const rolePinnedIds: string[] = [];
+  for (const r of roles?.roles ?? []) {
+    if (r.config_id && !rolePinnedIds.includes(r.config_id)) {
+      rolePinnedIds.push(r.config_id);
+    }
+  }
+  const rolePinnedSet = new Set(rolePinnedIds);
+  const quickSwitchIdSet = new Set<string>([...rolePinnedIds, ...quickSwitchExtras]);
+  const orderRank = new Map(quickSwitchOrder.map((id, idx) => [id, idx]));
+  const roleRank = new Map(rolePinnedIds.map((id, idx) => [id, idx]));
+  const quickSwitchConfigs = enabledConfigs
+    .filter((s) => quickSwitchIdSet.has(s.config_id))
+    .sort((a, b) => {
+      const oa = orderRank.get(a.config_id);
+      const ob = orderRank.get(b.config_id);
+      if (oa !== undefined && ob !== undefined) return oa - ob;
+      if (oa !== undefined) return -1;
+      if (ob !== undefined) return 1;
+      const ra = roleRank.get(a.config_id);
+      const rb = roleRank.get(b.config_id);
+      if (ra !== undefined && rb !== undefined) return ra - rb;
+      if (ra !== undefined) return -1;
+      if (rb !== undefined) return 1;
+      return (a.display_name || a.config_id).localeCompare(b.display_name || b.config_id);
+    });
+  const emptyQuickSwitchSlots = Math.max(0, QUICK_SWITCH_MIN_SLOTS - quickSwitchConfigs.length);
+
+  const pickerCandidates = enabledConfigs
+    .filter((s) => {
+      if (quickSwitchIdSet.has(s.config_id)) return false;
+      const q = pickerSearch.trim().toLowerCase();
+      if (!q) return true;
+      return `${s.display_name ?? ""} ${s.config_id} ${s.engine_component} ${(s.tags ?? []).join(" ")}`
+        .toLowerCase()
+        .includes(q);
+    })
+    .sort((a, b) => {
+      if (a.starred !== b.starred) return a.starred ? -1 : 1;
+      return (a.display_name || a.config_id).localeCompare(b.display_name || b.config_id);
+    });
+
+  const handleReorderQuickSwitch = (targetId: string, pos: "before" | "after") => {
+    if (!dragRowId || dragRowId === targetId) return;
+    const ids = quickSwitchConfigs.map((c) => c.config_id);
+    const fromIdx = ids.indexOf(dragRowId);
+    if (fromIdx < 0) return;
+    const next = [...ids];
+    const [moved] = next.splice(fromIdx, 1);
+    const targetIdx = next.indexOf(targetId);
+    if (targetIdx < 0) return;
+    next.splice(pos === "before" ? targetIdx : targetIdx + 1, 0, moved);
+    persistQuickSwitchOrder(next);
+  };
 
   const rawRouterHost = settings?.lan_enabled ? window.location.hostname : settings?.router_host || "127.0.0.1";
   const routerHost = rawRouterHost === "0.0.0.0" || rawRouterHost === "::" || rawRouterHost === "[::]" ? "127.0.0.1" : rawRouterHost;
@@ -384,7 +524,13 @@ export function ServingDrawer({
             </span>
           </div>
           {activeConfigs.length === 0 && activeIds.length === 0 ? (
-            <div className="rounded-xl border border-dashed ch-divider p-3.5 text-center text-xs text-[var(--ch-muted)]">
+            <div
+              className="rounded-xl border p-3.5 text-center text-xs text-[var(--ch-muted)]"
+              style={{
+                backgroundColor: "color-mix(in srgb, var(--ch-bg) 84%, transparent)",
+                borderColor: EMPTY_SLOT_BORDER,
+              }}
+            >
               No models in VRAM right now.
             </div>
           ) : (
@@ -412,8 +558,8 @@ export function ServingDrawer({
                     className="rounded-xl border p-3 space-y-2"
                     style={{
                       borderColor: `color-mix(in srgb, ${toneVar} 38%, transparent)`,
-                      borderLeftWidth: "2px",
-                      borderLeftColor: isStopping || isLoading ? toneVar : (accentHex ?? "var(--ch-border)"),
+                      borderLeftWidth: accentHex ? "3px" : undefined,
+                      borderLeftColor: accentHex ?? undefined,
                       backgroundColor: `color-mix(in srgb, ${toneVar} 5%, var(--ch-card))`,
                     }}
                   >
@@ -433,18 +579,18 @@ export function ServingDrawer({
                           )}
                           <span className="text-xs font-semibold truncate">
                             {s.display_name || s.config_id}
-                          <RoleBadges config={s} roles={roles} />
                           </span>
                         </div>
                         <span
-                          className={`px-1.5 py-0.5 rounded-full text-[10px] font-medium shrink-0 ${
+                          className={`px-1.5 py-0.5 rounded-[4px] text-[10px] font-medium shrink-0 ${
                             isStopping ? "ch-pill-err" : isLoading ? "ch-pill-warn" : "ch-pill-ok"
                           }`}
                         >
                           {isStopping ? "Unloading" : isLoading ? "Loading" : "Loaded"}
                         </span>
                       </div>
-                      <div className="text-[11px] font-mono text-[var(--ch-muted)] mt-0.5 truncate">
+                      <RoleBadges config={s} roles={roles} />
+                      <div className="text-[11px] font-mono text-[var(--ch-muted)] mt-1 truncate">
                         {shortEngine(s.engine_component)} · {placementBadge(s)} ·{" "}
                         {Math.round(s.runtime.n_ctx / 1024)}K · {stateLabel}
                       </div>
@@ -453,18 +599,11 @@ export function ServingDrawer({
                     <div className="flex items-center gap-1.5 pt-0.5">
                       <button
                         type="button"
-                        disabled={isLoading || isStopping}
-                        onClick={() => onTestConfig(s.config_id)}
-                        title={
-                          isStopping
-                            ? "Model is unloading"
-                            : isLoading
-                              ? "Wait until model finishes loading"
-                              : "Test model"
-                        }
-                        className="flex-1 inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-[11px] ch-btn disabled:opacity-45 disabled:cursor-not-allowed"
+                        onClick={() => onInspectConfig(s.config_id)}
+                        title="Modify config settings"
+                        className="flex-1 inline-flex items-center justify-center gap-1 rounded-md px-2 py-1 text-[11px] ch-btn"
                       >
-                        <MessageSquare className="h-3 w-3" /> Test
+                        <SlidersHorizontal className="h-3 w-3" /> Modify
                       </button>
                       <button
                         type="button"
@@ -558,65 +697,253 @@ export function ServingDrawer({
           )}
         </div>
 
-        {/* Quick Switch List */}
-        <div className="border-t ch-divider pt-3 space-y-2">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ch-muted)]">
-            Quick Switch ({inactiveConfigs.length})
-          </div>
-          {inactiveConfigs.length === 0 ? (
-            <div className="text-xs text-[var(--ch-muted)]">
-              {enabledConfigs.length === 0
-                ? "Create a Config on the Models page."
-                : "All configured Configs are loaded."}
+        {/* Quick Switch List (auto-includes API Role configs + curatable extras, min 3 slots, scrollable) */}
+        <div
+          className="relative border-t ch-divider pt-3 space-y-2 rounded-lg transition"
+          style={
+            externalDropOver
+              ? {
+                  outline: "2px dashed var(--ch-accent)",
+                  outlineOffset: "4px",
+                }
+              : undefined
+          }
+          onDragOver={(e) => {
+            if (dragRowId) return;
+            if (!e.dataTransfer.types.includes("application/x-chassis-config")) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = "copy";
+            setExternalDropOver(true);
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setExternalDropOver(false);
+            }
+          }}
+          onDrop={(e) => {
+            if (dragRowId) return;
+            const droppedId = e.dataTransfer.getData("application/x-chassis-config");
+            setExternalDropOver(false);
+            if (!droppedId) return;
+            e.preventDefault();
+            if (enabledConfigs.some((c) => c.config_id === droppedId)) {
+              addQuickSwitchExtra(droppedId);
+            }
+          }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ch-muted)]">
+              Quick Switch ({quickSwitchConfigs.length})
             </div>
-          ) : (
-            <div className="space-y-1.5">
-              {inactiveConfigs.map((s) => {
-                const isBusy = loadingConfigId === s.config_id;
-                const accentHex = configAccentColor(s, roles);
-                return (
-                  <div
-                    key={s.config_id}
-                    className="rounded-lg border ch-divider px-2.5 py-2 flex items-center justify-between gap-2 transition ch-card"
-                    style={{
-                      borderLeftWidth: "2px",
-                      borderLeftColor: accentHex ?? "var(--ch-border)",
-                    }}
-                  >
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span
-                          className="h-1.5 w-1.5 rounded-full shrink-0"
-                          style={{ backgroundColor: accentHex ?? "var(--ch-border)" }}
-                        />
-                        <span className="text-xs font-medium truncate">
-                          {s.display_name || s.config_id}
-                          <RoleBadges config={s} roles={roles} />
-                        </span>
-                      </div>
-                      <div className="text-[10px] font-mono text-[var(--ch-muted)] pl-3 truncate">
+            <button
+              type="button"
+              onClick={() => {
+                setPickerSearch("");
+                setPickerOpen(true);
+              }}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] ch-btn cursor-pointer"
+              title="Add a Config to Quick Switch"
+            >
+              <Plus className="h-3 w-3" />
+              <span>Add</span>
+            </button>
+          </div>
+
+          <div className="max-h-64 overflow-y-auto pr-0.5 space-y-1.5">
+            {quickSwitchConfigs.map((s) => {
+              const isRolePinned = rolePinnedSet.has(s.config_id);
+              const accentHex = configAccentColor(s, roles);
+              const rawState = modelStates[s.config_id];
+              const isReady = isModelReadyState(rawState);
+              const isBusy =
+                loadingConfigId === s.config_id || (!isReady && isModelLoadingState(rawState));
+              const isDragging = dragRowId === s.config_id;
+              const dropBefore =
+                dragRowId !== null &&
+                dragRowId !== s.config_id &&
+                rowDropTarget?.id === s.config_id &&
+                rowDropTarget.pos === "before";
+              const dropAfter =
+                dragRowId !== null &&
+                dragRowId !== s.config_id &&
+                rowDropTarget?.id === s.config_id &&
+                rowDropTarget.pos === "after";
+
+              return (
+                <div
+                  key={s.config_id}
+                  draggable={quickSwitchConfigs.length > 1}
+                  onDragStart={(e) => {
+                    const target = e.target as HTMLElement | null;
+                    if (target?.closest("button, input, select, a")) {
+                      e.preventDefault();
+                      return;
+                    }
+                    setDragRowId(s.config_id);
+                    e.dataTransfer.effectAllowed = "move";
+                    e.dataTransfer.setData("text/plain", s.config_id);
+                  }}
+                  onDragEnd={() => {
+                    setDragRowId(null);
+                    setRowDropTarget(null);
+                  }}
+                  onDragOver={(e) => {
+                    if (!dragRowId || dragRowId === s.config_id) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    e.dataTransfer.dropEffect = "move";
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const pos: "before" | "after" =
+                      e.clientY < rect.top + rect.height / 2 ? "before" : "after";
+                    setRowDropTarget((cur) =>
+                      cur?.id === s.config_id && cur.pos === pos ? cur : { id: s.config_id, pos },
+                    );
+                  }}
+                  onDragLeave={(e) => {
+                    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                      setRowDropTarget((cur) => (cur?.id === s.config_id ? null : cur));
+                    }
+                  }}
+                  onDrop={(e) => {
+                    if (!dragRowId || dragRowId === s.config_id) return;
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const pos =
+                      rowDropTarget?.id === s.config_id ? rowDropTarget.pos : "after";
+                    handleReorderQuickSwitch(s.config_id, pos);
+                    setDragRowId(null);
+                    setRowDropTarget(null);
+                  }}
+                  className={`relative rounded-lg border ch-divider px-2.5 py-2 flex items-center justify-between gap-2 transition ch-card select-none ${
+                    quickSwitchConfigs.length > 1 ? "cursor-grab active:cursor-grabbing" : ""
+                  } ${isDragging ? "opacity-45" : ""}`}
+                  style={
+                    isRolePinned && accentHex
+                      ? {
+                          borderLeftWidth: "3px",
+                          borderLeftColor: accentHex,
+                        }
+                      : undefined
+                  }
+                >
+                  {dropBefore && (
+                    <div
+                      className="absolute -top-1 inset-x-1 h-0.5 rounded-full pointer-events-none"
+                      style={{ backgroundColor: "var(--ch-accent)" }}
+                    />
+                  )}
+                  {dropAfter && (
+                    <div
+                      className="absolute -bottom-1 inset-x-1 h-0.5 rounded-full pointer-events-none"
+                      style={{ backgroundColor: "var(--ch-accent)" }}
+                    />
+                  )}
+
+                  <div className="flex items-start gap-1.5 min-w-0 flex-1">
+                    {quickSwitchConfigs.length > 1 && (
+                      <GripVertical className="h-3.5 w-3.5 text-[var(--ch-muted)] shrink-0 mt-0.5 opacity-55" />
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <button
+                        type="button"
+                        onClick={() => onInspectConfig(s.config_id)}
+                        className="block max-w-full text-left text-xs font-medium truncate hover:underline cursor-pointer"
+                        title="Open Config editor"
+                      >
+                        {s.display_name || s.config_id}
+                      </button>
+                      <RoleBadges config={s} roles={roles} />
+                      <div className="text-[10px] font-mono text-[var(--ch-muted)] mt-0.5 truncate">
                         {shortEngine(s.engine_component)} · {placementBadge(s)} ·{" "}
                         {Math.round(s.runtime.n_ctx / 1024)}K
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      disabled={loadingConfigId !== null}
-                      onClick={() => handleLoad(s)}
-                      className="shrink-0 flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-medium ch-btn disabled:opacity-50"
-                    >
-                      {isBusy ? (
-                        <Loader2 className="h-3 w-3 animate-spin" />
-                      ) : (
-                        <Play className="h-3 w-3" />
-                      )}
-                      {isBusy ? "Loading" : "Load"}
-                    </button>
                   </div>
-                );
-              })}
-            </div>
-          )}
+
+                  <div className="flex items-center gap-1 shrink-0">
+                    {isReady ? (
+                      <button
+                        type="button"
+                        onClick={() => handleStopConfig(s.config_id)}
+                        className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium ch-btn-running cursor-pointer"
+                        title="Model is loaded — click to unload"
+                      >
+                        <Square className="h-2.5 w-2.5 fill-current" />
+                        <span>Loaded</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={loadingConfigId !== null}
+                        onClick={() => handleLoad(s)}
+                        className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11px] font-semibold cursor-pointer disabled:opacity-50 ${
+                          isBusy ? "ch-pill-warn cursor-wait" : "ch-btn-launch"
+                        }`}
+                      >
+                        {isBusy ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Play className="h-3 w-3 fill-current" />
+                        )}
+                        <span>{isBusy ? "Loading" : "Load"}</span>
+                      </button>
+                    )}
+
+                    {!isRolePinned && (
+                      <button
+                        type="button"
+                        onClick={() => removeQuickSwitchExtra(s.config_id)}
+                        className="p-1 rounded ch-btn-ghost cursor-pointer"
+                        title="Remove from Quick Switch"
+                        aria-label={`Remove ${s.display_name || s.config_id} from Quick Switch`}
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+
+            {/* Pad up to 4 slots with clickable flat light-grey bordered empty slots */}
+            {Array.from({ length: emptyQuickSwitchSlots }).map((_, idx) => (
+              <button
+                key={`empty-qs-${idx}`}
+                type="button"
+                onClick={() => {
+                  setPickerSearch("");
+                  setPickerOpen(true);
+                }}
+                className="w-full h-12 rounded-lg border px-3 flex items-center justify-center gap-1.5 text-[11px] text-[var(--ch-muted)] hover:text-[var(--ch-fg)] hover:brightness-110 transition cursor-pointer shadow-inner"
+                style={{
+                  backgroundColor: "color-mix(in srgb, var(--ch-bg) 84%, transparent)",
+                  borderColor: EMPTY_SLOT_BORDER,
+                }}
+              >
+                <Plus className="h-3 w-3 shrink-0" />
+                <span>Empty quick switch slot</span>
+              </button>
+            ))}
+
+            {/* Trailing add slot when already >= 4 items */}
+            {emptyQuickSwitchSlots === 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPickerSearch("");
+                  setPickerOpen(true);
+                }}
+                className="w-full py-1.5 px-3 rounded-lg border flex items-center justify-center gap-1.5 text-[11px] text-[var(--ch-muted)] hover:text-[var(--ch-fg)] hover:brightness-110 transition cursor-pointer"
+                style={{
+                  backgroundColor: "color-mix(in srgb, var(--ch-bg) 84%, transparent)",
+                  borderColor: EMPTY_SLOT_BORDER,
+                }}
+              >
+                <Plus className="h-3 w-3" />
+                <span>Add to Quick Switch</span>
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Live Endpoint & Quick Connect */}
@@ -647,23 +974,26 @@ export function ServingDrawer({
           </button>
         </div>
 
-        {/* Collapsible Rig Controls (Power) (Mode + Power Profile) */}
-        <div className="border-t ch-divider pt-2.5 text-xs">
-          <button
-            type="button"
-            onClick={() => setControlsOpen((o) => !o)}
-            className="w-full flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[var(--ch-muted)] hover:text-[var(--ch-fg)]"
-          >
-            <span className="inline-flex items-center gap-1.5">
-              <SlidersHorizontal className="h-3 w-3" /> Rig Controls (Power)
-            </span>
-            {controlsOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-          </button>
+        {/* Collapsible Rig Controls (Power) — only rendered when power control is enabled */}
+        {powerEnabled && settings && (
+          <div className="border-t ch-divider pt-2.5 text-xs">
+            <button
+              type="button"
+              onClick={() => setControlsOpen((o) => !o)}
+              className="w-full flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[var(--ch-muted)] hover:text-[var(--ch-fg)] cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <SlidersHorizontal className="h-3 w-3" /> Rig Controls (Power)
+              </span>
+              {controlsOpen ? (
+                <ChevronDown className="h-3.5 w-3.5" />
+              ) : (
+                <ChevronRight className="h-3.5 w-3.5" />
+              )}
+            </button>
 
-          {controlsOpen && (
-            <div className="mt-2.5 space-y-2.5">
-
-              {powerEnabled && settings && (
+            {controlsOpen && (
+              <div className="mt-2.5 space-y-2.5">
                 <div className="space-y-1">
                   <div className="text-[11px] text-[var(--ch-muted)]">Power Profile</div>
                   <div className="flex flex-wrap gap-1 p-0.5 rounded-lg ch-surface">
@@ -673,7 +1003,7 @@ export function ServingDrawer({
                         type="button"
                         disabled={switchingPower !== null}
                         onClick={() => handlePowerSwitch(p.id)}
-                        className={`flex-1 min-w-[64px] px-2 py-1 rounded-md text-[11px] transition ${
+                        className={`flex-1 min-w-[64px] px-2 py-1 rounded-md text-[11px] transition cursor-pointer ${
                           settings.active_power_profile === p.id
                             ? "ch-card font-semibold"
                             : "text-[var(--ch-muted)]"
@@ -684,12 +1014,12 @@ export function ServingDrawer({
                     ))}
                   </div>
                 </div>
-              )}
 
-              {controlMsg && <div className="text-[11px] text-[var(--ch-muted)]">{controlMsg}</div>}
-            </div>
-          )}
-        </div>
+                {controlMsg && <div className="text-[11px] text-[var(--ch-muted)]">{controlMsg}</div>}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Collapsible Background Jobs */}
         <div className="border-t ch-divider pt-2.5 text-xs">
@@ -814,6 +1144,98 @@ export function ServingDrawer({
           )}
         </div>
       </div>
+
+      {/* Quick Switch Config Picker Overlay */}
+      {pickerOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Add Config to Quick Switch"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setPickerOpen(false);
+          }}
+        >
+          <div
+            className="w-full max-w-md ch-card rounded-xl overflow-hidden shadow-2xl flex flex-col max-h-[80vh]"
+            style={{ backgroundColor: "var(--ch-card)" }}
+          >
+            <div className="px-5 py-3.5 border-b ch-divider flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <h3 className="text-sm font-semibold truncate">Add Config to Quick Switch</h3>
+                <p className="text-[11px] text-[var(--ch-muted)] mt-0.5">
+                  API Role configs are included automatically. Pick any extra Config to pin here.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPickerOpen(false)}
+                aria-label="Close quick switch picker"
+                className="p-1.5 rounded-lg ch-btn shrink-0 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="px-5 py-3 border-b ch-divider">
+              <label className="flex items-center gap-2 rounded-lg border px-3 ch-btn">
+                <Search className="w-3.5 h-3.5 text-[var(--ch-muted)] shrink-0" />
+                <input
+                  autoFocus
+                  value={pickerSearch}
+                  onChange={(e) => setPickerSearch(e.target.value)}
+                  placeholder="Search available Configs…"
+                  className="bg-transparent outline-none text-xs py-1.5 w-full"
+                />
+              </label>
+            </div>
+
+            <div className="flex-1 overflow-y-auto divide-y divide-[var(--ch-border)]">
+              {pickerCandidates.length === 0 ? (
+                <div className="px-5 py-10 text-center text-xs text-[var(--ch-muted)]">
+                  All enabled Configs are already on Quick Switch.
+                </div>
+              ) : (
+                pickerCandidates.map((c) => (
+                  <div
+                    key={c.config_id}
+                    className="px-5 py-3 flex items-center justify-between gap-3 text-xs hover:bg-[var(--ch-surface)] transition-colors"
+                  >
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {c.starred && (
+                          <Star
+                            className="w-3 h-3 shrink-0"
+                            style={{ color: "var(--ch-accent)" }}
+                            fill="currentColor"
+                          />
+                        )}
+                        <span className="font-medium truncate">
+                          {c.display_name || c.config_id}
+                        </span>
+                      </div>
+                      <div className="text-[11px] font-mono text-[var(--ch-muted)] truncate">
+                        {shortEngine(c.engine_component)} · {placementBadge(c)} ·{" "}
+                        {Math.round(c.runtime.n_ctx / 1024)}K
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        addQuickSwitchExtra(c.config_id);
+                        setPickerOpen(false);
+                      }}
+                      className="px-3 py-1.5 rounded-lg ch-btn-primary shrink-0 font-medium text-xs cursor-pointer"
+                    >
+                      Add
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </aside>
   );
 }

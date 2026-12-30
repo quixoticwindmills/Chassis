@@ -106,7 +106,6 @@ export function App() {
 
   // Drawers & modals
   const [inspectorConfigId, setInspectorConfigId] = useState<string | null>(null);
-  const [inspectorTab, setInspectorTab] = useState<"overview" | "modify" | "test" | "connect">("overview");
   const [navCollapsed, setNavCollapsed] = useState(false);
   const [servingOpen, setServingOpen] = useState(() =>
     typeof window !== "undefined" ? window.innerWidth >= 1100 : true,
@@ -282,7 +281,6 @@ export function App() {
       const created = await api.createConfig(copy);
       setConfigs((prev) => [...prev, created]);
       setInspectorConfigId(created.config_id);
-      setInspectorTab("modify");
       showToast(`Duplicated ${config.display_name || config.config_id}`);
     } catch (err) {
       showToast(`Duplicate failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -377,7 +375,6 @@ export function App() {
       const created = await api.createConfig(newConfig);
       setConfigs((prev) => [...prev, created]);
       setInspectorConfigId(created.config_id);
-      setInspectorTab("modify");
       showToast(`Created Config ${created.display_name}`);
     } catch (err) {
       showToast(`Create failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -460,7 +457,6 @@ export function App() {
     const created = await api.createConfig(newConfig);
     setConfigs((prev) => [...prev, created]);
     setInspectorConfigId(created.config_id);
-    setInspectorTab("modify");
     showToast(`Applied benchmark recipe as Config ${created.config_id}`);
   };
 
@@ -473,6 +469,38 @@ export function App() {
           : c,
       ),
     );
+  };
+
+  const handleRenameConfig = async (config: RunConfig, nextDisplayName: string | null) => {
+    const updated: RunConfig = { ...config, display_name: nextDisplayName };
+    try {
+      await handleSaveConfig(updated);
+      showToast(`Renamed to ${nextDisplayName || config.config_id}`);
+    } catch (err) {
+      showToast(`Rename failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleToggleConfigTag = async (config: RunConfig, tag: string, add: boolean) => {
+    const existing = config.tags ?? [];
+    const hasTag = existing.some((t) => t.toLowerCase() === tag.toLowerCase());
+    if (add && hasTag) return;
+    if (!add && !hasTag) return;
+    const nextTags = add
+      ? [...existing, tag]
+      : existing.filter((t) => t.toLowerCase() !== tag.toLowerCase());
+    const updated: RunConfig = { ...config, tags: nextTags };
+    try {
+      await handleSaveConfig(updated);
+      showToast(
+        add
+          ? `Added ${config.display_name || config.config_id} to ${tag}`
+          : `Removed ${tag} from ${config.display_name || config.config_id}`,
+      );
+    } catch (err) {
+      showToast(`Tag update failed: ${err instanceof Error ? err.message : String(err)}`);
+      throw err;
+    }
   };
 
   const handlePinToRole = async (roleId: string, configId: string) => {
@@ -519,6 +547,18 @@ export function App() {
       await api.applyRouterConfig(false).catch(() => {});
       showToast(`Deleted API Role ${roleId}`);
     } catch (err) { showToast(`Delete role failed: ${err instanceof Error ? err.message : String(err)}`); throw err; }
+  };
+  const handleReorderRoles = async (nextRoles: import("./types/chassis").ApiRole[]) => {
+    const prevRoles = roles;
+    const nextPayload: RolesConfig = { schema_version: roles?.schema_version ?? 2, roles: nextRoles };
+    setRoles(nextPayload);
+    try {
+      const saved = await api.updateRoles(nextPayload);
+      setRoles(saved);
+    } catch (err) {
+      setRoles(prevRoles);
+      showToast(`Reorder failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
   };
   const launchingConfigsRef = useRef<Set<string>>(new Set());
 
@@ -751,6 +791,7 @@ export function App() {
             <LaunchpadPage
               configs={configs}
               artifacts={artifacts}
+              families={families}
               engines={engines}
               hardware={hardware}
               settings={settings}
@@ -760,16 +801,18 @@ export function App() {
               onCreateRole={handleCreateRole}
               onUpdateRole={handleUpdateRole}
               onDeleteRole={handleDeleteRole}
-              onInspectConfig={(id, tab) => {
+              onReorderRoles={handleReorderRoles}
+              onInspectConfig={(id) => {
                 setInspectorConfigId(id);
-                setInspectorTab(tab);
               }}
               onToggleStar={handleToggleStar}
+              onRenameConfig={handleRenameConfig}
               onDuplicateConfig={handleDuplicateConfig}
               onToggleLaunch={handleToggleLaunch}
               onToggleLaunchRole={handleToggleLaunchRole}
               onPinToRole={handlePinToRole}
               onUnpinRole={handleUnpinRole}
+              onToggleConfigTag={handleToggleConfigTag}
               onToast={showToast}
               onGoToModels={() => {
                 setSelectedFamilyId(null);
@@ -800,11 +843,11 @@ export function App() {
               onClearEngineFilter={() => setModelsEngineFilter("all")}
               onRefreshAll={loadAll}
               onCreateConfigForVariant={handleCreateConfigForVariant}
-              onInspectConfig={(id, tab) => {
+              onInspectConfig={(id) => {
                 setInspectorConfigId(id);
-                setInspectorTab(tab);
               }}
               onToggleStar={handleToggleStar}
+              onRenameConfig={handleRenameConfig}
               onDuplicateConfig={handleDuplicateConfig}
               onToggleLaunch={handleToggleLaunch}
               onOpenBenchmarksForFamily={(famName) => {
@@ -841,9 +884,8 @@ export function App() {
                 setSelectedVariantId(artId);
                 setActiveTab("models");
               }}
-              onInspectConfig={(id, tab) => {
+              onInspectConfig={(id) => {
                 setInspectorConfigId(id);
-                setInspectorTab(tab);
               }}
               onRefreshAll={loadAll}
               onToast={showToast}
@@ -924,9 +966,8 @@ export function App() {
           onClose={() => setServingOpen(false)}
           onActivatePowerProfile={handleActivatePowerProfile}
           onLoadConfig={(config) => handleToggleLaunch(config, false)}
-          onTestConfig={(configId) => {
+          onInspectConfig={(configId) => {
             setInspectorConfigId(configId);
-            setInspectorTab("test");
           }}
           onOpenConnect={() => setConnectOpen(true)}
           onApplyConfig={async (force) => {
@@ -971,7 +1012,6 @@ export function App() {
       {/* Overlays */}
       <ConfigInspector
         config={inspectedConfig}
-        initialTab={inspectorTab}
         hardware={hardware}
         settings={settings}
         roles={roles}
@@ -1025,7 +1065,6 @@ export function App() {
         }}
         onInspectConfig={(configId) => {
           setInspectorConfigId(configId);
-          setInspectorTab("overview");
         }}
       />
 

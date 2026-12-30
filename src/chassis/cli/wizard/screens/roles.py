@@ -10,9 +10,9 @@ from textual.screen import Screen
 from textual.widgets import Button, Footer, Header, Input, SelectionList, Static
 from textual.widgets.selection_list import Selection
 
-from chassis.core.models import ApiRole, default_api_roles
+from chassis.core.models import DEFAULT_ROLE_PALETTE, ApiRole, default_api_roles
 
-_EXTRA_COLORS = ("#38bdf8", "#f472b6", "#fb7185", "#4ade80", "#facc15", "#c084fc")
+_EXTRA_COLORS = DEFAULT_ROLE_PALETTE
 
 
 def _slug(name: str) -> str:

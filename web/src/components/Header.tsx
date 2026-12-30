@@ -175,18 +175,18 @@ export function Header({
     >
       {/* Left Brand Column — aligned with the left navigation rail */}
       <div
-        className={`shrink-0 flex items-center ${
+        className={`shrink-0 flex items-center justify-center ${
           navCollapsed
             ? "px-4"
-            : "px-4 md:w-44 md:px-5 md:border-r ch-divider"
+            : "px-4 md:w-44 md:px-3 md:border-r ch-divider"
         }`}
       >
         <button
           type="button"
           onClick={() => onNavigate("launchpad")}
-          className="text-left focus:outline-none group"
+          className="text-center focus:outline-none group cursor-pointer"
         >
-          <span className="text-sm font-bold uppercase tracking-[0.18em] text-[var(--ch-fg)] group-hover:text-[var(--ch-accent)] transition-colors">
+          <span className="text-lg font-extrabold uppercase tracking-[0.24em] leading-none text-[var(--ch-fg)] group-hover:text-[var(--ch-accent)] transition-colors">
             CHASSIS
           </span>
         </button>

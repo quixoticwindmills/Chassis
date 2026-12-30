@@ -30,7 +30,6 @@ import type {
 } from "../types/chassis";
 import {
   compatibleEnginesForFormat,
-  estimateClientMemory,
   fmtBytesGiB,
   fmtCtx,
   fmtGiB,
@@ -59,8 +58,9 @@ interface ModelsPageProps {
   onClearEngineFilter: () => void;
   onRefreshAll: () => Promise<void>;
   onCreateConfigForVariant: (family: ModelFamily, variant: ModelArtifact) => Promise<void>;
-  onInspectConfig: (configId: string, tab: "overview" | "modify") => void;
+  onInspectConfig: (configId: string) => void;
   onToggleStar: (config: RunConfig) => void;
+  onRenameConfig?: (config: RunConfig, nextDisplayName: string | null) => Promise<void>;
   onDuplicateConfig: (config: RunConfig) => void;
   onToggleLaunch: (config: RunConfig, currentlyLoaded: boolean) => void;
   onOpenBenchmarksForFamily: (familyName: string) => void;
@@ -74,7 +74,7 @@ export function ModelsPage({
   templates,
   loras,
   matrixRows,
-  hardware,
+  hardware: _hardware,
   roles,
   routerStatus,
   wsDownloads,
@@ -88,6 +88,7 @@ export function ModelsPage({
   onCreateConfigForVariant,
   onInspectConfig,
   onToggleStar,
+  onRenameConfig,
   onDuplicateConfig,
   onToggleLaunch,
   onOpenBenchmarksForFamily,
@@ -307,8 +308,6 @@ export function ModelsPage({
       </div>
     ) : null;
 
-  const gpus = hardware?.gpus ?? [];
-  const targetRam = hardware?.host_memory.ram_usable_mib ?? 65536;
   const apiRoles = roles?.roles ?? [];
   const modelStates = routerStatus?.live.model_states ?? {};
 
@@ -888,13 +887,6 @@ export function ModelsPage({
           ) : (
             <div className="grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] gap-3.5">
               {varConfigs.map((config) => {
-                const poolVram =
-                  config.placement.gpus.reduce((acc, b) => {
-                    const g = gpus.find((x) => x.pool === b.pool || x.gpu_uuid === b.gpu_uuid);
-                    return acc + (g?.vram_usable_mib ?? 24576);
-                  }, 0) ||
-                  gpus[0]?.vram_usable_mib ||
-                  24576;
                 const st = modelStates[config.config_id];
                 const isLoaded = st === "ready" || st === "running";
                 const isLoading = st === "starting" || st === "loading";
@@ -914,18 +906,13 @@ export function ModelsPage({
                     pinnedRoles={apiRoles.filter((r) => r.config_id === config.config_id)}
                     allRoles={apiRoles}
                     artifact={activeVariant}
-                    memorySim={estimateClientMemory(
-                      activeVariant,
-                      config,
-                      poolVram,
-                      targetRam,
-                      engines.find((e) => e.id === config.engine_component),
-                    )}
+                    family={activeFamily}
                     isLoaded={isLoaded}
                     isLoading={isLoading}
                     measuredDecodeTps={measuredDecodeTps}
                     onInspect={onInspectConfig}
                     onToggleStar={onToggleStar}
+                    onRename={onRenameConfig}
                     onDuplicate={onDuplicateConfig}
                     onToggleLaunch={onToggleLaunch}
                   />

@@ -321,21 +321,21 @@ class RunConfig(BaseModel):
 
 
 DEFAULT_ROLE_PALETTE: tuple[str, ...] = (
-    "#38bdf8",
-    "#818cf8",
-    "#a78bfa",
-    "#2dd4bf",
-    "#f472b6",
-    "#22d3ee",
-    "#a3e635",
-    "#fb7185",
+    "steel",
+    "copper",
+    "teal",
+    "plum",
+    "sage",
+    "clay",
+    "violet",
+    "pewter",
 )
 
 
 class ApiRole(BaseModel):
     id: str
     label: str
-    color: str = "#38bdf8"
+    color: str = "steel"
     desc: str = ""
     config_id: str | None = None
 
@@ -352,8 +352,8 @@ class ApiRole(BaseModel):
 
 def default_api_roles() -> list[ApiRole]:
     return [
-        ApiRole(id="chatting", label="Chatting", color="#38bdf8", desc="Everyday conversation, Q&A & general assistant", config_id=None),
-        ApiRole(id="coding", label="Coding", color="#818cf8", desc="Code generation, tool calling & agentic harnesses", config_id=None),
+        ApiRole(id="chatting", label="Chatting", color="steel", desc="Everyday conversation, Q&A & general assistant", config_id=None),
+        ApiRole(id="coding", label="Coding", color="copper", desc="Code generation, tool calling & agentic harnesses", config_id=None),
     ]
 
 

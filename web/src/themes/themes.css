@@ -21,6 +21,18 @@
   --bar-overhead: #52525b;
   --bar-ram: #34d399;
   --bar-sys-ram: #6b8299;
+  --ch-launch: #16a34a;
+  --ch-launch-hover: #22c55e;
+  --ch-launch-fg: #ffffff;
+  --role-steel: #5b9bd5;
+  --role-copper: #c98a4b;
+  --role-teal: #3da5a0;
+  --role-plum: #c46885;
+  --role-sage: #7ea878;
+  --role-clay: #cc7070;
+  --role-violet: #9b82d6;
+  --role-mauve: #c9799b;
+  --role-pewter: #8b9ab0;
 }
 
 :root[data-theme="light"] {
@@ -43,6 +55,18 @@
   --bar-overhead: #94a3b8;
   --bar-ram: #0d9488;
   --bar-sys-ram: #64748b;
+  --ch-launch: #15803d;
+  --ch-launch-hover: #16a34a;
+  --ch-launch-fg: #ffffff;
+  --role-steel: #2563eb;
+  --role-copper: #b45309;
+  --role-teal: #0f766e;
+  --role-plum: #9b2c55;
+  --role-sage: #3d7039;
+  --role-clay: #b84242;
+  --role-violet: #6d4fc4;
+  --role-mauve: #a63a6b;
+  --role-pewter: #475569;
 }
 
 :root[data-theme="catppuccin"] {
@@ -64,6 +88,18 @@
   --bar-overhead: #6c7086;
   --bar-ram: #94e2d5;
   --bar-sys-ram: #7f91a8;
+  --ch-launch: #40a02b;
+  --ch-launch-hover: #52b73b;
+  --ch-launch-fg: #ffffff;
+  --role-steel: #74a8e8;
+  --role-copper: #d99b66;
+  --role-teal: #58b8ad;
+  --role-plum: #d17596;
+  --role-sage: #8fbe88;
+  --role-clay: #d97e87;
+  --role-violet: #a992e2;
+  --role-mauve: #d48ab0;
+  --role-pewter: #9399b2;
 }
 
 :root[data-theme="tokyo-night"] {
@@ -85,6 +121,18 @@
   --bar-overhead: #565f89;
   --bar-ram: #73daca;
   --bar-sys-ram: #6f82a3;
+  --ch-launch: #2f9e44;
+  --ch-launch-hover: #37b24d;
+  --ch-launch-fg: #ffffff;
+  --role-steel: #6899e0;
+  --role-copper: #d1965a;
+  --role-teal: #4ab5aa;
+  --role-plum: #cc6e91;
+  --role-sage: #84b36d;
+  --role-clay: #cf727c;
+  --role-violet: #9f86e6;
+  --role-mauve: #c97fa8;
+  --role-pewter: #8690b0;
 }
 
 :root[data-theme="nord"] {
@@ -106,6 +154,18 @@
   --bar-overhead: #6c7a96;
   --bar-ram: #a3be8c;
   --bar-sys-ram: #7b8ea6;
+  --ch-launch: #4f8f5b;
+  --ch-launch-hover: #5fa66c;
+  --ch-launch-fg: #ffffff;
+  --role-steel: #719ec4;
+  --role-copper: #c48e62;
+  --role-teal: #65a6a6;
+  --role-plum: #bf6f8a;
+  --role-sage: #8cb082;
+  --role-clay: #bf7176;
+  --role-violet: #9d8cc2;
+  --role-mauve: #b87e99;
+  --role-pewter: #8a99ad;
 }
 
 body {
@@ -184,6 +244,22 @@ pre {
 .ch-btn-primary:hover {
   background-color: var(--ch-accent-hover, color-mix(in srgb, var(--ch-accent) 88%, white));
   border-color: var(--ch-accent-hover, color-mix(in srgb, var(--ch-accent) 88%, white));
+}
+
+.ch-btn-launch {
+  background-color: var(--ch-launch);
+  border: 1px solid var(--ch-launch);
+  color: var(--ch-launch-fg);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+  transition: background-color 120ms ease, border-color 120ms ease, box-shadow 120ms ease, transform 80ms ease;
+}
+.ch-btn-launch:hover {
+  background-color: var(--ch-launch-hover);
+  border-color: var(--ch-launch-hover);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--ch-launch) 38%, transparent);
+}
+.ch-btn-launch:active {
+  transform: translateY(0.5px);
 }
 
 .ch-btn-running {

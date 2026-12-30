@@ -36,16 +36,44 @@ export function tempLabel(tempC: number | null | undefined, warnC: number, critC
   return "Cool";
 }
 
-export const ROLE_PALETTE = [
-  "#38bdf8",
-  "#818cf8",
-  "#a78bfa",
-  "#2dd4bf",
-  "#f472b6",
-  "#22d3ee",
-  "#a3e635",
-  "#fb7185",
+export interface RoleColorToken {
+  id: string;
+  label: string;
+  cssVar: string;
+  fallbackHex: string;
+}
+
+export const ROLE_COLOR_TOKENS: readonly RoleColorToken[] = [
+  { id: "steel", label: "Steel Blue", cssVar: "var(--role-steel)", fallbackHex: "#5b9bd5" },
+  { id: "copper", label: "Muted Copper", cssVar: "var(--role-copper)", fallbackHex: "#c98a4b" },
+  { id: "teal", label: "Petrol Teal", cssVar: "var(--role-teal)", fallbackHex: "#3da5a0" },
+  { id: "plum", label: "Reddish Plum", cssVar: "var(--role-plum)", fallbackHex: "#c46885" },
+  { id: "sage", label: "Mineral Sage", cssVar: "var(--role-sage)", fallbackHex: "#7ea878" },
+  { id: "clay", label: "Terracotta Clay", cssVar: "var(--role-clay)", fallbackHex: "#cc7070" },
+  { id: "violet", label: "Muted Violet", cssVar: "var(--role-violet)", fallbackHex: "#9b82d6" },
+  { id: "pewter", label: "Cool Pewter", cssVar: "var(--role-pewter)", fallbackHex: "#8b9ab0" },
 ] as const;
+
+export const ROLE_PALETTE = ROLE_COLOR_TOKENS.map((t) => t.id);
+
+export function resolveRoleColor(color: string | null | undefined): string {
+  const raw = (color ?? "").trim();
+  if (!raw) return "var(--role-pewter)";
+  const lower = raw.toLowerCase();
+  if (lower === "mauve") return "var(--role-mauve)";
+  const token = ROLE_COLOR_TOKENS.find((t) => t.id === lower);
+  return token ? token.cssVar : raw;
+}
+
+export function roleColorToHex(color: string | null | undefined): string {
+  const raw = (color ?? "").trim();
+  const lower = raw.toLowerCase();
+  if (lower === "mauve") return "#c9799b";
+  const token = ROLE_COLOR_TOKENS.find((t) => t.id === lower);
+  if (token) return token.fallbackHex;
+  if (/^#[0-9a-fA-F]{6}$/.test(raw)) return raw;
+  return "#5b9bd5";
+}
 
 export function findRoleByTag(roles: ApiRole[], tag: string): ApiRole | undefined {
   const norm = tag.trim().toLowerCase();
@@ -59,7 +87,7 @@ export function findApiRole(roles: ApiRole[], roleId: string | null | undefined)
     found ?? {
       id: "unassigned",
       label: "Unassigned",
-      color: "#94a3b8",
+      color: "pewter",
       desc: "Configs not yet pinned to an API Role",
       config_id: null,
     }
