@@ -257,7 +257,8 @@ async def test_textual_wizard_pilot_all_steps_end_to_end(tmp_path: Path) -> None
     assert summary.network_mode == "lan+tailscale"
     assert summary.tailscale_hostname == "myrig.tail123.ts.net"
     assert summary.generated_router_api_key is not None
-    assert summary.generated_admin_token is not None
+    # CHASSIS_ADMIN_TOKEN is opt-in (off by default): LAN+Tailscale alone must not generate it
+    assert summary.generated_admin_token is None
     assert summary.doctor_results == {}  # run_smoke_test was False -> doctor() gated off
 
     ws = Workspace(target_home)
@@ -274,6 +275,7 @@ async def test_textual_wizard_pilot_all_steps_end_to_end(tmp_path: Path) -> None
     assert saved_settings.allowed_lan_hosts == ["192.168.1.42"]
     assert saved_settings.tailscale_hostname == "myrig.tail123.ts.net"
     assert SecretsStore(ws).get_secret("HF_TOKEN") == "hf_pilot_secret_token"
+    assert SecretsStore(ws).get_secret("CHASSIS_ADMIN_TOKEN") is None
 
 
 @pytest.mark.asyncio
@@ -307,6 +309,39 @@ async def test_wizard_fit_meter_kv_scales_and_doctor_gated(tmp_path: Path) -> No
     )
     assert summary.doctor_results == {}
     assert summary.smoke_status == "skipped"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("kwargs", "expected_prefix"),
+    [
+        ({"lan_enabled": True, "enable_admin_token": True}, "chs_admin_"),
+        ({"lan_enabled": True, "custom_admin_token": "my-custom-admin"}, "my-custom-admin"),
+    ],
+)
+async def test_admin_token_opt_in_persists_when_enabled(tmp_path: Path, kwargs: dict, expected_prefix: str) -> None:
+    summary = await apply_wizard_config(
+        WizardConfig(chassis_home=str(tmp_path / "home"), selected_engines=[], download_models_now=False, **kwargs),
+        nvml_backend=make_heterogeneous_dual_nvml(p2p_ok=True),
+    )
+    assert summary.generated_admin_token is not None
+    assert summary.generated_admin_token.startswith(expected_prefix)
+    assert SecretsStore(Workspace(tmp_path / "home")).get_secret("CHASSIS_ADMIN_TOKEN") == summary.generated_admin_token
+
+
+@pytest.mark.asyncio
+async def test_admin_token_off_by_default_on_lan(tmp_path: Path) -> None:
+    summary = await apply_wizard_config(
+        WizardConfig(
+            chassis_home=str(tmp_path / "home"),
+            selected_engines=[],
+            download_models_now=False,
+            lan_enabled=True,
+        ),
+        nvml_backend=make_heterogeneous_dual_nvml(p2p_ok=True),
+    )
+    assert summary.generated_admin_token is None
+    assert SecretsStore(Workspace(tmp_path / "home")).get_secret("CHASSIS_ADMIN_TOKEN") is None
 
 
 def test_non_interactive_config_yaml_cli_e2e(tmp_path: Path) -> None:

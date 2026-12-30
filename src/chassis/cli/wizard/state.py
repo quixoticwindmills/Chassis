@@ -203,6 +203,7 @@ class WizardConfig(BaseModel):
     require_router_api_key: bool | None = None
     custom_router_api_key: str | None = None
     custom_admin_token: str | None = None
+    enable_admin_token: bool = False
     tailscale_enabled: bool | None = None
     tailscale_hostname: str | None = None
     display_gpu_headroom_mib: int = 1024
@@ -492,14 +493,13 @@ async def apply_wizard_config(
         custom_rk = (cfg.custom_router_api_key or "").strip() or None
         generated_key, _hashed = secrets.add_router_api_key(plaintext_key=custom_rk)
         secrets.set_secret("CHASSIS_ROUTER_API_KEY", generated_key)
-    if lan_on:
-        custom_adm = (cfg.custom_admin_token or "").strip()
-        if custom_adm:
-            generated_admin = custom_adm
-            secrets.set_secret("CHASSIS_ADMIN_TOKEN", generated_admin)
-        elif not secrets.get_secret("CHASSIS_ADMIN_TOKEN"):
-            generated_admin = f"chs_admin_{py_secrets.token_urlsafe(24)}"
-            secrets.set_secret("CHASSIS_ADMIN_TOKEN", generated_admin)
+    custom_adm = (cfg.custom_admin_token or "").strip()
+    if custom_adm:
+        generated_admin = custom_adm
+        secrets.set_secret("CHASSIS_ADMIN_TOKEN", generated_admin)
+    elif cfg.enable_admin_token and not secrets.get_secret("CHASSIS_ADMIN_TOKEN"):
+        generated_admin = f"chs_admin_{py_secrets.token_urlsafe(24)}"
+        secrets.set_secret("CHASSIS_ADMIN_TOKEN", generated_admin)
 
     ts_cmds: list[str] = []
     if ts_on:

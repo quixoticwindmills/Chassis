@@ -553,6 +553,59 @@ def lora_compatible(
 # ---------------------------------------------------------------------------
 
 
+def _try_daemon_request(
+    ws: Workspace,
+    method: str,
+    path: str,
+    *,
+    json_body: dict[str, Any] | None = None,
+    timeout: float = 30.0,
+) -> tuple[bool, int, Any]:
+    """Proxy a mutating CLI command to a live local Chassis daemon when reachable.
+
+    Returns `(reached_daemon, status_code, parsed_payload)`. If no local Chassis daemon is
+    listening on the configured host/port, returns `(False, 0, None)` for offline fallback.
+
+    Auth must mirror `chassis.daemon.security`: an admin token always wins; the daemon
+    token is only accepted when `require_local_auth` is set or the daemon is bound
+    non-localhost, so open localhost setups send no Authorization header at all.
+    """
+    import httpx
+
+    settings = ConfigStore(ws).load_settings()
+    base = format_http_url(connect_host_for_bind(settings.daemon_host), settings.daemon_port)
+    secrets = SecretsStore(ws)
+    headers: dict[str, str] = {}
+    if admin_token := secrets.get_secret("CHASSIS_ADMIN_TOKEN"):
+        headers["Authorization"] = f"Bearer {admin_token}"
+    elif settings.require_local_auth or settings.bind_mode != "localhost":
+        if daemon_token := secrets.get_daemon_token():
+            headers["Authorization"] = f"Bearer {daemon_token}"
+
+    try:
+        with httpx.Client(trust_env=False) as client:
+            health = client.get(f"{base}/api/v1/health", headers=headers, timeout=0.75)
+            if health.status_code != 200:
+                return False, 0, None
+            health_data = health.json()
+            if not isinstance(health_data, dict) or "router_connected" not in health_data:
+                return False, 0, None
+            resp = client.request(
+                method,
+                f"{base}{path}",
+                headers=headers,
+                json=json_body,
+                timeout=timeout,
+            )
+            try:
+                payload = resp.json()
+            except Exception:
+                payload = {"detail": resp.text}
+            return True, resp.status_code, payload
+    except Exception:
+        return False, 0, None
+
+
 @bench_app.command("run")
 def bench_run(
     config_id_arg: Annotated[str | None, typer.Argument(help="Config ID to benchmark")] = None,
@@ -2140,7 +2193,7 @@ def migrate(reconcile_role: Annotated[list[str] | None, typer.Option("--reconcil
 
 
 @security_app.command("configure")
-def security_configure(sandbox: Annotated[str, typer.Option("--sandbox")] = "off", bind: Annotated[str, typer.Option("--bind")] = "localhost", require_local_auth: Annotated[bool, typer.Option("--require-local-auth/--no-require-local-auth")] = False, chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+def security_configure(sandbox: Annotated[str, typer.Option("--sandbox")] = "off", bind: Annotated[str, typer.Option("--bind")] = "localhost", require_local_auth: Annotated[bool, typer.Option("--require-local-auth/--no-require-local-auth")] = False, admin_token: Annotated[bool | None, typer.Option("--admin-token/--no-admin-token", help="Enable/generate or disable/clear optional CHASSIS_ADMIN_TOKEN")] = None, chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
     ws = Workspace(chassis_home)
     ws.ensure_layout()
     store = ConfigStore(ws)
@@ -2163,7 +2216,14 @@ def security_configure(sandbox: Annotated[str, typer.Option("--sandbox")] = "off
         s.daemon_host = bind
     s.require_local_auth = require_local_auth
     store.save_settings(s)
-    _emit({"sandbox": s.sandbox_default, "bind": b, "daemon_host": s.daemon_host, "require_local_auth": s.require_local_auth, "lan_enabled": s.lan_enabled, "tailscale_enabled": s.tailscale_enabled}, as_json, "Security configured")
+    secrets = SecretsStore(ws)
+    if admin_token is True and not secrets.get_secret("CHASSIS_ADMIN_TOKEN"):
+        from chassis.core.secrets import generate_api_key
+
+        secrets.set_secret("CHASSIS_ADMIN_TOKEN", generate_api_key("chs_admin"))
+    elif admin_token is False:
+        secrets.delete_secret("CHASSIS_ADMIN_TOKEN")
+    _emit({"sandbox": s.sandbox_default, "bind": b, "daemon_host": s.daemon_host, "require_local_auth": s.require_local_auth, "lan_enabled": s.lan_enabled, "tailscale_enabled": s.tailscale_enabled, "admin_token_configured": bool(SecretsStore(ws).get_secret("CHASSIS_ADMIN_TOKEN"))}, as_json, "Security configured")
 
 @bench_app.command("quick")
 def bench_quick(config_id: Annotated[str, typer.Option("--config", "-c")], calibrate: Annotated[bool, typer.Option("--calibrate")] = False, chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:

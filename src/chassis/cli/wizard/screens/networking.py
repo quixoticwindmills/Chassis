@@ -84,7 +84,14 @@ class NetworkingScreen(Screen[None]):
                     password=True,
                     id="input-router-api-key",
                 )
-                yield Static("LAN Admin Token:", classes="port-label")
+
+            yield Checkbox(
+                "Enable optional Control-Plane Admin Token (CHASSIS_ADMIN_TOKEN) [Space]",
+                value=bool(cfg.enable_admin_token or cfg.custom_admin_token),
+                id="chk-enable-admin-token",
+            )
+            with Vertical(id="admin-token-details"):
+                yield Static("Custom Admin Token (blank = auto-generate):")
                 yield Input(
                     value=cfg.custom_admin_token or "",
                     placeholder="auto-generate if blank",
@@ -121,8 +128,10 @@ class NetworkingScreen(Screen[None]):
         lan_on = bool(self.query_one("#chk-lan", Checkbox).value)
         req_key = bool(self.query_one("#chk-require-api-key", Checkbox).value)
         ts_on = bool(self.query_one("#chk-tailscale", Checkbox).value)
+        admin_token_on = bool(self.query_one("#chk-enable-admin-token", Checkbox).value)
         self.query_one("#lan-details", Vertical).display = lan_on
         self.query_one("#api-key-details", Vertical).display = lan_on or req_key
+        self.query_one("#admin-token-details", Vertical).display = admin_token_on
         self.query_one("#ts-details", Vertical).display = ts_on
 
     async def _detect_tailscale(self) -> None:
@@ -205,8 +214,10 @@ class NetworkingScreen(Screen[None]):
         cfg.require_router_api_key = req_key
         raw_rk = self.query_one("#input-router-api-key", Input).value.strip()
         cfg.custom_router_api_key = raw_rk if (req_key and raw_rk) else None
+        admin_token_checked = bool(self.query_one("#chk-enable-admin-token", Checkbox).value)
+        cfg.enable_admin_token = admin_token_checked
         raw_adm = self.query_one("#input-admin-token", Input).value.strip()
-        cfg.custom_admin_token = raw_adm if (lan_checked and raw_adm) else None
+        cfg.custom_admin_token = raw_adm if (admin_token_checked and raw_adm) else None
 
         raw_ts = self.query_one("#input-ts-host", Input).value.strip()
         cfg.tailscale_hostname = raw_ts if (ts_checked and raw_ts) else None
