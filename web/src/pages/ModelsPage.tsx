@@ -1,16 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import {
-  ChevronRight,
-  Download,
-  ExternalLink,
-  Eye,
-  FolderPlus,
-  Plus,
-  RefreshCw,
-  Search,
-  Trash2,
-  X,
-} from "lucide-react";
+import { ChevronRight, Eye, ExternalLink, Plus, RefreshCw, X } from "lucide-react";
 import { api } from "../api/client";
 import type {
   ChatTemplateRecord,
@@ -28,16 +17,10 @@ import type {
   SettingsConfig,
   RunConfig,
 } from "../types/chassis";
-import {
-  compatibleEnginesForFormat,
-  fmtBytesGiB,
-  fmtCtx,
-  fmtGiB,
-  hfFileUrl,
-  hfRepoUrl,
-} from "../utils/format";
-import { ConfigCard } from "../components/ConfigCard";
-
+import { compatibleEnginesForFormat, fmtBytesGiB, hfRepoUrl } from "../utils/format";
+import { FamilyDetailView } from "../components/models/FamilyDetailView";
+import { HfDownloaderPanel } from "../components/models/HfDownloaderPanel";
+import { VariantDetailView } from "../components/models/VariantDetailView";
 interface ModelsPageProps {
   families: ModelFamily[];
   configs: RunConfig[];
@@ -308,7 +291,6 @@ export function ModelsPage({
       </div>
     ) : null;
 
-  const apiRoles = roles?.roles ?? [];
   const modelStates = routerStatus?.live.model_states ?? {};
 
   const handleScan = async () => {
@@ -414,7 +396,6 @@ export function ModelsPage({
   };
 
   const activeJobsList = Object.values(downloadJobs);
-
   const renderDownloadsTracker = () =>
     activeJobsList.length > 0 ? (
       <div className="ch-card rounded-xl p-3.5 space-y-2 text-xs">
@@ -512,129 +493,20 @@ export function ModelsPage({
             </button>
           </div>
 
-          {/* Hugging Face Search & Downloader */}
-          <div className="ch-card rounded-xl p-4 space-y-3">
-            <div className="font-semibold text-sm">Hugging Face (EgressWatchdog)</div>
-            <div className="flex gap-2">
-              <input
-                type="text"
-                value={hfQuery}
-                onChange={(e) => setHfQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") handleHfSearch();
-                }}
-                placeholder="Search models or paste owner/repo (e.g. bartowski/Qwen3-27B-GGUF)"
-                className="flex-1 px-3 py-1.5 rounded-lg ch-btn font-mono"
-              />
-              <button
-                type="button"
-                disabled={busyHf}
-                onClick={handleHfSearch}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium ch-btn-primary"
-              >
-                <Search className="w-3.5 h-3.5" />
-                {busyHf ? "Searching..." : "Search"}
-              </button>
-            </div>
-
-            {hfResults.length > 0 && (
-              <div className="max-h-36 overflow-y-auto space-y-1">
-                {hfResults.slice(0, 8).map((r) => (
-                  <div
-                    key={r.repo_id}
-                    className="flex items-center justify-between px-2.5 py-1.5 rounded-lg ch-surface"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => handleInspectHfRepo(r.repo_id)}
-                      className="font-mono text-left hover:underline"
-                    >
-                      {r.repo_id}
-                    </button>
-                    <div className="flex items-center gap-2">
-                      <a
-                        href={`https://huggingface.co/${r.repo_id}`}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="text-[var(--ch-muted)] hover:text-[var(--ch-accent)]"
-                      >
-                        <ExternalLink className="w-3 h-3" />
-                      </a>
-                      <button
-                        type="button"
-                        onClick={() => handleInspectHfRepo(r.repo_id)}
-                        className="text-[var(--ch-accent)] underline"
-                      >
-                        Files
-                      </button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {hfFiles.length > 0 && (
-              <div className="space-y-1.5 pt-2 border-t ch-divider">
-                <div className="font-medium text-[var(--ch-muted)]">
-                  Files in <code>{hfSelectedRepo}</code>
-                </div>
-                <div className="max-h-40 overflow-y-auto space-y-1">
-                  {hfFiles.map((f) => {
-                    const sizeBytes = f.size_bytes ?? f.size;
-                    return (
-                      <div
-                        key={f.path}
-                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg ch-surface"
-                      >
-                        <span className="font-mono truncate">{f.path}</span>
-                        <div className="flex items-center gap-2 shrink-0">
-                          {sizeBytes != null && sizeBytes > 0 && (
-                            <span className="font-mono text-[var(--ch-muted)]">
-                              {fmtBytesGiB(sizeBytes)} GB
-                            </span>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => handleDownloadHfFile(f.path)}
-                            className="inline-flex items-center gap-1 px-2 py-1 rounded ch-btn-primary"
-                          >
-                            <Download className="w-3 h-3" />
-                            Download
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Zero-Copy External Folder */}
-          <div className="ch-card rounded-xl p-4 space-y-2.5">
-            <div className="font-semibold text-sm">Zero-Copy External Model Folder</div>
-            <p className="text-[var(--ch-muted)]">
-              Register an existing read-only directory of GGUF / .basalt / .ninfer / EXL3 weights
-              without copying or moving files.
-            </p>
-            <div className="flex gap-2">
-              <input
-                type="text"
-                value={localRootInput}
-                onChange={(e) => setLocalRootInput(e.target.value)}
-                placeholder="/mnt/models/gguf"
-                className="flex-1 px-3 py-1.5 rounded-lg ch-btn font-mono"
-              />
-              <button
-                type="button"
-                onClick={handleAddExternalRoot}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg ch-btn"
-              >
-                <FolderPlus className="w-3.5 h-3.5" />
-                Register Root
-              </button>
-            </div>
-          </div>
+          <HfDownloaderPanel
+            hfQuery={hfQuery}
+            onHfQueryChange={setHfQuery}
+            hfResults={hfResults}
+            hfSelectedRepo={hfSelectedRepo}
+            hfFiles={hfFiles}
+            localRootInput={localRootInput}
+            onLocalRootInputChange={setLocalRootInput}
+            busyHf={busyHf}
+            onHfSearch={() => void handleHfSearch()}
+            onInspectHfRepo={(repoId) => void handleInspectHfRepo(repoId)}
+            onDownloadHfFile={(filename) => void handleDownloadHfFile(filename)}
+            onAddExternalRoot={() => void handleAddExternalRoot()}
+          />
 
           {/* Family Lineage Hint */}
           <div className="ch-surface rounded-xl p-3.5 space-y-2">
@@ -670,7 +542,6 @@ export function ModelsPage({
         </div>
       </div>
     ) : null;
-
   // Helper to get best local benchmark decode speed for an artifact or family
   const bestPerfForArtifact = (art: ModelArtifact) => {
     const hits = matrixRows.filter(
@@ -688,533 +559,53 @@ export function ModelsPage({
       ? activeFamily.variants.find((v) => v.artifact_id === selectedVariantId) ?? null
       : null;
 
-  // ==================== LEVEL 3: VARIANT DETAIL PAGE ====================
   if (activeFamily && activeVariant) {
-    const varConfigs = configs.filter((s) => s.artifact_id === activeVariant.artifact_id);
-    const varBench = matrixRows.filter(
-      (r) => r.artifact_sha256 === activeVariant.sha256 || r.model === activeVariant.name,
-    );
-    const compatLoras = loras.filter(
-      (l) => !activeVariant.arch || !l.base_arch || l.base_arch.toLowerCase() === activeVariant.arch.toLowerCase(),
-    );
-    const repoUrl = hfRepoUrl(activeFamily.hf_repo);
-    const fileUrl = hfFileUrl(activeFamily.hf_repo, activeVariant.name);
-    const compatibleEngines = compatibleEnginesForFormat(activeVariant.format, engines);
-
     return (
-      <div className="space-y-6">
-        {/* Breadcrumb Header */}
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="space-y-1">
-            <div className="flex items-center gap-1.5 text-xs text-[var(--ch-muted)] flex-wrap">
-              <button
-                type="button"
-                onClick={() => {
-                  onSelectVariant(null);
-                  onSelectFamily(null);
-                }}
-                className="underline hover:text-[var(--ch-fg)]"
-              >
-                Models
-              </button>
-              <ChevronRight className="w-3.5 h-3.5" />
-              <button
-                type="button"
-                onClick={() => onSelectVariant(null)}
-                className="underline hover:text-[var(--ch-fg)]"
-              >
-                {activeFamily.name}
-              </button>
-              <ChevronRight className="w-3.5 h-3.5" />
-              <span className="text-[var(--ch-fg)] font-medium">
-                {activeVariant.quant || activeVariant.name}
-              </span>
-            </div>
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <h1 className="text-xl font-semibold tracking-tight">
-                {activeFamily.name} · {activeVariant.quant || activeVariant.format.toUpperCase()}
-              </h1>
-              {fileUrl && (
-                <a
-                  href={fileUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs ch-btn"
-                >
-                  Hugging Face File
-                  <ExternalLink className="w-3 h-3" />
-                </a>
-              )}
-              {!fileUrl && repoUrl && (
-                <a
-                  href={repoUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs ch-btn"
-                >
-                  Hugging Face Repo
-                  <ExternalLink className="w-3 h-3" />
-                </a>
-              )}
-            </div>
-            <p className="text-xs font-mono text-[var(--ch-muted)]">{activeVariant.name}</p>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => onCreateConfigForVariant(activeFamily, activeVariant)}
-            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-medium ch-btn-primary"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            Create Config
-          </button>
-        </div>
-
-        {/* Variant Specs & Attached Add-ons */}
-        <div className="grid grid-cols-1 xl:grid-cols-3 gap-3.5 text-xs">
-          <div className="ch-card rounded-xl p-4 space-y-2 min-w-0">
-            <div className="flex items-center justify-between gap-2">
-              <span className="font-semibold">Artifact File</span>
-              <span className="font-mono text-[var(--ch-muted)] whitespace-nowrap">
-                {fmtBytesGiB(activeVariant.size_bytes)} GB
-              </span>
-            </div>
-            <div className="font-mono break-all text-[var(--ch-muted)]">{activeVariant.path}</div>
-            <div className="font-mono text-[var(--ch-muted)]">
-              SHA-256:{" "}
-              {activeVariant.sha256
-                ? `${activeVariant.sha256.slice(0, 14)}…`
-                : activeVariant.artifact_id.startsWith("sha256:")
-                  ? `${activeVariant.artifact_id.slice(7, 21)}…`
-                  : "unhashed"}
-            </div>
-            <div className="text-[var(--ch-muted)]">
-              Format: <code>{activeVariant.format}</code>
-              {activeVariant.quant_scheme ? ` · ${activeVariant.quant_scheme}` : ""}
-              {activeVariant.quant_bits != null ? ` (${activeVariant.quant_bits}b)` : ""}
-              {activeVariant.n_layer ? ` · ${activeVariant.n_layer} layers` : ""}
-              {activeVariant.n_ctx_train ? ` · train ${fmtCtx(activeVariant.n_ctx_train)}` : ""}
-            </div>
-          </div>
-
-          <div className="ch-card rounded-xl p-4 space-y-2">
-            <div className="font-semibold">Compatible Engines &amp; Template</div>
-            <div className="flex flex-wrap gap-1.5">
-              {compatibleEngines.map((e) => (
-                <span key={e} className="px-2 py-0.5 rounded font-mono ch-surface">
-                  {e}
-                </span>
-              ))}
-            </div>
-            <div className="pt-1 text-[var(--ch-muted)]">
-              Family Template:{" "}
-              <span className="font-mono">
-                {templates.find((t) => t.template_id === activeFamily.default_template_id)?.name ??
-                  "Native / Embedded"}
-              </span>
-            </div>
-          </div>
-
-          <div className="ch-card rounded-xl p-4 space-y-2">
-            <div className="flex items-center justify-between">
-              <span className="font-semibold">LoRAs, Vision &amp; Media Files</span>
-              <button
-                type="button"
-                onClick={() => openCompanionModal(activeFamily, activeVariant.artifact_id)}
-                className="underline"
-                style={{ color: "var(--ch-accent)" }}
-              >
-                + Attach
-              </button>
-            </div>
-            {(() => {
-              const varCompanions = (activeFamily.companions ?? []).filter(
-                (c) => c.variant_ids.length === 0 || c.variant_ids.includes(activeVariant.artifact_id),
-              );
-              const hasAny =
-                compatLoras.length > 0 ||
-                varCompanions.length > 0 ||
-                Boolean(activeVariant.mmproj_path) ||
-                Boolean(activeVariant.drafter_path);
-              if (!hasAny) {
-                return (
-                  <div className="text-[var(--ch-muted)]">
-                    No compatible LoRAs, mmproj/vision, audio, or drafter files linked yet.
-                  </div>
-                );
-              }
-              return (
-                <div className="space-y-1.5 font-mono">
-                  {compatLoras.map((l) => (
-                    <div key={l.lora_id} className="flex items-center justify-between gap-2">
-                      <span className="truncate">{l.name}</span>
-                      <span className="text-[var(--ch-muted)] shrink-0">
-                        {l.rank ? `r=${l.rank}` : l.format}
-                      </span>
-                    </div>
-                  ))}
-                  {varCompanions.map((c) => (
-                    <div key={c.asset_id} className="flex items-center justify-between gap-2">
-                      <span className="truncate" title={c.path}>
-                        {c.name}
-                      </span>
-                      <span className="px-1.5 rounded ch-surface font-sans shrink-0">{c.kind}</span>
-                    </div>
-                  ))}
-                </div>
-              );
-            })()}
-          </div>
-        </div>
-
-        {/* Saved Configs for this exact Variant */}
-        <section className="space-y-3">
-          <div className="flex items-center justify-between">
-            <h2 className="text-sm font-semibold">Saved Configs ({varConfigs.length})</h2>
-            <button
-              type="button"
-              onClick={() => onCreateConfigForVariant(activeFamily, activeVariant)}
-              className="text-xs underline"
-              style={{ color: "var(--ch-accent)" }}
-            >
-              + Create Config
-            </button>
-          </div>
-          {varConfigs.length === 0 ? (
-            <div className="ch-surface rounded-xl p-6 text-center text-xs text-[var(--ch-muted)]">
-              No saved Configs for this quant yet.
-            </div>
-          ) : (
-            <div className="grid grid-cols-[repeat(auto-fill,minmax(320px,1fr))] gap-3.5">
-              {varConfigs.map((config) => {
-                const st = modelStates[config.config_id];
-                const isLoaded = st === "ready" || st === "running";
-                const isLoading = st === "starting" || st === "loading";
-                const matchingBench = matrixRows.filter(
-                  (r) =>
-                    r.source !== "community" &&
-                    r.engine === config.engine_component &&
-                    (activeVariant.sha256 ? r.artifact_sha256 === activeVariant.sha256 : true),
-                );
-                const measuredDecodeTps = matchingBench.length
-                  ? Math.max(...matchingBench.map((r) => Number(r.decode_tps ?? 0)))
-                  : null;
-                return (
-                  <ConfigCard
-                    key={config.config_id}
-                    config={config}
-                    pinnedRoles={apiRoles.filter((r) => r.config_id === config.config_id)}
-                    allRoles={apiRoles}
-                    artifact={activeVariant}
-                    family={activeFamily}
-                    isLoaded={isLoaded}
-                    isLoading={isLoading}
-                    measuredDecodeTps={measuredDecodeTps}
-                    onInspect={onInspectConfig}
-                    onToggleStar={onToggleStar}
-                    onRename={onRenameConfig}
-                    onDuplicate={onDuplicateConfig}
-                    onToggleLaunch={onToggleLaunch}
-                  />
-                );
-              })}
-            </div>
-          )}
-        </section>
-
-        {/* Variant-Scoped Benchmarks */}
-        {varBench.length > 0 && (
-          <section className="space-y-2.5">
-            <h2 className="text-sm font-semibold">Benchmarks for This Quant ({varBench.length})</h2>
-            <div className="ch-card rounded-xl overflow-hidden">
-              <table className="w-full text-left border-collapse text-xs tnum">
-                <thead>
-                  <tr
-                    className="border-b ch-divider text-[var(--ch-muted)]"
-                    style={{ backgroundColor: "var(--ch-surface)" }}
-                  >
-                    <th className="px-4 py-2.5">Engine</th>
-                    <th className="px-3 py-2.5">GPU &amp; Ctx</th>
-                    <th className="px-3 py-2.5 text-right">Decode</th>
-                    <th className="px-3 py-2.5 text-right">Prefill</th>
-                    <th className="px-4 py-2.5 text-right">Peak VRAM</th>
-                  </tr>
-                </thead>
-                <tbody className="font-mono">
-                  {varBench.map((b, i) => (
-                    <tr key={i} className="matrix-row">
-                      <td className="px-4 py-2.5 font-sans font-medium">{String(b.engine ?? "—")}</td>
-                      <td className="px-3 py-2.5 font-sans text-[var(--ch-muted)]">
-                        {String(b.gpu ?? "—")} · {fmtCtx(Number(b.n_ctx ?? 0))}
-                      </td>
-                      <td className="px-3 py-2.5 text-right font-semibold">
-                        {b.decode_tps ? `${Number(b.decode_tps).toFixed(1)} t/s` : "—"}
-                      </td>
-                      <td className="px-3 py-2.5 text-right">
-                        {b.prefill_tps ? `${Math.round(Number(b.prefill_tps))} t/s` : "—"}
-                      </td>
-                      <td className="px-4 py-2.5 text-right">
-                        {b.peak_vram_mib ? `${fmtGiB(Number(b.peak_vram_mib))} GB` : "—"}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </section>
-        )}
-        {renderCompanionModal()}
-        {renderAddModal()}
-      </div>
+      <VariantDetailView
+        family={activeFamily}
+        variant={activeVariant}
+        configs={configs}
+        engines={engines}
+        templates={templates}
+        loras={loras}
+        matrixRows={matrixRows}
+        roles={roles}
+        modelStates={modelStates}
+        onSelectFamily={onSelectFamily}
+        onSelectVariant={onSelectVariant}
+        onCreateConfigForVariant={onCreateConfigForVariant}
+        onInspectConfig={onInspectConfig}
+        onToggleStar={onToggleStar}
+        onRenameConfig={onRenameConfig}
+        onDuplicateConfig={onDuplicateConfig}
+        onToggleLaunch={onToggleLaunch}
+        onOpenCompanionModal={openCompanionModal}
+        companionModal={renderCompanionModal()}
+        addModal={renderAddModal()}
+      />
     );
   }
 
-  // ==================== LEVEL 2: MODEL FAMILY PAGE (Quant/Version Table) ====================
   if (activeFamily) {
-    const repoUrl = hfRepoUrl(activeFamily.hf_repo);
     return (
-      <div className="space-y-6">
-        <div className="flex flex-wrap items-start justify-between gap-3">
-          <div className="space-y-1">
-            <div className="flex items-center gap-1.5 text-xs text-[var(--ch-muted)]">
-              <button
-                type="button"
-                onClick={() => onSelectFamily(null)}
-                className="underline hover:text-[var(--ch-fg)]"
-              >
-                Models
-              </button>
-              <ChevronRight className="w-3.5 h-3.5" />
-              <span className="text-[var(--ch-fg)] font-medium">{activeFamily.name}</span>
-            </div>
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <h1 className="text-xl font-semibold tracking-tight">{activeFamily.name}</h1>
-              {repoUrl && (
-                <a
-                  href={repoUrl}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-xs ch-btn"
-                >
-                  Hugging Face
-                  <ExternalLink className="w-3 h-3" />
-                </a>
-              )}
-            </div>
-            <p className="text-xs text-[var(--ch-muted)]">
-              {activeFamily.origin || "Model Family"}
-              {activeFamily.arch ? ` · arch: ${activeFamily.arch}` : ""}
-              {activeFamily.params ? ` · ${activeFamily.params}` : ""}
-            </p>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => onOpenBenchmarksForFamily(activeFamily.name)}
-              className="px-3 py-1.5 rounded-lg text-xs ch-btn"
-            >
-              View in Benchmarks
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setTargetFamilyChoice(activeFamily.family_id);
-                setAddModalOpen(true);
-              }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium ch-btn-primary"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              Add Quant / File
-            </button>
-          </div>
-        </div>
-
-        {/* Clean Table of Quants / Versions */}
-        <div className="ch-card rounded-xl overflow-hidden">
-          <div className="overflow-x-auto">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead>
-                <tr
-                  className="border-b ch-divider text-[var(--ch-muted)]"
-                  style={{ backgroundColor: "var(--ch-surface)" }}
-                >
-                  <th className="px-4 py-3 font-medium">Quant / Version</th>
-                  <th className="px-3 py-3 font-medium">Format &amp; Size</th>
-                  <th className="px-3 py-3 font-medium">Compatible Engine(s)</th>
-                  <th className="px-3 py-3 font-medium text-right">Rig Performance</th>
-                  <th className="px-3 py-3 font-medium text-right">Saved Configs</th>
-                  <th className="px-4 py-3 font-medium text-right">Links</th>
-                </tr>
-              </thead>
-              <tbody>
-                {activeFamily.variants.map((v) => {
-                  const compatibleEngines = compatibleEnginesForFormat(v.format, engines);
-                  const best = bestPerfForArtifact(v);
-                  const cfgCount = configs.filter((s) => s.artifact_id === v.artifact_id).length;
-                  const fUrl = hfFileUrl(activeFamily.hf_repo, v.name);
-                  return (
-                    <tr
-                      key={v.artifact_id}
-                      onClick={() => onSelectVariant(v.artifact_id)}
-                      className="matrix-row cursor-pointer"
-                    >
-                      <td className="px-4 py-3">
-                        <div className="font-semibold text-sm">{v.quant || v.name}</div>
-                        <div className="font-mono text-[11px] text-[var(--ch-muted)] truncate max-w-xs">
-                          {v.name}
-                        </div>
-                      </td>
-                      <td className="px-3 py-3 font-mono tnum">
-                        <div>{v.format.toUpperCase()}</div>
-                        <div className="text-[var(--ch-muted)]">{fmtBytesGiB(v.size_bytes)} GB</div>
-                      </td>
-                      <td className="px-3 py-3">
-                        <div className="flex flex-wrap gap-1">
-                          {compatibleEngines.slice(0, 3).map((e) => (
-                            <span key={e} className="px-2 py-0.5 rounded font-mono ch-surface">
-                              {e}
-                            </span>
-                          ))}
-                        </div>
-                      </td>
-                      <td className="px-3 py-3 text-right font-mono tnum">
-                        {best ? (
-                          <div>
-                            <div className="font-semibold">
-                              {Number(best.decode_tps).toFixed(1)} t/s
-                            </div>
-                            <div className="text-[var(--ch-muted)]">{String(best.engine ?? "")}</div>
-                          </div>
-                        ) : (
-                          <span className="text-[var(--ch-muted)] font-sans">Not benchmarked</span>
-                        )}
-                      </td>
-                      <td className="px-3 py-3 text-right font-mono tnum">
-                        {cfgCount} config{cfgCount === 1 ? "" : "s"}
-                      </td>
-                      <td
-                        className="px-4 py-3 text-right"
-                        onClick={(e) => e.stopPropagation()}
-                      >
-                        <div className="inline-flex items-center gap-2">
-                          {fUrl && (
-                            <a
-                              href={fUrl}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded ch-btn"
-                              title="Open file on Hugging Face"
-                            >
-                              HF <ExternalLink className="w-3 h-3" />
-                            </a>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => onSelectVariant(v.artifact_id)}
-                            className="inline-flex items-center gap-0.5 text-[var(--ch-accent)] font-medium"
-                          >
-                            Details <ChevronRight className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        {/* Family-Level Vision / mmproj / Audio / Media & Companion Files */}
-        <section className="ch-card rounded-xl p-4 space-y-3 text-xs">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h2 className="font-semibold text-sm flex items-center gap-1.5">
-                <Eye className="w-4 h-4 text-[var(--ch-accent)]" />
-                Vision / Media &amp; Companion Files
-              </h2>
-              <p className="text-[var(--ch-muted)] mt-0.5">
-                Attach <code>mmproj</code>, vision, audio, media projectors, or speculative drafters
-                once for this entire family (or scoped to a specific quant).
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => openCompanionModal(activeFamily)}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg ch-btn"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              Attach mmproj / Media
-            </button>
-          </div>
-
-          {(activeFamily.companions ?? []).length === 0 ? (
-            <div className="ch-surface rounded-lg p-3.5 text-[var(--ch-muted)]">
-              No mmproj, vision, audio, or drafter companion files attached to{" "}
-              <strong>{activeFamily.name}</strong> yet.
-            </div>
-          ) : (
-            <div className="space-y-2">
-              {activeFamily.companions.map((c) => {
-                const cFileUrl = hfFileUrl(c.hf_repo || activeFamily.hf_repo, c.name);
-                return (
-                  <div
-                    key={c.asset_id}
-                    className="p-3 rounded-lg ch-surface flex flex-wrap items-center justify-between gap-3"
-                  >
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="px-2 py-0.5 rounded-full font-medium ch-pill-ok uppercase text-[11px]">
-                          {c.kind}
-                        </span>
-                        <span className="font-mono font-semibold truncate">{c.name}</span>
-                        {c.size_bytes > 0 && (
-                          <span className="font-mono text-[var(--ch-muted)] tnum">
-                            {fmtBytesGiB(c.size_bytes)} GB
-                          </span>
-                        )}
-                        <span className="text-[var(--ch-muted)]">
-                          · {c.variant_ids.length ? `${c.variant_ids.length} quant(s)` : "All quants in family"}
-                        </span>
-                      </div>
-                      <div className="font-mono text-[11px] text-[var(--ch-muted)] truncate">
-                        {c.path}
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      {cFileUrl && (
-                        <a
-                          href={cFileUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="inline-flex items-center gap-1 px-2 py-1 rounded ch-btn"
-                        >
-                          HF <ExternalLink className="w-3 h-3" />
-                        </a>
-                      )}
-                      {!c.auto_discovered && (
-                        <button
-                          type="button"
-                          onClick={() => handleDetachCompanion(activeFamily.family_id, c.asset_id)}
-                          className="p-1.5 rounded ch-btn-ghost text-[var(--ch-err)]"
-                          title="Detach companion file"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </section>
-
-        {renderDownloadsTracker()}
-        {renderCompanionModal()}
-        {renderAddModal()}
-      </div>
+      <FamilyDetailView
+        family={activeFamily}
+        configs={configs}
+        engines={engines}
+        bestPerfForArtifact={bestPerfForArtifact}
+        onSelectFamily={onSelectFamily}
+        onSelectVariant={onSelectVariant}
+        onOpenBenchmarksForFamily={onOpenBenchmarksForFamily}
+        onAddQuant={(familyId) => {
+          setTargetFamilyChoice(familyId);
+          setAddModalOpen(true);
+        }}
+        onOpenCompanionModal={openCompanionModal}
+        onDetachCompanion={(familyId, assetId) => void handleDetachCompanion(familyId, assetId)}
+        companionModal={renderCompanionModal()}
+        addModal={renderAddModal()}
+        downloadsTracker={renderDownloadsTracker()}
+      />
     );
   }
 

@@ -18,6 +18,41 @@ export function fmtBytesGiB(bytes: number): string {
   return (bytes / (1024 * 1024 * 1024)).toFixed(1);
 }
 
+export function fmtBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${bytes} B`;
+}
+
+export function isActiveStatus(status: string): boolean {
+  return ["queued", "pending", "running", "downloading", "installing", "starting"].includes(
+    status.toLowerCase(),
+  );
+}
+
+export function statusPillClass(status: string): string {
+  const s = status.toLowerCase();
+  if (s === "completed" || s === "done" || s === "succeeded" || s === "pass") return "ch-pill-ok";
+  if (s === "failed" || s === "error" || s === "cancelled" || s === "fail") return "ch-pill-err";
+  if (isActiveStatus(s)) return "ch-pill-warn";
+  return "ch-surface";
+}
+
+export function placementBadge(config: RunConfig): string {
+  const gpus = config.placement.gpus;
+  if (gpus.length > 1) return `${gpus.length}× GPU`;
+  if (gpus.length === 1) return gpus[0].pool.toUpperCase();
+  return "Auto";
+}
+
+export function shortEngine(comp: string): string {
+  if (!comp.includes(":")) return comp;
+  const [family, variant] = comp.split(":", 2);
+  return variant === "baseline" ? family : variant;
+}
+
 export function fmtCtx(nCtx: number): string {
   return nCtx >= 1024 ? `${Math.round(nCtx / 1024)}K` : String(nCtx);
 }
