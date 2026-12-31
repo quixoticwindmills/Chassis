@@ -79,6 +79,16 @@ def _safe_nvml_call(fn: Callable[..., Any], *args: Any, default: Any = None) -> 
         return default
 
 
+def _normalize_nvml_int(value: Any, fallback: int) -> int:
+    if isinstance(value, bool):
+        return fallback
+    if isinstance(value, int):
+        return value
+    if isinstance(value, (tuple, list)) and len(value) == 1:
+        return _normalize_nvml_int(value[0], fallback)
+    return fallback
+
+
 def _detect_linux_zram_mib(proc_swaps_path: Path = Path("/proc/swaps")) -> int:
     """Return total zram swap size in MiB on Linux (0 on other OSes or if unreadable)."""
     if not proc_swaps_path.exists():
@@ -652,11 +662,25 @@ def probe_hardware(
                 )
 
             # Probe pairwise P2P BAR1 + NVLink + PCIe topology ancestor
-            caps_read = getattr(nvml, "NVML_P2P_CAPS_INDEX_READ", NVML_P2P_CAPS_INDEX_READ)
-            caps_write = getattr(nvml, "NVML_P2P_CAPS_INDEX_WRITE", NVML_P2P_CAPS_INDEX_WRITE)
-            caps_nvlink = getattr(nvml, "NVML_P2P_CAPS_INDEX_NVLINK", NVML_P2P_CAPS_INDEX_NVLINK)
-            caps_atomics = getattr(nvml, "NVML_P2P_CAPS_INDEX_ATOMICS", NVML_P2P_CAPS_INDEX_ATOMICS)
-            status_ok = getattr(nvml, "NVML_P2P_STATUS_OK", NVML_P2P_STATUS_OK)
+            caps_read = _normalize_nvml_int(
+                getattr(nvml, "NVML_P2P_CAPS_INDEX_READ", NVML_P2P_CAPS_INDEX_READ),
+                NVML_P2P_CAPS_INDEX_READ,
+            )
+            caps_write = _normalize_nvml_int(
+                getattr(nvml, "NVML_P2P_CAPS_INDEX_WRITE", NVML_P2P_CAPS_INDEX_WRITE),
+                NVML_P2P_CAPS_INDEX_WRITE,
+            )
+            caps_nvlink = _normalize_nvml_int(
+                getattr(nvml, "NVML_P2P_CAPS_INDEX_NVLINK", NVML_P2P_CAPS_INDEX_NVLINK),
+                NVML_P2P_CAPS_INDEX_NVLINK,
+            )
+            caps_atomics = _normalize_nvml_int(
+                getattr(nvml, "NVML_P2P_CAPS_INDEX_ATOMICS", NVML_P2P_CAPS_INDEX_ATOMICS),
+                NVML_P2P_CAPS_INDEX_ATOMICS,
+            )
+            status_ok = _normalize_nvml_int(
+                getattr(nvml, "NVML_P2P_STATUS_OK", NVML_P2P_STATUS_OK), NVML_P2P_STATUS_OK
+            )
             has_topo = hasattr(nvml, "nvmlDeviceGetTopologyCommonAncestor")
 
             for i in range(len(handles)):

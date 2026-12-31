@@ -33,6 +33,23 @@ def _fixed_host_mem() -> HostMemoryInfo:
     )
 
 
+class _TupleCapsFakeNVML(FakeNVML):
+    NVML_P2P_CAPS_INDEX_READ = (0,)
+    NVML_P2P_CAPS_INDEX_WRITE = (1,)
+    NVML_P2P_CAPS_INDEX_NVLINK = (2,)
+    NVML_P2P_CAPS_INDEX_ATOMICS = (3,)
+    NVML_P2P_STATUS_OK = (0,)
+
+    def nvmlDeviceGetP2PStatus(self, handle1: int, handle2: int, caps_index: int) -> int:
+        if isinstance(caps_index, bool) or not isinstance(caps_index, int):
+            raise TypeError(f"caps_index must be int, got {type(caps_index).__name__}")
+        if caps_index == 2:
+            return 0 if self.nvlink_ok else 5
+        if caps_index in (0, 1, 3):
+            return 0 if self.p2p_ok else 5
+        return 5
+
+
 def test_probe_single_gpu_display_vs_headless() -> None:
     settings = SettingsConfig(display_gpu_headroom_mib=1024, headless_gpu_headroom_mib=256)
 
@@ -88,6 +105,46 @@ def test_probe_heterogeneous_dual_gpu_and_p2p() -> None:
     assert hw_no_p2p.p2p_ready is False
     assert hw_no_p2p.p2p_pairs == []
     assert hw_no_p2p.p2p_links[0].status == "unsupported"
+
+
+def test_probe_p2p_tuple_caps_constants_are_normalized() -> None:
+    nvml = _TupleCapsFakeNVML(
+        gpus=[
+            FakeGpuState(
+                name="NVIDIA GeForce RTX 3090",
+                uuid="GPU-aaaa1111-2222-3333-4444-555555555555",
+                pci_bus_id="00000000:01:00.0",
+                sm_major=8,
+                sm_minor=6,
+                vram_total_mib=24576,
+                display_active=1,
+            ),
+            FakeGpuState(
+                name="NVIDIA GeForce RTX 5090",
+                uuid="GPU-bbbb1111-2222-3333-4444-555555555555",
+                pci_bus_id="00000000:0A:00.0",
+                sm_major=12,
+                sm_minor=0,
+                vram_total_mib=32768,
+                display_active=0,
+            ),
+        ],
+        driver_version="575.51.02",
+        cuda_driver_version=13000,
+        p2p_ok=True,
+        nvlink_ok=False,
+    )
+
+    hw = probe_hardware(nvml_backend=nvml, host_memory_reader=_fixed_host_mem)
+
+    assert len(hw.p2p_links) == 1
+    assert hw.p2p_links[0].p2p_read_supported is True
+    assert hw.p2p_links[0].p2p_write_supported is True
+    assert hw.p2p_links[0].p2p_atomic_supported is True
+    assert hw.p2p_links[0].nvlink_supported is False
+    assert hw.p2p_links[0].status == "ok"
+    assert hw.p2p_pairs == [(0, 1)]
+    assert hw.p2p_ready is True
 
 
 def test_drift_pci_shift_and_driver_upgrade_flags_slots(tmp_path: Path) -> None:
