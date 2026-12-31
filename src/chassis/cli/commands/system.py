@@ -25,7 +25,11 @@ from chassis.cli.wizard.app import (
     run_plain_wizard,
     should_use_plain_mode,
 )
-from chassis.cli.wizard.state import WizardConfig, load_wizard_config_yaml
+from chassis.cli.wizard.state import (
+    WizardConfig,
+    build_default_power_profiles,
+    load_wizard_config_yaml,
+)
 from chassis.core.config_store import ConfigStore
 from chassis.core.models import default_api_roles
 from chassis.core.network import connect_host_for_bind, format_http_url
@@ -313,9 +317,113 @@ def power_verify(
 @power_app.command("sudoers")
 def power_sudoers(
     user: Annotated[str | None, typer.Option("--user")] = None,
+    helper_path: Annotated[Path | None, typer.Option("--helper-path")] = None,
 ) -> None:
     """Print the minimal opt-in `/etc/sudoers.d/chassis` snippet for clamped power limiting."""
-    typer.echo(render_sudoers_snippet(user=user), nl=False)
+    typer.echo(render_sudoers_snippet(user=user, helper_path=helper_path), nl=False)
+
+
+def _apply_power_setting(
+    ws: Workspace,
+    *,
+    enabled: bool,
+    psu_cap_w: int | None,
+    seed_profiles: bool,
+    as_json: bool = False,
+) -> dict:
+    store = ConfigStore(ws)
+    settings = store.load_settings()
+    settings.power_enabled = enabled
+    if psu_cap_w is not None:
+        settings.power_psu_cap_w = psu_cap_w
+    elif not enabled:
+        settings.power_psu_cap_w = None
+    if seed_profiles:
+        hw = store.load_hardware()
+        if hw is None:
+            import chassis.cli.main as _cli_main
+
+            hw = _cli_main.probe_hardware(settings)
+        if hw.gpus:
+            settings.power_profiles = build_default_power_profiles(hw)
+    payload = {
+        "power_enabled": settings.power_enabled,
+        "power_psu_cap_w": settings.power_psu_cap_w,
+        "power_profiles": [p.model_dump(mode="json") for p in settings.power_profiles],
+        "chassis_home": str(ws.root),
+    }
+    import chassis.cli.main as _cli_main
+
+    power_fields = {"power_enabled", "power_psu_cap_w", "power_profiles", "active_power_profile"}
+    local_dump = settings.model_dump(mode="json")
+    reached, status_code, daemon_settings = _cli_main._try_daemon_request(
+        ws, "GET", "/api/v1/settings"
+    )
+    if reached:
+        if not (200 <= status_code < 300 and isinstance(daemon_settings, dict)):
+            detail = daemon_settings.get("detail", daemon_settings) if isinstance(daemon_settings, dict) else daemon_settings
+            _emit({**payload, "source": "daemon", "error": f"Daemon settings read failed ({status_code}): {detail}"}, as_json, f"Daemon settings read failed ({status_code}): {detail}")
+            raise typer.Exit(code=1)
+        # Guard against a daemon bound to a different workspace: only mutate it
+        # when every non-power field already matches this home's settings, and
+        # then write back the daemon's own payload with only power fields changed.
+        if any(daemon_settings.get(k) != local_dump.get(k) for k in set(local_dump) - power_fields):
+            store.save_settings(settings)
+            return {**payload, "source": "local", "daemon_skipped": "daemon settings do not match this workspace"}
+        body = dict(daemon_settings)
+        body.update({k: local_dump[k] for k in power_fields})
+        reached_put, status_put, daemon_payload = _cli_main._try_daemon_request(
+            ws, "PUT", "/api/v1/settings", json_body=body
+        )
+        if not reached_put:
+            store.save_settings(settings)
+            return {**payload, "source": "local"}
+        if 200 <= status_put < 300 and isinstance(daemon_payload, dict):
+            return {**payload, "source": "daemon"}
+        detail = daemon_payload.get("detail", daemon_payload) if isinstance(daemon_payload, dict) else daemon_payload
+        _emit({**payload, "source": "daemon", "error": f"Daemon settings update failed ({status_put}): {detail}"}, as_json, f"Daemon settings update failed ({status_put}): {detail}")
+        raise typer.Exit(code=1)
+    store.save_settings(settings)
+    return {**payload, "source": "local"}
+
+
+def _power_unavailable(ws: Workspace, as_json: bool) -> None:
+    payload = {
+        "available": False,
+        "error": "Power limiting is only available on Linux (privileged helper + sudoers); settings were not changed.",
+        "chassis_home": str(ws.root),
+    }
+    _emit(payload, as_json, "Power limiting is only available on Linux.")
+    raise typer.Exit(code=1)
+
+
+@power_app.command("enable")
+def power_enable(
+    psu_cap: Annotated[int | None, typer.Option("--psu-cap", help="Optional rig-wide PSU power cap in watts")] = None,
+    chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Enable power limiting, seeding Silent/Balanced/Max Perf profiles from probed GPU bounds."""
+    if sys.platform.startswith("win"):
+        _power_unavailable(Workspace(chassis_home), as_json)
+    ws = Workspace(chassis_home)
+    ws.ensure_layout()
+    payload = _apply_power_setting(ws, enabled=True, psu_cap_w=psu_cap, seed_profiles=True, as_json=as_json)
+    _emit(payload, as_json, "Power limiting enabled")
+
+
+@power_app.command("disable")
+def power_disable(
+    chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Disable power limiting (telemetry-only; profiles are kept for a later re-enable)."""
+    if sys.platform.startswith("win"):
+        _power_unavailable(Workspace(chassis_home), as_json)
+    ws = Workspace(chassis_home)
+    ws.ensure_layout()
+    payload = _apply_power_setting(ws, enabled=False, psu_cap_w=None, seed_profiles=False, as_json=as_json)
+    _emit(payload, as_json, "Power limiting disabled")
 
 
 @secrets_app.command("set")

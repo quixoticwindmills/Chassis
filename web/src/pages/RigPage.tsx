@@ -490,6 +490,75 @@ export function RigPage({
     (hardware ? Math.max(0, hardware.host_memory.ram_total_mib - hardware.host_memory.ram_available_mib) : 0);
   const powerEnabled = Boolean(settings.power_enabled || systemStatus?.power_enabled);
 
+  type HardwareCheckStatus = "ok" | "failing" | "unknown";
+  const hardwareChecks: { label: string; status: HardwareCheckStatus; detail: string }[] = [];
+  if (hardware) {
+    const readiness = hardware.runtime_readiness;
+    if (gpus.length >= 2) {
+      hardwareChecks.push({
+        label: "Kernel P2P unlock",
+        status:
+          readiness?.kernel_p2p_unlocked === true
+            ? "ok"
+            : readiness?.kernel_p2p_unlocked === false
+              ? "failing"
+              : "unknown",
+        detail: readiness?.kernel_module_type
+          ? `${readiness.kernel_module_type} kernel modules`
+          : "kernel_p2p_unlocked unknown",
+      });
+      const okLinks = hardware.p2p_links.filter((l) => l.status === "ok").length;
+      hardwareChecks.push({
+        label: "P2P links",
+        status: hardware.p2p_ready ? "ok" : "failing",
+        detail:
+          hardware.p2p_links.length > 0
+            ? `${okLinks}/${hardware.p2p_links.length} links ok`
+            : "no P2P links reported",
+      });
+    }
+    for (const g of gpus) {
+      if (g.bar1_total_mib != null && g.bar1_total_mib > 0) {
+        hardwareChecks.push({
+          label: `ReBAR · ${g.pool} (${g.pci_bus_id})`,
+          status: g.rebar_enabled === true ? "ok" : g.rebar_enabled === false ? "failing" : "unknown",
+          detail: `BAR1 ${(g.bar1_total_mib / 1024).toFixed(0)} GiB`,
+        });
+      }
+    }
+    if (hardware.os_name === "Linux") {
+      const reported = gpus.filter((g) => g.persistence_mode != null);
+      hardwareChecks.push({
+        label: "Persistence mode",
+        status:
+          reported.length > 0 && reported.every((g) => g.persistence_mode)
+            ? "ok"
+            : reported.some((g) => !g.persistence_mode)
+              ? "failing"
+              : "unknown",
+        detail:
+          reported.length > 0
+            ? `${reported.filter((g) => g.persistence_mode).length}/${reported.length} GPUs enabled`
+            : "persistence mode unknown",
+      });
+      hardwareChecks.push({
+        label: "Memlock",
+        status: readiness?.memlock_unlimited
+          ? "ok"
+          : readiness?.memlock_limit_mib != null && readiness.memlock_limit_mib >= 1024
+            ? "ok"
+            : readiness?.memlock_limit_mib != null
+              ? "failing"
+              : "unknown",
+        detail: readiness?.memlock_unlimited
+          ? "unlimited"
+          : readiness?.memlock_limit_mib != null
+            ? `${readiness.memlock_limit_mib} MiB`
+            : "memlock limit unknown",
+      });
+    }
+  }
+
   const seriesFor = (gpuUuid: string, fn: (g: LiveGpuTelemetry) => number) => {
     const vals = telemetryHistory
       .map((snap) => snap.gpus[gpuUuid])
@@ -528,7 +597,7 @@ export function RigPage({
           <h1 className="text-lg font-semibold tracking-tight">Rig Monitor</h1>
           <p className="text-[var(--ch-muted)]">
             Segmented VRAM &amp; host RAM map, interactive live telemetry charts (hover to inspect),
-            and streaming router logs · {hardware?.p2p_ready ? "BAR1 P2P OK" : "P2P Off"}
+            and streaming router logs
           </p>
         </div>
 
@@ -579,6 +648,36 @@ export function RigPage({
           </button>
         </div>
       </div>
+
+      {/* Hardware status strip: applicability-gated, read-only from the probed profile */}
+      {hardwareChecks.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[var(--ch-muted)]">Hardware:</span>
+          {hardwareChecks.map((check) => (
+            <span
+              key={check.label}
+              title={check.detail}
+              className={`inline-flex items-center gap-1.5 rounded px-2 py-0.5 font-mono text-[10px] ${
+                check.status === "ok"
+                  ? "ch-pill-ok"
+                  : check.status === "failing"
+                    ? "ch-pill-err"
+                    : "ch-surface text-[var(--ch-muted)]"
+              }`}
+            >
+              {check.status === "ok" ? (
+                <Check className="h-3 w-3" />
+              ) : check.status === "failing" ? (
+                <AlertTriangle className="h-3 w-3" />
+              ) : null}
+              {check.label}
+              <span className="opacity-80">
+                {check.status === "ok" ? "OK" : check.status === "failing" ? "Deferred / failing" : "Unknown"}
+              </span>
+            </span>
+          ))}
+        </div>
+      )}
 
       {/* Hardware Drift Warning */}
       {systemStatus?.boot_drift?.drifted && (() => {

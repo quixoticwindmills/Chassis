@@ -157,15 +157,23 @@ def test_setup_md_required_sections() -> None:
     for heading in (
         "Purpose & When to Use", "Agent Operating Rules",
         "Phase 0 — Environment & Repo Bootstrap",
+        "Phase 0.5 — Toolchain Audit",
         "Phase 1 — Workspace Initialization & Hardware Discovery",
+        "1.1 GPUs & driver", "1.2 Kernel unlock", "1.3 ReBAR per GPU",
+        "1.4 P2P links", "1.5 Persistence mode & memlock",
+        "1.6 cuBLAS 13 / glibc / AVX2 decision", "1.7 Power-limiting decision",
+        "1.8 Headroom/reserve defaults",
         "Phase 2 — Engine Selection & Provisioning",
         "Phase 3 — Existing Model Roots & Starter Downloads",
-        "Phase 4 — Initial Config & API Role Design",
+        "Phase 4 — Initial Config, Companion Files, Tags & API Role Design",
         "Phase 5 — Security, Sandboxing & Networking",
         "Phase 6 — Calibration Smoke Test & Service Launch",
         "Phase 7 — Troubleshooting & Partial-Setup Resume",
     ):
         assert heading in SETUP_MD, heading
+    for needle in ("command -v", "--version", "install", "defer", "winget install astral-sh.uv",
+                   "hard stop", "hardware probe --save", "power enable"):
+        assert needle in SETUP_MD, needle
     for needle in ("llama.cpp:baseline", "strata:baseline", "llama.cpp:llamAmpere",
                    "strata:basalt-ampere", "strata:basalt", "ninfer", "exllamav3",
                    "vllm:baseline", "CHASSIS_HOME", "UV_PYTHON_INSTALL_DIR",

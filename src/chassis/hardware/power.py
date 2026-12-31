@@ -46,10 +46,10 @@ def verify_priv_helper(
     ok = bool(actual and expected and actual.lower() == expected.lower() and ownership_ok)
     remediation = []
     if not ok:
+        bundled = _bundled_helper_path()
         remediation = [
-            f"sudo mkdir -p {path.parent} && sudo cp src/chassis/hardware/scripts/chassis-priv-helper {path}",
-            f"sudo chown root:root {path} && sudo chmod 0755 {path}",
-            f"sudo install -m 0440 <(chassis power sudoers --helper-path {path}) /etc/sudoers.d/chassis",
+            f"sudo mkdir -p {path.parent} && sudo install -m 0755 {bundled} {path} && sudo chown root:root {path}",
+            f"chassis power sudoers --helper-path {path} > /tmp/chassis-sudoers && sudo install -m 0440 /tmp/chassis-sudoers /etc/sudoers.d/chassis && rm -f /tmp/chassis-sudoers",
             "chassis power verify",
         ]
     return {
@@ -76,9 +76,13 @@ class PowerApplyResult:
     previous_w: int | None = None
 
 
+def _bundled_helper_path() -> Path:
+    return Path(__file__).resolve().parent / "scripts" / "chassis-priv-helper"
+
+
 def bundled_priv_helper_sha256() -> str | None:
     """Compute SHA-256 of the packaged or repository bundled `chassis-priv-helper` if found."""
-    candidate = Path(__file__).resolve().parent / "scripts" / "chassis-priv-helper"
+    candidate = _bundled_helper_path()
     if candidate.is_file() and not candidate.is_symlink():
         return hashlib.sha256(candidate.read_bytes()).hexdigest()
     return None

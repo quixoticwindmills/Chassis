@@ -55,6 +55,9 @@ export interface RuntimeReadiness {
   glibc_version: string | null;
   cublas_13_available: boolean | null;
   cublas_12_available: boolean | null;
+  nvcc_version?: string | null;
+  kernel_module_type?: string | null;
+  kernel_p2p_unlocked?: boolean | null;
   memlock_unlimited: boolean;
   memlock_limit_mib: number | null;
   dev_shm_mib: number | null;

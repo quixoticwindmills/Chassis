@@ -28,7 +28,8 @@ exception:
    mutating.
 2. **Summarize every read-only result before any decision.** Run inspection
    commands with `--json` first (e.g. `chassis info --json`,
-   `chassis doctor env --json`, `chassis hardware probe --save --chassis-home <path> --json`,
+   `chassis doctor env --json`,     `chassis hardware probe --chassis-home <path> --json` (no `--save` until
+    Phase 1.8),
    `chassis engine catalog --match-hardware --chassis-home <path> --json`,
    `chassis library scan --chassis-home <path> --json`) and present a clear
    summary table before proposing choices or mutating anything.
@@ -100,6 +101,31 @@ Chassis resolves `CHASSIS_HOME` in strict precedence order:
 > `/data/`, `.chassis-home`, `/chassis`, and `/chassis.ps1` are listed in
 > `.gitignore` before continuing.
 
+### Phase 0.5 — Toolchain Audit (before `setup.sh` / `setup.ps1`)
+
+Run this audit **before** `setup.sh` / `setup.ps1`. Audit **one tool at a time**
+in the order below; for each tool, in sequence: (1) announce the tool and why
+Chassis needs it, (2) detect it with `command -v <tool>` followed by
+`<tool> --version` (shell detection only — do not install anything yet),
+(3) if missing, state the defer cost and ask the user to **install** or
+**defer**, (4) if install, run the guided install, (5) re-verify that single
+tool with `command -v` + `--version`, and only then (6) move to the next tool.
+A still-missing tool at the end of setup is the deferral record — record it
+and continue; Phase 7 resumes any deferred tool. Windows/macOS branches skip
+Linux-only rows and use `winget` / `brew` equivalents.
+
+| Order | Tool | Required? | Why Chassis needs it / defer cost |
+| --- | --- | --- | --- |
+| 1 | Python 3.12+ | Required — **hard stop** | Runs Chassis itself. No auto-install: if missing or < 3.12, stop and have the user install Python 3.12+ (`winget install Python.Python.3.12` on Windows, `brew install python@3.12` on macOS, distro package on Linux), then re-verify. |
+| 2 | `uv` | Recommended | Bootstraps `.venv` and installs Chassis editable in `setup.sh` / `setup.ps1`. Defer → `setup.sh` falls back to system `python3` + `pip` (and `vllm` / `exllamav3` stay blocked). Guided install: Astral installer `curl -LsSf https://astral.sh/uv/install.sh \| sh` (Linux/macOS) or `winget install astral-sh.uv` (Windows). |
+| 3 | `git` | Required | Clones/provisions engine sources and patch+build repos. Defer → source-build engines are blocked. Guided install: `winget install Git.Git` (Windows), `brew install git` (macOS), distro package (Linux). |
+| 4 | `cmake` | Required for source builds | Builds engines from source. Defer → only prebuilt/release engines are available. Guided install: `winget install Kitware.CMake`, `brew install cmake`, distro package. |
+| 5 | `go` | Optional | Only a fallback for source-building `llama-swap`. Defer → use the pinned prebuilt `llama-swap` release (Phase 2 default); no consequence unless source-building the router. Guided install: `winget install Go.Go`, `brew install go`. |
+| 6 | `npm` / Node | Optional | Builds the Web SPA. Defer → use the prebuilt SPA in `src/chassis/web/dist/`; do not rebuild `web/`. Guided install: `winget install OpenJS.NodeJS.LTS` (Windows), `brew install node` (macOS). |
+| 7 | `bwrap` | Optional, Linux only | Enables the opt-in `--sandbox on` (`linux_bwrap_offline`) worker sandbox. Defer → run unboxed (`--sandbox off`); sandbox stays unavailable until installed. Linux only: distro package (`apt install bubblewrap`, `dnf install bubblewrap`, `pacman -S bubblewrap`); skip on Windows/macOS. |
+| 8 | `nvcc` | Optional | CUDA toolkit compiler for CUDA builds. Defer → prebuilt engines only; no CUDA source builds. Linux: install the CUDA toolkit (distro / NVIDIA runfile); Windows: NVIDIA CUDA Toolkit installer; skip on macOS (no `nvcc`). |
+| 9 | `cargo` | Detect-only | Rust toolchain. **Do not offer to install it** — only record whether `command -v cargo` succeeds and note the result for Phase 1.6 re-verification. |
+
 Confirm `CHASSIS_HOME` with the user, then bootstrap the repository without
 launching the interactive wizard:
 
@@ -139,25 +165,113 @@ proceeding.
 
 ## 4. Phase 1 — Workspace Initialization & Hardware Discovery
 
-Initialize (or re-confirm) the workspace, then probe hardware and save the
-result to `config/hardware.json`:
+Initialize (or re-confirm) the workspace:
 
 ```sh
 chassis init --workspace-only --chassis-home <path> --json
 ```
 
-Then run the hardware probe (one step at a time):
+Then probe hardware **without `--save` first**:
+
+```sh
+chassis hardware probe --chassis-home <path> --json
+```
+
+Do **not** run `hardware probe --save` until every 1.x decision below is made;
+`hardware probe --save --chassis-home <path> --json` is the final step of
+Phase 1.8. For each sub-step 1.1–1.8, follow the same flowchart: (1)
+summarize the relevant JSON evidence in a table, (2) if **OK**, confirm it
+with the user and move on, (3) if **not OK**, offer (a) guided setup, (b)
+defer with the stated consequence, or (c) stop, and (4) re-probe
+(`chassis hardware probe --chassis-home <path> --json`, no `--save`) after
+any fix before moving on. A check left failing is the deferral record — no
+separate deferral state is stored.
+
+### 1.1 GPUs & driver
+
+Evidence: `gpus[]` (name, pool, PCI Bus ID, SM architecture, VRAM
+total/usable, display vs. headless, PCIe generation/width), `driver_version`,
+`cuda_version`. **Hard stop — no defer:** no GPU reported, or a driver older
+than R550, stops setup. Guided fix: upgrade the NVIDIA driver (Windows:
+NVIDIA driver installer; Linux: distro NVIDIA package, ensuring kernel
+headers and DKMS are installed first — `dkms` plus `linux-headers-$(uname -r)`
+on Debian/Ubuntu, the matching kernel-devel package on RHEL/Fedora — then
+reboot), then re-probe. Do not continue on an R550-or-older driver.
+
+### 1.2 Kernel unlock (multi-GPU, Linux only)
+
+Skip unless ≥ 2 GPUs on Linux. Evidence:
+`runtime_readiness.kernel_p2p_unlocked`, `kernel_module_type`, `p2p_ready`.
+Guided fix: install the patched open-gpu-kernel-modules (DKMS) so P2P BAR1 is
+unlocked, reboot, and re-probe. Defer → P2P is auto-gated: `p2p_ready` stays
+false and multi-GPU features that require P2P are disabled automatically.
+
+### 1.3 ReBAR per GPU
+
+Evidence: per-GPU `bar1_total_mib` and `rebar_enabled` (only judge a GPU when
+BAR1 is reported). Guided fix: enable **Above 4G Decoding** and **ReBAR /
+Resizable BAR** in BIOS/UEFI for each failing GPU, reboot, and re-probe.
+Defer → slower P2P and host transfers (MoE/embedding host mapping).
+
+### 1.4 P2P links
+
+Evidence: `p2p_links[]` (`status`, `p2p_read_supported` /
+`p2p_write_supported`, `topology_level`, `nvlink_supported`) and `p2p_ready`.
+Give topology-dependent guidance: prefer NVLink/`SYS` topology where the
+platform supports it, check PCIe/NVLink cabling and slot placement, and
+re-probe after any change (including after 1.2/1.3 fixes). Defer → P2P is
+auto-gated exactly as in 1.2; single-GPU and per-GPU serving still work.
+
+### 1.5 Persistence mode & memlock (Linux only)
+
+Skip on Windows/macOS. Evidence: per-GPU `persistence_mode` and
+`runtime_readiness.memlock_unlimited` / `memlock_limit_mib`. Guided fix:
+enable persistence with `nvidia-persistenced` (systemd) or `nvidia-smi -pm 1`,
+and raise `memlock` in `/etc/security/limits.conf` to at least 1 GiB
+(`* soft memlock 1048576` / `* hard memlock 1048576`), then re-probe.
+Defer → cold-start latency and power-cap resets, and host-RAM pinning falls
+back to slower mmap for MoE/embedding offload.
+
+### 1.6 cuBLAS 13 / glibc / AVX2 decision
+
+Evidence: `runtime_readiness.cublas_13_available`, `glibc_version`,
+`cpu.simd_flags` (AVX2), plus an authoritative re-verification of every
+Phase 0.5 tool from `runtime_readiness` (`uv_available`, `git_available`,
+`cmake_available`, `go_available`, `cargo_available`, `bwrap_available`,
+`nvcc_version`). Decide explicitly: cuBLAS 13 missing → `strata:basalt` /
+`strata:basalt-ampere` are blocked (defer them, use `llama.cpp` / `strata:baseline`);
+glibc < 2.38 → Basalt-Ampere needs a source build; no AVX2 → Basalt /
+Basalt-Ampere are blocked. Confirm the decision with the user before Phase 2.
+
+### 1.7 Power-limiting decision
+
+Decide **enable** or **defer** (Linux only; on Windows power limiting is
+unavailable). Explain the trade-off: disabled is zero-sudo telemetry only;
+enabling uses a SHA-256-pinned root helper (`chassis-priv-helper`) granted
+via a minimal `/etc/sudoers.d/chassis` snippet — reversible with
+`chassis power disable`, and baselines are restored on crash via the
+recovery journal. If enabling, confirm the seeded **Silent (65%) /
+Balanced (80%) / Max Perf (100%)** wattages derived from probe bounds
+(`power_default_w`, clamped to NVML min/max per PCI Bus ID) and ask for an
+optional PSU cap (`--psu-cap <W>`). Record the decision for Phases 5–6;
+deferring leaves `power_enabled: false`.
+
+### 1.8 Headroom/reserve defaults
+
+Confirm the defaults from `SettingsConfig`: display-GPU headroom **1024 MiB**,
+headless-GPU headroom **256 MiB**, and host-RAM reserve **4 GiB**
+(`host_ram_reserve_mib: 4096`). Adjust only if the user asks. Then, with all
+decisions made, save the probe:
 
 ```sh
 chassis hardware probe --save --chassis-home <path> --json
 ```
 
-Present a summary table to the user from the `--json` output: GPU name(s), pool
-IDs (`gpu0`, `gpu1`, …), PCI Bus IDs, SM architecture, VRAM total/usable,
-display vs. headless status, PCIe generation/width, P2P/NVLink links, host RAM,
-CPU, CUDA/driver versions, and `runtime_readiness.warnings` (e.g.
-`cublas_13_available`, `memlock_limit_mib`, `kernel_p2p_unlocked`). Stop and fix
-driver/CUDA problems before continuing if no GPU is reported.
+Present a final summary table from the saved `--json` output: GPU name(s),
+pool IDs (`gpu0`, `gpu1`, …), PCI Bus IDs, SM architecture, VRAM
+total/usable, display vs. headless status, PCIe generation/width, P2P/NVLink
+links, host RAM, CPU, CUDA/driver versions, `runtime_readiness.warnings`, and
+any deferred checks.
 
 ## 5. Phase 2 — Engine Selection & Provisioning
 
@@ -348,11 +462,26 @@ chassis security configure --sandbox on --bind localhost --no-require-local-auth
 Trade-offs to explain: Linux `bwrap --unshare-net` adds exactly one local
 loopback↔UDS hop (unboxed serving is zero-hop); it blocks outbound network
 and `$HOME`/`config/` access but requires unprivileged user namespaces (see
-Phase 7). Optionally verify the opt-in `chassis-priv-helper` (power clamping):
+Phase 7). If `bwrap` was deferred in Phase 0.5 and `--sandbox on` was chosen,
+revisit the `bwrap` install decision now (install it, or fall back to
+`--sandbox off`); see Phase 7 for AppArmor/user-namespace fixes.
+
+After `chassis security configure`, verify the opt-in `chassis-priv-helper`
+(power clamping):
 
 ```sh
 chassis power verify --chassis-home <path> --json
 ```
+
+If Phase 1.7 said **enable** and verify fails, walk the remediation printed
+in the JSON `remediation` array as guided manual `sudo` steps (never run
+them silently): install the helper root-owned with mode `0755` into its
+`/usr/local/libexec/chassis/` path, install the sudoers snippet
+(`chassis power sudoers --helper-path <path>`, mode `0440` into
+`/etc/sudoers.d/chassis`, e.g. via a temp file + `sudo install`), then
+re-run `chassis power verify --chassis-home <path> --json` until `ok: true`.
+If Phase 1.7 said defer, record the failure and continue — power limiting
+stays disabled until Phase 1.7/Phase 5 are revisited.
 
 ## 9. Phase 6 — Calibration Smoke Test & Service Launch
 
@@ -377,14 +506,26 @@ Run each step individually and report its result before proceeding:
    chassis daemon start --chassis-home <path> --json
    ```
 
-4. **Verify health & Web UI URL:**
+   4. **Enable power limiting (only if Phase 1.7 said enable):** via the
+      daemon-API-first CLI (hot-reloads through the daemon; falls back to a
+      direct `settings.json` write when the daemon is unreachable), then
+      verify by daemon settings read-back:
+      ```sh
+      chassis power enable --chassis-home <path> --json
+      # Add --psu-cap <W> if Phase 1.7 confirmed a PSU cap.
+      curl -sS http://127.0.0.1:8420/api/v1/settings | grep -E 'power_enabled|power_psu_cap_w|power_profiles'
+      ```
+      Confirm `power_enabled: true` and the seeded Silent/Balanced/Max Perf
+      profiles in the read-back. If Phase 1.7 said defer, skip this step.
+
+   5. **Verify health & Web UI URL:**
    ```sh
    chassis daemon status --chassis-home <path> --json
    chassis router status --chassis-home <path> --json
    chassis gui --no-open --chassis-home <path> --json
    ```
 
-5. **Quick Connect verification (inference API):**
+   6. **Quick Connect verification (inference API):**
    Send a test chat completion to `http://127.0.0.1:8080/v1/chat/completions`
    using a Bearer key from `config/auth.yaml` (e.g. `CHASSIS_ROUTER_ADMIN_TOKEN`
    loaded in a subshell without echoing it, or a client key minted with
@@ -411,7 +552,32 @@ succeeds.
 
 ## 10. Phase 7 — Troubleshooting & Partial-Setup Resume
 
-Re-run the failed phase (all commands are idempotent) after fixing the cause:
+Re-run the failed phase (all commands are idempotent) after fixing the cause.
+Deferred checks resume by re-running their Phase 0.5 / Phase 1.x step, then
+re-probing and re-saving:
+
+- **Deferred Phase 0.5 tool (e.g. `uv`, `git`, `cmake`, `go`, `npm`, `bwrap`,
+  `nvcc`):** re-run Phase 0.5 for that single tool (announce → `command -v` +
+  `--version` → install/defer → re-verify), then re-run Phase 1.6 to
+  re-verify all tools from `runtime_readiness` and re-save with
+  `chassis hardware probe --save --chassis-home <path> --json`.
+- **Kernel P2P unlock deferred (Phase 1.2):** install the patched
+  open-gpu-kernel-modules (DKMS), reboot, then re-run Phase 1.2 and
+  `chassis hardware probe --save --chassis-home <path> --json`.
+- **ReBAR disabled (Phase 1.3):** enable Above 4G Decoding + ReBAR in
+  BIOS/UEFI, reboot, then re-run Phase 1.3 and
+  `chassis hardware probe --save --chassis-home <path> --json`.
+- **Persistence mode / memlock not OK (Phase 1.5):** enable
+  `nvidia-persistenced` / `nvidia-smi -pm 1` and raise `memlock` to ≥ 1 GiB
+  in `/etc/security/limits.conf`, then re-run Phase 1.5 and
+  `chassis hardware probe --save --chassis-home <path> --json`.
+- **cuBLAS 13 missing (Phase 1.6):** install the CUDA 13 `cuBLAS` runtime
+  libraries (`libcublas.so.13`), then re-run Phase 1.6 and
+  `chassis hardware probe --save --chassis-home <path> --json`.
+- **Power helper failing (Phases 1.7 / 5):** re-run Phase 5's guided
+  remediation (root-owned helper `0755`, sudoers snippet, re-verify with
+  `chassis power verify --chassis-home <path> --json`), then re-run Phase 1.7
+  and `chassis power enable --chassis-home <path> --json` once verify passes.
 
 - **`llama-swap` missing / PATH fallback blocked:** Chassis refuses to silently
   use a system `llama-swap` on `PATH`. Run
