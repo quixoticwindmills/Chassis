@@ -1,7 +1,8 @@
 import type { Dispatch, SetStateAction } from "react";
 import { Check } from "lucide-react";
 import type { ApiRole, RunConfig } from "../../types/chassis";
-import { findRoleByTag, resolveRoleColor } from "../../utils/format";
+import { resolveRoleColor } from "../../utils/format";
+import { TagPill } from "../TagPill";
 
 export interface IdentityAndRoutingSectionProps {
   draft: RunConfig;
@@ -64,34 +65,15 @@ export function IdentityAndRoutingSection({
       <div className="space-y-1.5">
         <span className="text-[var(--ch-muted)]">Tags</span>
         <div className="flex flex-wrap gap-1.5 items-center">
-          {tags.map((tag) => {
-            const role = findRoleByTag(apiRoles, tag);
-            const color = role ? resolveRoleColor(role.color) : null;
-            return (
-              <span
-                key={tag}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-mono border"
-                style={
-                  color
-                    ? {
-                        borderColor: `color-mix(in srgb, ${color} 45%, transparent)`,
-                        backgroundColor: `color-mix(in srgb, ${color} 8%, transparent)`,
-                        color,
-                      }
-                    : { borderColor: "var(--ch-border)", color: "var(--ch-muted)" }
-                }
-              >
-                {tag}
-                <button
-                  type="button"
-                  aria-label={`Remove tag ${tag}`}
-                  onClick={() => setDraft({ ...draft, tags: tags.filter((item) => item !== tag) })}
-                >
-                  ×
-                </button>
-              </span>
-            );
-          })}
+          {tags.map((tag) => (
+            <TagPill
+              key={tag}
+              tag={tag}
+              roles={apiRoles}
+              size="md"
+              onRemove={() => setDraft({ ...draft, tags: tags.filter((item) => item !== tag) })}
+            />
+          ))}
           <input
             type="text"
             value={tagInput}

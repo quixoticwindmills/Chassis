@@ -519,7 +519,7 @@ export function BenchmarksPage({
         cell: (info) => (info.getValue() != null ? `${fmtGiB(Number(info.getValue()))}G` : "—"),
       }),
       colHelper.accessor("toks_per_watt", {
-        header: "t/s/W",
+        header: "tok/s/W",
         cell: (info) => (info.getValue() != null ? Number(info.getValue()).toFixed(2) : "—"),
       }),
     ],
@@ -940,7 +940,7 @@ export function BenchmarksPage({
                       <td className="px-2.5 py-3 tnum whitespace-nowrap">
                         <div className="text-sm font-semibold font-mono mb-1">
                           {dec > 0 ? dec.toFixed(1) : "—"}{" "}
-                          <span className="text-xs font-normal text-[var(--ch-muted)]">t/s</span>
+                          <span className="text-xs font-normal text-[var(--ch-muted)]">tok/s</span>
                         </div>
                         <div
                           className="h-1.5 w-24 rounded-full overflow-hidden"
@@ -976,7 +976,7 @@ export function BenchmarksPage({
                           {r.peak_vram_mib ? `${fmtGiB(Number(r.peak_vram_mib))} GB` : "—"}
                         </div>
                         <div className="text-[var(--ch-muted)]">
-                          {r.toks_per_watt ? `${Number(r.toks_per_watt).toFixed(2)} t/s/W` : "—"}
+                          {r.toks_per_watt ? `${Number(r.toks_per_watt).toFixed(2)} tok/s/W` : "—"}
                         </div>
                       </td>
                       <td className="px-3 py-3 text-right whitespace-nowrap">
@@ -1077,13 +1077,13 @@ export function BenchmarksPage({
               <div className="ch-surface rounded-lg p-3">
                 <div className="font-sans text-[var(--ch-muted)]">Decode</div>
                 <div className="text-sm font-semibold mt-0.5">
-                  {detailRow.decode_tps ? `${Number(detailRow.decode_tps).toFixed(1)} t/s` : "—"}
+                  {detailRow.decode_tps ? `${Number(detailRow.decode_tps).toFixed(1)} tok/s` : "—"}
                 </div>
               </div>
               <div className="ch-surface rounded-lg p-3">
                 <div className="font-sans text-[var(--ch-muted)]">Prefill</div>
                 <div className="text-sm font-semibold mt-0.5">
-                  {detailRow.prefill_tps ? `${Math.round(Number(detailRow.prefill_tps))} t/s` : "—"}
+                  {detailRow.prefill_tps ? `${Math.round(Number(detailRow.prefill_tps))} tok/s` : "—"}
                 </div>
               </div>
               <div className="ch-surface rounded-lg p-3">
@@ -1095,7 +1095,7 @@ export function BenchmarksPage({
               <div className="ch-surface rounded-lg p-3">
                 <div className="font-sans text-[var(--ch-muted)]">Efficiency</div>
                 <div className="text-sm font-semibold mt-0.5">
-                  {detailRow.toks_per_watt ? `${Number(detailRow.toks_per_watt).toFixed(2)} t/s/W` : "—"}
+                  {detailRow.toks_per_watt ? `${Number(detailRow.toks_per_watt).toFixed(2)} tok/s/W` : "—"}
                 </div>
               </div>
             </div>

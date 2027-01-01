@@ -114,6 +114,13 @@ def _try_daemon_request(
             health_data = health.json()
             if not isinstance(health_data, dict) or "router_connected" not in health_data:
                 return False, 0, None
+            reported_home = health_data.get("chassis_home")
+            if (
+                isinstance(reported_home, str)
+                and reported_home.strip()
+                and Path(reported_home).expanduser().resolve() != ws.root.resolve()
+            ):
+                return False, 0, None
             resp = client.request(
                 method,
                 f"{base}{path}",

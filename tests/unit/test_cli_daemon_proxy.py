@@ -143,6 +143,23 @@ def test_bad_health_payload_returns_not_reached(tmp_path: Path, monkeypatch: pyt
     assert _try_daemon_request(ws, "POST", "/api/v1/updates/x/promote") == (False, 0, None)
 
 
+def test_foreign_workspace_health_payload_returns_not_reached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = _workspace(tmp_path / "ws-a")
+    foreign = tmp_path / "ws-b"
+    foreign.mkdir()
+    fake = _FakeClient(health_payload={"router_connected": True, "chassis_home": str(foreign.resolve())})
+    monkeypatch.setattr(httpx, "Client", lambda **kw: fake)
+
+    assert _try_daemon_request(ws, "POST", "/api/v1/benchmarks/runs", json_body={"config_id": "cfg1"}) == (
+        False,
+        0,
+        None,
+    )
+    assert len(fake.requests) == 1  # never sends the mutating request to the foreign daemon
+
+
 @pytest.mark.parametrize(
     "argv",
     [

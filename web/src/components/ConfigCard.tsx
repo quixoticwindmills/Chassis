@@ -17,7 +17,8 @@ import type {
   ModelFamily,
   RunConfig,
 } from "../types/chassis";
-import { findRoleByTag, fmtBytesGiB, fmtCtx, resolveRoleColor } from "../utils/format";
+import { fmtBytesGiB, fmtCtx, resolveRoleColor } from "../utils/format";
+import { TagPill } from "./TagPill";
 
 interface ConfigCardProps {
   config: RunConfig;
@@ -286,35 +287,16 @@ export function ConfigCard({
             className="h-6 flex items-center gap-1.5 overflow-hidden flex-nowrap"
             onClick={(e) => e.stopPropagation()}
           >
-            {visibleTags.map((tag) => {
-              const matchedRole = findRoleByTag(roleLookup, tag);
-              const matchedCol = matchedRole ? resolveRoleColor(matchedRole.color) : null;
-              return (
-                <button
-                  key={tag}
-                  type="button"
-                  onClick={() => onSelectTag?.(tag)}
-                  className={`px-1.5 py-0.5 rounded-[4px] text-[11px] font-mono border transition whitespace-nowrap shrink-0 ${
-                    onSelectTag ? "cursor-pointer hover:brightness-110" : "cursor-default"
-                  }`}
-                  style={
-                    matchedCol
-                      ? {
-                          borderColor: `color-mix(in srgb, ${matchedCol} 45%, transparent)`,
-                          backgroundColor: `color-mix(in srgb, ${matchedCol} 8%, transparent)`,
-                          color: matchedCol,
-                        }
-                      : {
-                          borderColor: "var(--ch-border)",
-                          color: "var(--ch-muted)",
-                        }
-                  }
-                  title={onSelectTag ? `Filter Configs tagged ${tag}` : `Tag: ${tag}`}
-                >
-                  {tag}
-                </button>
-              );
-            })}
+            {visibleTags.map((tag) => (
+              <TagPill
+                key={tag}
+                tag={tag}
+                roles={roleLookup}
+                size="sm"
+                onClick={onSelectTag ? () => onSelectTag(tag) : undefined}
+                title={onSelectTag ? `Filter Configs tagged ${tag}` : `Tag: ${tag}`}
+              />
+            ))}
             {hasWarning && (
               <span
                 className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[4px] text-[11px] font-medium ch-pill-warn whitespace-nowrap shrink-0"
@@ -340,7 +322,7 @@ export function ConfigCard({
               {measuredDecodeTps != null ? (
                 <>
                   {measuredDecodeTps.toFixed(0)}{" "}
-                  <span className="font-normal text-[var(--ch-muted)]">t/s</span>
+                  <span className="font-normal text-[var(--ch-muted)]">tok/s</span>
                 </>
               ) : (
                 <span className="text-[var(--ch-muted)] font-normal">Unbench</span>

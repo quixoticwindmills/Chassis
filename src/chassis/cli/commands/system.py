@@ -28,7 +28,6 @@ from chassis.cli.wizard.app import (
 )
 from chassis.cli.wizard.state import (
     WizardConfig,
-    build_default_power_profiles,
     load_wizard_config_yaml,
 )
 from chassis.core.config_store import ConfigStore
@@ -37,7 +36,7 @@ from chassis.core.network import connect_host_for_bind, format_http_url
 from chassis.core.secrets import SecretsStore
 from chassis.core.workspace import Workspace, check_git_confinement_warnings
 from chassis.db.engine import Database
-from chassis.hardware.power import render_sudoers_snippet
+from chassis.hardware.power import build_default_power_profiles, render_sudoers_snippet
 
 daemon_app = typer.Typer(help="Supervise the Chassis control-plane daemon.", invoke_without_command=True)
 hardware_app = typer.Typer(help="Probe host hardware.", no_args_is_help=True)

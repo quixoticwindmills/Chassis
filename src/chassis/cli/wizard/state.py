@@ -144,29 +144,7 @@ def quick_scan_model_roots(
     return found
 
 
-def build_default_power_profiles(hw: HardwareProfile) -> list[PowerProfile]:
-    """Seed Silent (~65%), Balanced (~80%), and Max Perf (100%) profiles clamped to NVML bounds."""
-    silent: dict[str, int] = {}
-    balanced: dict[str, int] = {}
-    max_perf: dict[str, int] = {}
-
-    for gpu in hw.gpus:
-        default_w = gpu.power_default_w or gpu.power_max_w or 300.0
-        min_w = gpu.power_min_w or max(100.0, default_w * 0.5)
-        max_w = gpu.power_max_w or default_w
-
-        def _clamp(val: float, lo: float = min_w, hi: float = max_w) -> int:
-            return int(round(max(lo, min(hi, val))))
-
-        silent[gpu.pci_bus_id] = _clamp(default_w * 0.65)
-        balanced[gpu.pci_bus_id] = _clamp(default_w * 0.80)
-        max_perf[gpu.pci_bus_id] = _clamp(default_w)
-
-    return [
-        PowerProfile(id="silent", label="Silent", limits_w=silent),
-        PowerProfile(id="balanced", label="Balanced", limits_w=balanced),
-        PowerProfile(id="max_perf", label="Max Perf", limits_w=max_perf),
-    ]
+from chassis.hardware.power import build_default_power_profiles  # noqa: E402, F401  # re-exported for callers
 
 
 class WizardConfig(BaseModel):

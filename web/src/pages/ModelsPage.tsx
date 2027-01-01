@@ -820,7 +820,7 @@ export function ModelsPage({
                       config{cfgCount === 1 ? "" : "s"}
                     </div>
                     <div className="text-[var(--ch-muted)]">
-                      {bestTps != null ? `Best ${bestTps.toFixed(1)} t/s` : "Not benchmarked"}
+                      {bestTps != null ? `Best ${bestTps.toFixed(1)} tok/s` : "Not benchmarked"}
                     </div>
                   </div>
                   <ChevronRight className="w-4 h-4 text-[var(--ch-muted)]" />

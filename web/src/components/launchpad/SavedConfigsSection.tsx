@@ -1,7 +1,8 @@
 import type { RefObject } from "react";
 import { ArrowDownWideNarrow, ArrowUpNarrowWide, RotateCcw, Search, Star } from "lucide-react";
 import type { ApiRole, RunConfig } from "../../types/chassis";
-import { findRoleByTag, resolveRoleColor } from "../../utils/format";
+import { findRoleByTag } from "../../utils/format";
+import { TagPill } from "../TagPill";
 import type { GpuFilter, SortDir, SortKey, StatusFilter } from "./types";
 
 export interface SavedConfigsSectionProps {
@@ -239,56 +240,34 @@ export function SavedConfigsSection({
       })}
       {roleTags.map((id) => {
         const matched = findRoleByTag(apiRoles, id);
-        const matchedCol = matched ? resolveRoleColor(matched.color) : null;
         const active = tagFilter.toLowerCase() === id.toLowerCase();
         return (
-          <button
+          <TagPill
             key={id}
-            type="button"
+            tag={id}
+            roles={apiRoles}
+            size="md"
+            active={active}
+            mutedWhenInactive
             onClick={() => onTagFilterChange(active ? "all" : id)}
-            className="inline-flex items-center px-2.5 py-1 rounded-[4px] text-xs font-medium font-mono border transition cursor-pointer"
-            style={
-              active && matchedCol
-                ? {
-                    borderColor: `color-mix(in srgb, ${matchedCol} 65%, transparent)`,
-                    backgroundColor: `color-mix(in srgb, ${matchedCol} 16%, var(--ch-card))`,
-                    color: matchedCol,
-                  }
-                : matchedCol
-                  ? {
-                      borderColor: `color-mix(in srgb, ${matchedCol} 34%, transparent)`,
-                      color: "var(--ch-muted)",
-                    }
-                  : undefined
-            }
             title={matched ? `Filter Configs tagged ${id} (${matched.label} role)` : undefined}
-          >
-            {id}
-          </button>
+            className="px-2.5 py-1 font-medium"
+          />
         );
       })}
       {customTags.map((id) => {
         const active = tagFilter.toLowerCase() === id.toLowerCase();
         return (
-          <button
+          <TagPill
             key={id}
-            type="button"
+            tag={id}
+            roles={apiRoles}
+            size="md"
+            active={active}
+            mutedWhenInactive
             onClick={() => onTagFilterChange(active ? "all" : id)}
-            className={`inline-flex items-center px-2.5 py-1 rounded-[4px] text-xs font-medium font-mono border transition cursor-pointer ${
-              active
-                ? "ch-card text-[var(--ch-fg)]"
-                : "border ch-divider text-[var(--ch-muted)] hover:text-[var(--ch-fg)]"
-            }`}
-            style={
-              active
-                ? {
-                    borderColor: "color-mix(in srgb, var(--ch-accent) 55%, var(--ch-border))",
-                  }
-                : undefined
-            }
-          >
-            {id}
-          </button>
+            className="px-2.5 py-1 font-medium"
+          />
         );
       })}
   </div>

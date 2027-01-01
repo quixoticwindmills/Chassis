@@ -320,7 +320,7 @@ export function computeEngineRelativePerf(
       const peakAny = Math.max(...myAnyRuns.map((r) => Number(r.decode_tps ?? 0)));
       return {
         badge: `${myAnyRuns.length} run${myAnyRuns.length === 1 ? "" : "s"}`,
-        headline: `Peak ${peakAny.toFixed(1)} t/s (${myAnyRuns.length} run${myAnyRuns.length === 1 ? "" : "s"})`,
+        headline: `Peak ${peakAny.toFixed(1)} tok/s (${myAnyRuns.length} run${myAnyRuns.length === 1 ? "" : "s"})`,
         secondary: "Sanity check did not pass on recorded runs",
         peakTps: peakAny,
       };

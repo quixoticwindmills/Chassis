@@ -351,6 +351,14 @@ class DaemonState:
             self.registry.reload(allow_python_hooks=new_settings.allow_engine_python_hooks)
             self.artifact_registry.refresh_detectors(self.registry)
 
+    def invalidate_configs_cache(self) -> None:
+        if hasattr(self.telemetry, "invalidate_configs_cache"):
+            self.telemetry.invalidate_configs_cache()
+
+    async def apply_router_best_effort(self) -> None:
+        with contextlib.suppress(Exception):
+            await self.apply_router_config(force=False)
+
     def _running_config_ids(self) -> set[str]:
         return {
             config_id
@@ -627,6 +635,7 @@ def create_app(
             "status": "ok",
             "version": __version__,
             "router_connected": state.router_client.state.connected,
+            "chassis_home": str(state.workspace.root.resolve()),
         }
 
     app.include_router(hardware_routes.router)

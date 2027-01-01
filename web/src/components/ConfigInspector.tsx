@@ -17,12 +17,12 @@ import type {
 import {
   dedupeTags,
   estimateClientMemory,
-  findRoleByTag,
-  fmtGiB,
+  fmtBytesGiB,
   kvOptionsForEngine,
   resolveRoleColor,
 } from "../utils/format";
 import { MemoryBar } from "./MemoryBar";
+import { TagPill } from "./TagPill";
 import { CompanionFilesSection } from "./inspector/CompanionFilesSection";
 import { EngineAndComputeSection, parseContextInput } from "./inspector/EngineAndComputeSection";
 import { IdentityAndRoutingSection } from "./inspector/IdentityAndRoutingSection";
@@ -346,27 +346,9 @@ export function ConfigInspector({
               <h2 className="text-base font-semibold truncate">
                 {draft.display_name || draft.config_id}
               </h2>
-              {(draft.tags ?? []).map((tag) => {
-                const matched = findRoleByTag(apiRoles, tag);
-                const color = matched ? resolveRoleColor(matched.color) : null;
-                return (
-                  <span
-                    key={tag}
-                    className="px-1.5 py-0.5 rounded-[4px] text-[11px] font-mono border"
-                    style={
-                      color
-                        ? {
-                            borderColor: `color-mix(in srgb, ${color} 45%, transparent)`,
-                            backgroundColor: `color-mix(in srgb, ${color} 7%, transparent)`,
-                            color,
-                          }
-                        : { borderColor: "var(--ch-border)", color: "var(--ch-muted)" }
-                    }
-                  >
-                    {tag}
-                  </span>
-                );
-              })}
+              {(draft.tags ?? []).map((tag) => (
+                <TagPill key={tag} tag={tag} roles={apiRoles} size="sm" />
+              ))}
             </div>
             {pinnedRoles.length > 0 && (
               <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
@@ -397,7 +379,7 @@ export function ConfigInspector({
               {artifact && (
                 <span>
                   · {artifact.quant ?? artifact.quant_scheme ?? artifact.format.toUpperCase()} (
-                  {fmtGiB(artifact.size_bytes / (1024 * 1024))} GB)
+                  {fmtBytesGiB(artifact.size_bytes)} GB)
                 </span>
               )}
               {family && (

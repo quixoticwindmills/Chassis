@@ -12,12 +12,42 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from chassis.core.models import HardwareProfile, SettingsConfig, normalize_pci_bus_id
+from chassis.core.models import (
+    HardwareProfile,
+    PowerProfile,
+    SettingsConfig,
+    normalize_pci_bus_id,
+)
 from chassis.core.recovery import RecoveryJournalManager
 
 _PCI_RE = re.compile(r"^(?:[0-9a-f]{4,8}:)?[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$")
 DEFAULT_LINUX_HELPER_PATH = Path("/usr/local/libexec/chassis/priv-helper-v1")
 LEGACY_LINUX_HELPER_PATH = Path("/usr/local/libexec/chassis-priv-helper")
+
+
+def build_default_power_profiles(hw: HardwareProfile) -> list[PowerProfile]:
+    """Seed Silent (~65%), Balanced (~80%), and Max Perf (100%) profiles clamped to NVML bounds."""
+    silent: dict[str, int] = {}
+    balanced: dict[str, int] = {}
+    max_perf: dict[str, int] = {}
+
+    for gpu in hw.gpus:
+        default_w = gpu.power_default_w or gpu.power_max_w or 300.0
+        min_w = gpu.power_min_w or max(100.0, default_w * 0.5)
+        max_w = gpu.power_max_w or default_w
+
+        def _clamp(val: float, lo: float = min_w, hi: float = max_w) -> int:
+            return int(round(max(lo, min(hi, val))))
+
+        silent[gpu.pci_bus_id] = _clamp(default_w * 0.65)
+        balanced[gpu.pci_bus_id] = _clamp(default_w * 0.80)
+        max_perf[gpu.pci_bus_id] = _clamp(default_w)
+
+    return [
+        PowerProfile(id="silent", label="Silent", limits_w=silent),
+        PowerProfile(id="balanced", label="Balanced", limits_w=balanced),
+        PowerProfile(id="max_perf", label="Max Perf", limits_w=max_perf),
+    ]
 
 
 def resolve_default_helper_path() -> Path:

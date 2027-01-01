@@ -316,10 +316,10 @@ export function VariantDetailView({
                         {String(b.gpu ?? "—")} · {fmtCtx(Number(b.n_ctx ?? 0))}
                       </td>
                       <td className="px-3 py-2.5 text-right font-semibold">
-                        {b.decode_tps ? `${Number(b.decode_tps).toFixed(1)} t/s` : "—"}
+                        {b.decode_tps ? `${Number(b.decode_tps).toFixed(1)} tok/s` : "—"}
                       </td>
                       <td className="px-3 py-2.5 text-right">
-                        {b.prefill_tps ? `${Math.round(Number(b.prefill_tps))} t/s` : "—"}
+                        {b.prefill_tps ? `${Math.round(Number(b.prefill_tps))} tok/s` : "—"}
                       </td>
                       <td className="px-4 py-2.5 text-right">
                         {b.peak_vram_mib ? `${fmtGiB(Number(b.peak_vram_mib))} GB` : "—"}

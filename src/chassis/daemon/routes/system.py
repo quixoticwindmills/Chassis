@@ -575,10 +575,8 @@ async def update_family_tags(
         raise HTTPException(status_code=404, detail=f"Model family {family_id!r} not found") from exc
 
     if updated_config_ids:
-        if hasattr(state.telemetry, "invalidate_configs_cache"):
-            state.telemetry.invalidate_configs_cache()
-        with contextlib.suppress(Exception):
-            await state.apply_router_config(force=False)
+        state.invalidate_configs_cache()
+        await state.apply_router_best_effort()
 
     return {
         "families": resolve_families_with_artifacts(saved, artifacts),

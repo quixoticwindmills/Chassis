@@ -1,6 +1,7 @@
 import { Plus, Search, Star, X } from "lucide-react";
 import type { ApiRole, ModelArtifact, RunConfig } from "../../types/chassis";
-import { findRoleByTag, fmtCtx, resolveRoleColor } from "../../utils/format";
+import { fmtCtx, resolveRoleColor } from "../../utils/format";
+import { TagPill } from "../TagPill";
 
 export interface ConfigPickerModalProps {
   picker: { role: ApiRole; mode: "pin" | "bench" };
@@ -137,30 +138,9 @@ export function ConfigPickerModal({
                     <span>
                       · {gpuCount} GPU{gpuCount > 1 ? "s" : ""}
                     </span>
-                    {(c.tags ?? []).map((t) => {
-                      const matched = findRoleByTag(apiRoles, t);
-                      const matchedCol = matched ? resolveRoleColor(matched.color) : null;
-                      return (
-                        <span
-                          key={t}
-                          className="px-1.5 py-0.2 rounded-[4px] font-mono text-[10px] border"
-                          style={
-                            matchedCol
-                              ? {
-                                  borderColor: `color-mix(in srgb, ${matchedCol} 45%, transparent)`,
-                                  backgroundColor: `color-mix(in srgb, ${matchedCol} 8%, transparent)`,
-                                  color: matchedCol,
-                                }
-                              : {
-                                  borderColor: "var(--ch-border)",
-                                  color: "var(--ch-muted)",
-                                }
-                          }
-                        >
-                          {t}
-                        </span>
-                      );
-                    })}
+                    {(c.tags ?? []).map((t) => (
+                      <TagPill key={t} tag={t} roles={apiRoles} size="xs" />
+                    ))}
                   </div>
                 </div>
                 <button

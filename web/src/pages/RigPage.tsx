@@ -340,7 +340,7 @@ function SegmentedMemoryBar({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="text-sm font-semibold">{title}</div>
         <div className="text-xs font-mono text-[var(--ch-muted)] tnum">
-          {(safeTotal / 1024).toFixed(1)} GiB total · {(freeMb / 1024).toFixed(2)} GiB free ·{" "}
+          {(safeTotal / 1024).toFixed(1)} GB total · {(freeMb / 1024).toFixed(2)} GB free ·{" "}
           {subtitle}
         </div>
       </div>
@@ -354,7 +354,7 @@ function SegmentedMemoryBar({
             return (
               <div
                 key={s.label}
-                title={`${s.label}: ${(s.mb / 1024).toFixed(2)} GiB (${Math.round(s.mb)} MiB)`}
+                title={`${s.label}: ${(s.mb / 1024).toFixed(2)} GB (${Math.round(s.mb)} MiB)`}
                 style={{
                   width: `${pct}%`,
                   background: s.hatched
@@ -370,7 +370,7 @@ function SegmentedMemoryBar({
         {freeMb > 0 && (
           <div
             style={{ width: `${(freeMb / safeTotal) * 100}%` }}
-            title={`Free: ${(freeMb / 1024).toFixed(2)} GiB`}
+            title={`Free: ${(freeMb / 1024).toFixed(2)} GB`}
             className="h-full flex items-center justify-center text-[10px] font-mono text-[var(--ch-muted)]"
           >
             {(freeMb / safeTotal) * 100 > 10 ? "Free" : ""}
@@ -524,7 +524,7 @@ export function RigPage({
         hardwareChecks.push({
           label: `ReBAR · ${g.pool} (${g.pci_bus_id})`,
           status: g.rebar_enabled === true ? "ok" : g.rebar_enabled === false ? "failing" : "unknown",
-          detail: `BAR1 ${(g.bar1_total_mib / 1024).toFixed(0)} GiB`,
+          detail: `BAR1 ${(g.bar1_total_mib / 1024).toFixed(0)} GB`,
         });
       }
     }
@@ -826,7 +826,7 @@ export function RigPage({
                     values={seriesFor(g.gpu_uuid, (x) => (x.vram_used_mib ?? 0) / 1024)}
                     maxVal={Math.ceil(totalVramGib)}
                     color="#38bdf8"
-                    unit="GiB"
+                    unit="GB"
                     decimals={1}
                     refLine={usableVramGib}
                     refLabel={`usable ${usableVramGib.toFixed(0)}G`}

@@ -13,12 +13,11 @@ import type {
 import {
   compatibleEnginesForFormat,
   dedupeTags,
-  findRoleByTag,
   fmtBytesGiB,
   hfFileUrl,
   hfRepoUrl,
-  resolveRoleColor,
 } from "../../utils/format";
+import { TagPill } from "../TagPill";
 
 export interface FamilyDetailViewProps {
   family: ModelFamily;
@@ -319,34 +318,15 @@ export function FamilyDetailView({
             </p>
           </div>
           <div className="flex flex-wrap gap-1.5 items-center">
-            {currentTags.map((tag) => {
-              const role = findRoleByTag(apiRoles, tag);
-              const color = role ? resolveRoleColor(role.color) : null;
-              return (
-                <span
-                  key={tag}
-                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-xs font-mono border"
-                  style={
-                    color
-                      ? {
-                          borderColor: `color-mix(in srgb, ${color} 45%, transparent)`,
-                          backgroundColor: `color-mix(in srgb, ${color} 8%, transparent)`,
-                          color,
-                        }
-                      : { borderColor: "var(--ch-border)", color: "var(--ch-muted)" }
-                  }
-                >
-                  {tag}
-                  <button
-                    type="button"
-                    aria-label={`Remove tag ${tag}`}
-                    onClick={() => setTagToRemove(tag)}
-                  >
-                    ×
-                  </button>
-                </span>
-              );
-            })}
+            {currentTags.map((tag) => (
+              <TagPill
+                key={tag}
+                tag={tag}
+                roles={apiRoles}
+                size="md"
+                onRemove={() => setTagToRemove(tag)}
+              />
+            ))}
             <input
               type="text"
               value={familyTagInput}
@@ -437,7 +417,7 @@ export function FamilyDetailView({
                         {best ? (
                           <div>
                             <div className="font-semibold">
-                              {Number(best.decode_tps).toFixed(1)} t/s
+                              {Number(best.decode_tps).toFixed(1)} tok/s
                             </div>
                             <div className="text-[var(--ch-muted)]">{String(best.engine ?? "")}</div>
                           </div>

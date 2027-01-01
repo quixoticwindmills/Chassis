@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
-from typing import Any
-
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from chassis.core.config_store import ConfigStore, ensure_role_tag_on_config
@@ -12,16 +9,6 @@ from chassis.core.models import ApiRole, RolesConfig
 from chassis.daemon.security import require_scope_dep
 
 router = APIRouter(prefix="/api/v1", tags=["roles"])
-
-
-def _invalidate_configs_cache(state: Any) -> None:
-    if hasattr(state.telemetry, "invalidate_configs_cache"):
-        state.telemetry.invalidate_configs_cache()
-
-
-async def _apply_router_best_effort(state: Any) -> None:
-    with contextlib.suppress(Exception):
-        await state.apply_router_config(force=False)
 
 
 def _validate_roles_against_configs(roles: RolesConfig, store: ConfigStore) -> None:
@@ -61,8 +48,8 @@ async def update_roles(roles: RolesConfig, request: Request) -> dict:
         if ensure_role_tag_on_config(state.config_store, role.id, role.config_id):
             tagged = True
     if tagged:
-        _invalidate_configs_cache(state)
-    await _apply_router_best_effort(state)
+        state.invalidate_configs_cache()
+    await state.apply_router_best_effort()
     await state.audit_repo.record(
         category="router",
         actor=request.scope.get("chassis_auth_actor", "user"),
@@ -82,8 +69,8 @@ async def create_role(role: ApiRole, request: Request) -> dict:
     _validate_roles_against_configs(roles, state.config_store)
     state.config_store.save_roles(roles)
     if ensure_role_tag_on_config(state.config_store, role.id, role.config_id):
-        _invalidate_configs_cache(state)
-    await _apply_router_best_effort(state)
+        state.invalidate_configs_cache()
+    await state.apply_router_best_effort()
     await state.audit_repo.record(
         category="router",
         actor=request.scope.get("chassis_auth_actor", "user"),
@@ -103,8 +90,8 @@ async def update_role(role_id: str, role: ApiRole, request: Request) -> dict:
     _validate_roles_against_configs(roles, state.config_store)
     state.config_store.save_roles(roles)
     if ensure_role_tag_on_config(state.config_store, role.id, role.config_id):
-        _invalidate_configs_cache(state)
-    await _apply_router_best_effort(state)
+        state.invalidate_configs_cache()
+    await state.apply_router_best_effort()
     await state.audit_repo.record(
         category="router",
         actor=request.scope.get("chassis_auth_actor", "user"),
@@ -121,7 +108,7 @@ async def delete_role(role_id: str, request: Request) -> dict:
     if not roles.remove(role_id):
         raise HTTPException(status_code=404, detail=f"Role {role_id!r} not found")
     state.config_store.save_roles(roles)
-    await _apply_router_best_effort(state)
+    await state.apply_router_best_effort()
     await state.audit_repo.record(
         category="router",
         actor=request.scope.get("chassis_auth_actor", "user"),

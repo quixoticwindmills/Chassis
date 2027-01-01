@@ -253,19 +253,19 @@ export function Header({
                     <div className="flex justify-between">
                       <span className="font-sans text-[var(--ch-muted)]">Used</span>
                       <span>
-                        {fmtGiB(ramUsed)} / {fmtGiB(ramTotal)} GiB
+                        {fmtGiB(ramUsed)} / {fmtGiB(ramTotal)} GB
                       </span>
                     </div>
                     <div className="flex justify-between">
                       <span className="font-sans text-[var(--ch-muted)]">Available</span>
-                      <span>{fmtGiB(ramAvail)} GiB</span>
+                      <span>{fmtGiB(ramAvail)} GB</span>
                     </div>
                     {(swapTotal > 0 || swapUsed > 0) && (
                       <div className="flex justify-between">
                         <span className="font-sans text-[var(--ch-muted)]">Swap</span>
                         <span>
                           {fmtGiB(swapUsed)}
-                          {swapTotal > 0 ? ` / ${fmtGiB(swapTotal)}` : ""} GiB
+                          {swapTotal > 0 ? ` / ${fmtGiB(swapTotal)}` : ""} GB
                         </span>
                       </div>
                     )}
@@ -371,7 +371,7 @@ export function Header({
                           <div className="flex justify-between gap-2">
                             <span className="font-sans text-[var(--ch-muted)]">VRAM</span>
                             <span>
-                              {fmtGiB(usedMib)} / {fmtGiB(totalMib)} GiB ({Math.round(vramPct)}%)
+                              {fmtGiB(usedMib)} / {fmtGiB(totalMib)} GB ({Math.round(vramPct)}%)
                             </span>
                           </div>
                           <div className="flex justify-between gap-2">

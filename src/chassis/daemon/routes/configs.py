@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 from typing import Any
 
 import yaml
@@ -13,16 +12,6 @@ from chassis.core.models import RunConfig
 from chassis.daemon.security import require_scope_dep
 
 router = APIRouter(prefix="/api/v1/configs", tags=["configs"])
-
-
-def _invalidate_configs_cache(state: Any) -> None:
-    if hasattr(state.telemetry, "invalidate_configs_cache"):
-        state.telemetry.invalidate_configs_cache()
-
-
-async def _apply_router_best_effort(state: Any) -> None:
-    with contextlib.suppress(Exception):
-        await state.apply_router_config(force=False)
 
 
 def _role_ids(state: Any) -> set[str]:
@@ -86,8 +75,8 @@ async def create_config(config: RunConfig, request: Request) -> dict:
         if default_tags:
             config = config.model_copy(update={"tags": default_tags})
     state.config_store.save_config(config)
-    _invalidate_configs_cache(state)
-    await _apply_router_best_effort(state)
+    state.invalidate_configs_cache()
+    await state.apply_router_best_effort()
     await state.audit_repo.record(
         category="router",
         actor=request.scope.get("chassis_auth_actor", "user"),
@@ -108,8 +97,8 @@ async def upsert_config(config_id: str, config: RunConfig, request: Request) -> 
         if roles.unpin_config(config_id):
             state.config_store.save_roles(roles)
     state.config_store.save_config(config)
-    _invalidate_configs_cache(state)
-    await _apply_router_best_effort(state)
+    state.invalidate_configs_cache()
+    await state.apply_router_best_effort()
     await state.audit_repo.record(
         category="router",
         actor=request.scope.get("chassis_auth_actor", "user"),
@@ -132,8 +121,8 @@ async def delete_config(config_id: str, request: Request) -> dict:
     unpinned = roles.unpin_config(config_id)
     if unpinned:
         state.config_store.save_roles(roles)
-    _invalidate_configs_cache(state)
-    await _apply_router_best_effort(state)
+    state.invalidate_configs_cache()
+    await state.apply_router_best_effort()
     await state.audit_repo.record(
         category="router",
         actor=request.scope.get("chassis_auth_actor", "user"),
@@ -174,7 +163,7 @@ async def recalibrate_config(config_id: str, request: Request) -> dict[str, Any]
     config.status = "uncalibrated"
     config.drift_reasons = []
     state.config_store.save_config(config)
-    _invalidate_configs_cache(state)
+    state.invalidate_configs_cache()
 
     from chassis.daemon.routes.bench import schedule_benchmark_run
 

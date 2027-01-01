@@ -11,8 +11,8 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import Screen
 from textual.widgets import Button, Checkbox, Footer, Header, Input, Static
 
-from chassis.cli.wizard.state import build_default_power_profiles
 from chassis.core.models import PowerProfile
+from chassis.hardware.power import build_default_power_profiles
 
 
 def _slug(name: str, fallback: str) -> str:
