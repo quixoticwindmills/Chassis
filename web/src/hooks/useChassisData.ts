@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
-import type { RouterStreamState } from "../api/useTelemetryStream";
+import { setRouterPendingStaged, type RouterStreamState } from "../api/useTelemetryStream";
 import type {
   AuditEvent,
   EngineSummary,
@@ -169,8 +169,17 @@ export function useChassisData(stream: RouterStreamState): ChassisData {
 
   const refreshRouterStatus = useCallback(async () => {
     const rs = await api.getRouterStatus().catch(() => null);
-    if (rs) setRouterStatus(rs);
+    if (rs) {
+      setRouterPendingStaged(rs.pending_staged);
+      setRouterStatus(rs);
+    }
   }, []);
+
+  useEffect(() => {
+    if (stream.pendingStaged === false && routerStatus?.pending_staged) {
+      setRouterStatus({ ...routerStatus, pending_staged: false });
+    }
+  }, [stream.pendingStaged, routerStatus]);
 
   // WS reconciliation: overlay stream live state / pending_staged onto the
   // polled routerStatus, and mark in-flight launches as "loading".
@@ -188,7 +197,7 @@ export function useChassisData(stream: RouterStreamState): ChassisData {
         live: baseLive
           ? { ...baseLive, model_states: mergedModelStates }
           : routerStatus.live,
-        pending_staged: stream.pendingStaged ?? routerStatus.pending_staged,
+        pending_staged: Boolean(routerStatus.pending_staged || stream.pendingStaged),
       }
     : null;
 

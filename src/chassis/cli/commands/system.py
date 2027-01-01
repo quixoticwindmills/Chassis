@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import sys
 from dataclasses import asdict
@@ -587,6 +586,9 @@ def secrets_mint_router_key(
     ws = Workspace(chassis_home)
     ws.ensure_layout()
     reached, sc, payload = _cli_main._try_daemon_request(ws, "POST", "/api/v1/network/router-keys", json_body={})
+    if reached and not (200 <= sc < 300):
+        _emit({"minted": False, "error": f"Daemon error ({sc}): {payload.get('detail', payload) if isinstance(payload, dict) else payload}"}, as_json, f"Daemon error ({sc})")
+        raise typer.Exit(code=1)
     if reached and 200 <= sc < 300 and isinstance(payload, dict):
         raw = payload.get("key") or ""
         hashed = payload.get("hash_prefix", "")
@@ -687,6 +689,7 @@ def security_configure(
         b = bind.lower()
         if b in {"localhost", "127.0.0.1", "::1"}:
             s.daemon_host = "127.0.0.1"
+            s.router_host = "127.0.0.1"
             s.lan_enabled = False
             s.tailscale_enabled = False
         elif b in {"lan", "0.0.0.0", "non-localhost", "non_localhost"}:
@@ -696,6 +699,7 @@ def security_configure(
             s.tailscale_enabled = False
         elif b in {"tailscale", "tailscale-serve"}:
             s.daemon_host = "127.0.0.1"
+            s.router_host = "127.0.0.1"
             s.lan_enabled = False
             s.tailscale_enabled = True
         else:
@@ -711,14 +715,17 @@ def security_configure(
     if require_remote_auth is not None:
         s.require_remote_auth = require_remote_auth
     import chassis.cli.main as _cli_main
-    store.save_settings(s)
-    with contextlib.suppress(Exception):
-        _cli_main._try_daemon_request(ws, "PUT", "/api/v1/settings", json_body=s.model_dump(mode="json"))
     secrets = SecretsStore(ws)
     if rotate_admin_token:
         secrets.rotate_admin_token()
     else:
         secrets.ensure_admin_token()
+    reached, sc, payload = _cli_main._try_daemon_request(ws, "PUT", "/api/v1/settings", json_body=s.model_dump(mode="json"))
+    if reached and not (200 <= sc < 300):
+        _emit({"error": f"Daemon error ({sc}): {payload.get('detail', payload) if isinstance(payload, dict) else payload}"}, as_json, f"Daemon error ({sc})")
+        raise typer.Exit(code=1)
+    if not reached:
+        store.save_settings(s)
     payload: dict[str, Any] = {
         "sandbox": s.sandbox_default,
         "bind": b,

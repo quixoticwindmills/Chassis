@@ -291,34 +291,29 @@ export function BenchmarksPage({
     () => Array.from(new Set(combined.map((r) => String(r.engine ?? "")).filter(Boolean))).sort(),
     [combined],
   );
+  const allVariants = useMemo(() => families.flatMap((f) => f.variants), [families]);
   const variantLookup = useMemo(() => {
-    const byKey = new Map<
-      string,
-      { variant: ModelArtifact; family_id: string; sha: string }
-    >();
     const entries: { variant: ModelArtifact; family_id: string; sha: string }[] = [];
     for (const fam of families) {
       for (const variant of fam.variants) {
-        const sha = stripShaPrefix(String(variant.sha256 ?? "").trim());
-        const entry = { variant, family_id: fam.family_id, sha };
-        entries.push(entry);
-        if (sha && !byKey.has(sha)) byKey.set(sha, entry);
-        const artifactKey = stripShaPrefix(String(variant.artifact_id ?? "").trim());
-        if (artifactKey && !byKey.has(artifactKey)) byKey.set(artifactKey, entry);
+        entries.push({
+          variant,
+          family_id: fam.family_id,
+          sha: normalizeArtifactHash(variant.sha256),
+        });
       }
     }
-    return { byKey, entries };
+    return { entries };
   }, [families]);
 
   const resolveRowVariant = (r: MatrixRow) => {
-    const allVariants = families.flatMap((f) => f.variants);
     const artifact = resolveArtifactForMatrixRow(r, allVariants);
     if (artifact) {
       const fam = families.find((f) => f.variants.some((v) => v.artifact_id === artifact.artifact_id));
       if (fam) return { variant: artifact, family_id: fam.family_id, sha: normalizeArtifactHash(artifact.sha256) };
     }
     // Prefix fallback for truncated hashes not covered by the matcher.
-    const raw = r.artifact_sha256 ? stripShaPrefix(String(r.artifact_sha256).trim()) : "";
+    const raw = normalizeArtifactHash(r.artifact_sha256);
     if (!raw || raw.length < 8) return undefined;
     const unique = new Map<string, { variant: ModelArtifact; family_id: string; sha: string }>();
     for (const entry of variantLookup.entries) {

@@ -34,6 +34,14 @@ def _daemon_request(ws, method, path, body=None):
     import chassis.cli.main as _cli_main
     return _cli_main._try_daemon_request(ws, method, path, json_body=body)
 
+def _daemon_validate(ws, as_json, key, ident):
+    reached, sc, payload = _daemon_request(ws, "POST", "/api/v1/router/apply", {})
+    if reached and not (200 <= sc < 300):
+        _daemon_fail(as_json, key, ident, sc, payload)
+    if reached and isinstance(payload, dict) and payload.get("validated") is False:
+        _daemon_fail(as_json, key, ident, sc, payload)
+    return reached
+
 def _daemon_fail(as_json, key, ident, status, payload):
     detail = payload.get("detail", payload) if isinstance(payload, dict) else payload
     msg = f"Daemon error ({status}): {detail}"
@@ -156,11 +164,13 @@ def config_create(
             _daemon_fail(as_json, "config_id", config_id, sc, payload)
         if role:
             r = _build_role(store, role, config_id)
-            rr, rsc, rpay = _daemon_request(ws, "POST", "/api/v1/roles", r.model_dump(mode="json"))
+            rr, rsc, rpay = _daemon_request(ws, "PUT", f"/api/v1/roles/{role}", r.model_dump(mode="json"))
             if rr and not (200 <= rsc < 300):
                 _daemon_fail(as_json, "role_id", role, rsc, rpay)
             if not rr:
                 _pin_role(store, role, config_id)
+        if validate:
+            _daemon_validate(ws, as_json, "config_id", config_id)
         _emit({"config_id": config_id, "path": str(store.config_path(config_id)), "artifact_id": cfg.artifact_id, "engine_component": cfg.engine_component, "runtime": cfg.runtime.model_dump(mode="json"), "validated": True, "validation_error": None, "gpus": [b.model_dump(mode="json") for b in gpu_bindings], "warnings": [], "llama_swap_yaml": str(ws.llama_swap_yaml), **({"role": role} if role else {})}, as_json, f"Config {config_id} created")
         return
     path = store.save_config(cfg)
@@ -307,6 +317,8 @@ def config_configure(
     if reached:
         if not (200 <= sc < 300):
             _daemon_fail(as_json, "config_id", config_id, sc, payload)
+        if validate:
+            _daemon_validate(ws, as_json, "config_id", config_id)
         _emit({"config_id": config_id, "path": str(store.config_path(config_id)), "artifact_id": cfg.artifact_id, "engine_component": cfg.engine_component, "runtime": cfg.runtime.model_dump(mode="json"), "placement": cfg.placement.model_dump(mode="json"), "validated": True, "validation_error": None, "warnings": [], "llama_swap_yaml": str(ws.llama_swap_yaml)}, as_json, f"Config {config_id} configured")
         return
     path = store.save_config(cfg)
@@ -338,6 +350,8 @@ def config_placement(config_id: Annotated[str, typer.Argument()], gpu: Annotated
     if reached:
         if not (200 <= sc < 300):
             _daemon_fail(as_json, "config_id", config_id, sc, payload)
+        if validate:
+            _daemon_validate(ws, as_json, "config_id", config_id)
         _emit({"config_id": config_id, "path": str(store.config_path(config_id)), "placement": cfg.placement.model_dump(mode="json"), "gpus": [b.model_dump(mode="json") for b in bindings], "validated": True, "validation_error": None, "warnings": [], "llama_swap_yaml": str(ws.llama_swap_yaml)}, as_json, f"Config {config_id} placement updated")
         return
     path = store.save_config(cfg)
@@ -430,9 +444,9 @@ def config_delete(config_id: Annotated[str, typer.Argument()], validate: Annotat
             raise typer.Exit(code=1)
         if not (200 <= sc < 300):
             _daemon_fail(as_json, "config_id", config_id, sc, payload)
-        _emit({"config_id": config_id, "deleted": True, "unpinned_roles": payload.get("unpinned_roles", []) if isinstance(payload, dict) else [], "validated": True, "validation_error": None, "warnings": []}, as_json, f"Config {config_id} deleted")
         if validate:
-            pass
+            _daemon_validate(ws, as_json, "config_id", config_id)
+        _emit({"config_id": config_id, "deleted": True, "unpinned_roles": payload.get("unpinned_roles", []) if isinstance(payload, dict) else [], "validated": True, "validation_error": None, "warnings": []}, as_json, f"Config {config_id} deleted")
         return
     if not store.delete_config(config_id):
         _emit({"config_id": config_id, "error": f"Config {config_id!r} not found"}, as_json, f"Config {config_id!r} not found")
@@ -456,11 +470,24 @@ def _config_set_enabled(config_id: str, enabled: bool, *, validate: bool, allow_
         cfg.status = 'disabled'
     elif cfg.status == "disabled":
         cfg.status = 'ready' if cfg.placement.calibrated_capacities_mib else 'uncalibrated'
+    pinned_roles: list[str] = []
+    if not enabled:
+        try:
+            _rr, _rsc, _rpay = _daemon_request(ws, "GET", "/api/v1/roles")
+            if _rr and 200 <= _rsc < 300 and isinstance(_rpay, dict):
+                _roles = _rpay.get("roles") or []
+                pinned_roles = [r["id"] for r in _roles if isinstance(r, dict) and r.get("config_id") == config_id]
+            else:
+                pinned_roles = [r.id for r in store.load_roles().roles_for_config(config_id)]
+        except Exception:
+            pinned_roles = [r.id for r in store.load_roles().roles_for_config(config_id)]
     reached, sc, payload = _try_daemon_config(ws, cfg, is_new=False)
     if reached:
         if not (200 <= sc < 300):
             _daemon_fail(as_json, "config_id", config_id, sc, payload)
-        _emit({"config_id": config_id, "enabled": cfg.enabled, "status": cfg.status, "unpinned_roles": [], "validated": True, "validation_error": None, "warnings": []}, as_json, f"Config {config_id} {'enabled' if enabled else 'disabled'}")
+        if validate:
+            _daemon_validate(ws, as_json, "config_id", config_id)
+        _emit({"config_id": config_id, "enabled": cfg.enabled, "status": cfg.status, "unpinned_roles": pinned_roles if not enabled else [], "validated": True, "validation_error": None, "warnings": []}, as_json, f"Config {config_id} {'enabled' if enabled else 'disabled'}")
         return
     store.save_config(cfg)
     unpinned = _unpin_roles(store, config_id) if not enabled else []
@@ -536,7 +563,11 @@ def role_set(role_id: Annotated[str, typer.Argument()], config_id: Annotated[str
     if not _load_enabled_config(store, config_id):
         _emit({"role_id": role_id, "error": f"Config {config_id!r} does not exist or is disabled"}, as_json, f"Config {config_id!r} does not exist or is disabled")
         raise typer.Exit(code=1)
-    role_obj = _build_role(store, role_id, config_id, label=label, color=color, desc=desc)
+    try:
+        role_obj = _build_role(store, role_id, config_id, label=label, color=color, desc=desc)
+    except Exception as exc:
+        _emit({"role_id": role_id, "error": str(exc)}, as_json, str(exc))
+        raise typer.Exit(code=1) from exc
     reached, sc, payload = _daemon_request(ws, "PUT", f"/api/v1/roles/{role_id}", role_obj.model_dump(mode="json"))
     if reached:
         if not (200 <= sc < 300):

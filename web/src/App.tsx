@@ -115,6 +115,7 @@ export function App() {
   // Global keyboard shortcuts (Cmd/Ctrl+K, Escape)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setCmdkOpen((o) => !o);
@@ -359,6 +360,7 @@ export function App() {
               onRescanHardware={actions.handleRescanHardware}
               onActivatePowerProfile={actions.handleActivatePowerProfile}
               onGoToSettings={() => setActiveTab("settings")}
+              onToast={showToast}
             />
           )}
 
@@ -472,7 +474,7 @@ export function App() {
       />
 
       {authModalOpen && (
-        <Modal title="Authentication Required" maxWidthClass="max-w-md" onClose={() => setAuthModalOpen(false)} contentClassName="ch-card rounded-xl p-5 w-full space-y-3 text-xs shadow-2xl border ch-divider" contentStyle={{ backgroundColor: "var(--ch-card)", color: "var(--ch-fg)" }}>
+        <Modal title="Authentication Required" maxWidthClass="max-w-md" onClose={() => { setAuthModalOpen(false); setAuthError(null); }} contentClassName="ch-card rounded-xl p-5 w-full space-y-3 text-xs shadow-2xl border ch-divider" contentStyle={{ backgroundColor: "var(--ch-card)", color: "var(--ch-fg)" }}>
             <p className="text-[var(--ch-muted)]">
               Enter your <code>CHASSIS_ADMIN_TOKEN</code> (from <code>config/secrets.env</code>) to
               start an authenticated browser session.

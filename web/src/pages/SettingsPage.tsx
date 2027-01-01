@@ -48,26 +48,36 @@ export function SettingsPage({
   egressRef.current = egressAllowlistDraft;
   const prevSettingsRef = useRef<SettingsConfig>(settings);
 
+  const parseEgressAllowlist = (text: string): string[] =>
+    text.split("\n").map((x) => x.trim()).filter(Boolean);
+
   useEffect(() => {
     const prev = prevSettingsRef.current;
+    const normalizedDraft = { ...draftRef.current, egress_allowlist: parseEgressAllowlist(egressRef.current) };
+    const matchesIncoming = JSON.stringify(normalizedDraft) === JSON.stringify(settings);
     const isDirty =
       JSON.stringify(draftRef.current) !== JSON.stringify(prev) ||
       egressRef.current !== prev.egress_allowlist.join("\n");
     const onlyThemeChanged =
       prev.ui_theme !== settings.ui_theme &&
       JSON.stringify({ ...prev, ui_theme: settings.ui_theme }) === JSON.stringify(settings);
-    if (!isDirty) {
+    if (!isDirty || matchesIncoming) {
       setDraft(settings);
       setEgressAllowlistDraft(settings.egress_allowlist.join("\n"));
     } else if (onlyThemeChanged) {
       setDraft((d) => ({ ...d, ui_theme: settings.ui_theme }));
     } else {
       // Preserve unsaved edits; sync server-applied roots if they changed.
-      setDraft((d) =>
-        settings.external_model_roots.join("\n") !== prev.external_model_roots.join("\n")
-          ? { ...d, external_model_roots: settings.external_model_roots, ui_theme: settings.ui_theme }
-          : { ...d, ui_theme: d.ui_theme === prev.ui_theme ? settings.ui_theme : d.ui_theme },
-      );
+      setDraft((d) => ({
+        ...d,
+        ...(settings.external_model_roots.join("\n") !== prev.external_model_roots.join("\n")
+          ? { external_model_roots: settings.external_model_roots }
+          : {}),
+        ...(settings.active_power_profile !== prev.active_power_profile
+          ? { active_power_profile: settings.active_power_profile }
+          : {}),
+        ui_theme: d.ui_theme === prev.ui_theme ? settings.ui_theme : d.ui_theme,
+      }));
     }
     prevSettingsRef.current = settings;
   }, [settings]);
@@ -81,12 +91,6 @@ export function SettingsPage({
 
   const gpus = hardware?.gpus ?? [];
 
-  const parseEgressAllowlist = (text: string): string[] =>
-    text
-      .split("\n")
-      .map((x) => x.trim())
-      .filter(Boolean);
-
   const handleSave = async () => {
     setSaving(true);
     try {
@@ -95,7 +99,9 @@ export function SettingsPage({
         egress_allowlist: parseEgressAllowlist(egressAllowlistDraft),
       };
       setDraft(nextDraft);
+      setEgressAllowlistDraft(nextDraft.egress_allowlist.join("\n"));
       await onSaveSettings(nextDraft);
+      prevSettingsRef.current = nextDraft;
       onToast("Settings saved");
     } catch (err) {
       onToast(`Save failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -152,6 +158,7 @@ export function SettingsPage({
     try {
       const res = await api.addExternalRoot(trimmed);
       setDraft((prev) => ({ ...prev, external_model_roots: res.external_model_roots }));
+      prevSettingsRef.current = { ...prevSettingsRef.current, external_model_roots: res.external_model_roots };
       setNewRootPath("");
       onToast(`Added model root: ${trimmed}`);
     } catch (err) {
@@ -166,6 +173,7 @@ export function SettingsPage({
     try {
       const res = await api.removeExternalRoot(path);
       setDraft((prev) => ({ ...prev, external_model_roots: res.external_model_roots }));
+      prevSettingsRef.current = { ...prevSettingsRef.current, external_model_roots: res.external_model_roots };
       onToast(`Removed model root: ${path}`);
     } catch (err) {
       onToast(`Remove root failed: ${err instanceof Error ? err.message : String(err)}`);

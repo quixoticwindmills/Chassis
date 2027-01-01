@@ -264,7 +264,7 @@ export function EnginesPage({
 
   const renderForkModal = () =>
     forkTargetId ? (
-      <Modal maxWidthClass="max-w-md" onClose={() => setForkTargetId(null)} contentClassName="rounded-xl border ch-divider p-5 space-y-4 text-xs" contentStyle={{ backgroundColor: "var(--ch-bg)" }}>
+      <Modal ariaLabel={`Fork Engine Manifest ${forkTargetId ?? ""}`} maxWidthClass="max-w-md" onClose={() => setForkTargetId(null)} contentClassName="rounded-xl border ch-divider p-5 space-y-4 text-xs" contentStyle={{ backgroundColor: "var(--ch-bg)" }}>
           <div className="flex items-center justify-between">
             <h2 className="text-base font-semibold flex items-center gap-2">
               <GitFork className="w-4 h-4 text-[var(--ch-accent)]" />

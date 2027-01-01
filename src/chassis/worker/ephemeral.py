@@ -49,16 +49,16 @@ async def wait_for_http_ready(
     timeout_s: float = 30.0,
     worker_task: asyncio.Task[Any] | None = None,
     raise_on_timeout: bool = True,
+    expected_status: int | None = None,
 ) -> bool:
     deadline = time.monotonic() + timeout_s
 
     def _check_task() -> bool:
         if worker_task is not None and worker_task.done():
-            failure = _task_failure(worker_task)
-            if failure is not None:
-                if raise_on_timeout:
-                    raise RuntimeError(f"Ephemeral worker exited before {url} became ready: {failure}")
-                return True  # signal: done, not ready
+            failure = _task_failure(worker_task) or "worker exited before becoming ready"
+            if raise_on_timeout:
+                raise RuntimeError(f"Ephemeral worker exited before {url} became ready: {failure}")
+            return True  # signal: done, not ready
         return False
 
     async with httpx.AsyncClient(headers=headers or {}, timeout=1.5) as client:
@@ -67,7 +67,10 @@ async def wait_for_http_ready(
                 return False
             try:
                 resp = await client.get(url)
-                if resp.status_code < 500:
+                if expected_status is not None:
+                    if resp.status_code == expected_status:
+                        return True
+                elif resp.status_code < 500:
                     return True
             except Exception:
                 pass
@@ -210,6 +213,7 @@ async def ephemeral_worker_session(
     headers: dict[str, str] | None = None,
     raise_on_timeout: bool = True,
     on_started: Any | None = None,
+    expected_status: int | None = None,
 ) -> AsyncIterator[EphemeralWorkerHandle]:
     port = int(port if port is not None else find_free_loopback_port())
     worker_id = worker_id or f"ephemeral-{uuid.uuid4().hex[:12]}"
@@ -239,7 +243,7 @@ async def ephemeral_worker_session(
     if use_subprocess:
         assert spec is not None
 
-        async def _run_subproc() -> None:
+        async def _run_subproc() -> int:
             async with spawn_ephemeral_worker(
                 spec, port=port, chassis_home=workspace.root, log_path=log_path
             ) as proc:
@@ -253,10 +257,14 @@ async def ephemeral_worker_session(
                 finally:
                     stop_wait.cancel()
                     proc_wait.cancel()
-                    with contextlib.suppress(Exception):
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
                         await stop_wait
-                    with contextlib.suppress(Exception):
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
                         await proc_wait
+                if proc_wait.done() and not proc_wait.cancelled():
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        return int(proc_wait.result())
+                return int(proc.returncode) if proc.returncode is not None else 0
 
         worker_task: asyncio.Task[Any] = asyncio.create_task(_run_subproc())
     else:
@@ -293,17 +301,20 @@ async def ephemeral_worker_session(
             timeout_s=timeout_s,
             worker_task=worker_task,
             raise_on_timeout=raise_on_timeout,
+            expected_status=expected_status,
         )
         yield handle
     finally:
-        stop_event.set()
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(worker_task, timeout=20.0)
-        if not worker_task.done():
-            worker_task.cancel()
-            with contextlib.suppress(Exception):
-                await worker_task
-        elif worker_task.done():
-            with contextlib.suppress(Exception):
-                worker_task.exception()
-        _clear(recovery, worker_id)
+        try:
+            stop_event.set()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.wait_for(worker_task, timeout=20.0)
+            if not worker_task.done():
+                worker_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await worker_task
+            elif not worker_task.cancelled():
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    worker_task.exception()
+        finally:
+            _clear(recovery, worker_id)

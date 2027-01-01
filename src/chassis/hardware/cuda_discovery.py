@@ -8,6 +8,19 @@ from collections.abc import Mapping
 from pathlib import Path
 
 
+def _cuda_version_key(path: Path) -> tuple[int, tuple[int, ...]]:
+    """Sort key: unversioned ``cuda`` symlink first, then versioned dirs descending."""
+    name = path.parent.parent.name if path.parent.name in {"bin", "lib64"} else path.parent.name
+    if name == "cuda":
+        return (0, ())
+    import re as _re
+    m = _re.match(r"cuda-(\d+)(?:\.(\d+))?(?:\.(\d+))?", name)
+    if not m:
+        return (1, (0, 0, 0))
+    parts = tuple(int(g) if g else 0 for g in m.groups())
+    return (1, tuple(-v for v in parts))
+
+
 def _dedup(paths: list[Path]) -> list[Path]:
     seen: set[str] = set()
     out: list[Path] = []
@@ -29,9 +42,9 @@ def discover_cuda_lib_dirs(
     cuda_path = env.get("CUDA_PATH") or env.get("CUDA_HOME")
     if cuda_path:
         candidates.append(Path(cuda_path) / ("bin" if os.name == "nt" else "lib64"))
-    candidates.extend(sorted(Path("/usr/local").glob("cuda*/lib64"), reverse=True))
+    candidates.extend(sorted(Path("/usr/local").glob("cuda*/lib64"), key=_cuda_version_key))
     candidates.append(Path("/opt/cuda/lib64"))
-    candidates.extend(sorted(home.glob("cuda*/lib64"), reverse=True))
+    candidates.extend(sorted(home.glob("cuda*/lib64"), key=_cuda_version_key))
     return _dedup([p for p in candidates if p.is_dir()])
 
 
@@ -42,13 +55,13 @@ def discover_nvcc_paths(
     env = os.environ if env is None else env
     home = Path.home() if home is None else home
     candidates: list[Path] = []
-    which = shutil.which("nvcc", path=env.get("PATH"))
+    which = shutil.which("nvcc.exe" if os.name == "nt" else "nvcc", path=env.get("PATH"))
     if which:
         candidates.append(Path(which))
     cuda_path = env.get("CUDA_PATH") or env.get("CUDA_HOME")
     if cuda_path:
-        candidates.append(Path(cuda_path) / "bin" / "nvcc")
-    candidates.extend(sorted(Path("/usr/local").glob("cuda*/bin/nvcc"), reverse=True))
-    candidates.append(Path("/opt/cuda/bin/nvcc"))
-    candidates.extend(sorted(home.glob("cuda*/bin/nvcc"), reverse=True))
+        candidates.append(Path(cuda_path) / "bin" / ("nvcc.exe" if os.name == "nt" else "nvcc"))
+    candidates.extend(sorted(Path("/usr/local").glob("cuda*/bin/" + ("nvcc.exe" if os.name == "nt" else "nvcc")), key=_cuda_version_key))
+    candidates.append(Path("/opt/cuda/bin/" + ("nvcc.exe" if os.name == "nt" else "nvcc")))
+    candidates.extend(sorted(home.glob("cuda*/bin/" + ("nvcc.exe" if os.name == "nt" else "nvcc")), key=_cuda_version_key))
     return _dedup([p for p in candidates if p.is_file()])

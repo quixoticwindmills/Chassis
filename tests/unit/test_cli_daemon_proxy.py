@@ -178,7 +178,12 @@ def test_commands_proxy_via_daemon_without_nameerror(tmp_path: Path, _patch_http
     assert _patch_httpx.requests[1][1].startswith("http://127.0.0.1:8420/api/v1/")
 
 
-def test_security_configure_ensures_and_rotates_admin_token(tmp_path: Path) -> None:
+def test_security_configure_ensures_and_rotates_admin_token(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    class _DownClient:
+        def __enter__(self): return self
+        def __exit__(self, *a): return None
+        def get(self, *a, **kw): raise httpx.ConnectError("refused")
+    monkeypatch.setattr(httpx, "Client", lambda **kw: _DownClient())
     home = str(tmp_path)
     base = ["security", "configure", "--json", "--chassis-home", home]
 

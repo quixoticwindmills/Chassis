@@ -70,7 +70,7 @@ def _validate_rel_path(rel_path: str) -> PurePosixPath:
             continue
         if part == "..":
             raise ValueError(f"Path traversal ('..') is not allowed: {rel_path!r}")
-        if ":" in part and len(part) == 2 and part[0].isalpha():
+        if ":" in part and len(part) >= 2 and part[0].isalpha() and part[1] == ":":
             raise ValueError(f"Drive-prefixed path is not allowed: {rel_path!r}")
         parts.append(part)
 
@@ -85,7 +85,7 @@ def _validate_slug(value: str, label: str = "slug") -> str:
         raise ValueError(f"Invalid {label}: {value!r}")
     if "/" in value or "\\" in value or value in {".", ".."} or ".." in value:
         raise ValueError(f"Path traversal or separator is not allowed in {label}: {value!r}")
-    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "-", value.strip()).strip("-")
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "-", value.strip()).strip("-._")
     if not cleaned or cleaned in {".", ".."}:
         raise ValueError(f"Invalid {label}: {value!r}")
     return validate_safe_segment(cleaned, field_name=label)
@@ -186,7 +186,10 @@ def resolve_managed_dest_dir(
     validates explicit `dest_subdir` when provided for backwards compatibility.
     """
     if dest_subdir is not None:
-        return safe_resolve_under(models_dir, dest_subdir)
+        if dest_subdir not in ("", "."):
+            validated = _validate_rel_path(dest_subdir)
+            return safe_resolve_under(models_dir, validated.as_posix(), allow_self=False)
+        return safe_resolve_under(models_dir, allow_self=True)
 
     family = derive_family_slug(repo_id, family_slug=family_slug)
     fmt = derive_format(filename=filename, files=files)

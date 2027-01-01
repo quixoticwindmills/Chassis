@@ -76,6 +76,7 @@ export function useChassisActions({
     setRoles,
     engines,
     setRouterStatus,
+    setSystemStatus,
     setTheme,
     loadAll,
     refreshRouterStatus,
@@ -85,13 +86,18 @@ export function useChassisActions({
 
   const handleSaveSettings = useCallback(
     async (next: SettingsConfig) => {
+      const powerChanged = next.power_enabled !== settings.power_enabled;
       const saved = await api.saveSettings(next);
       setSettings(saved);
       if (VALID_THEMES.includes(saved.ui_theme as ThemeId)) {
         setTheme(saved.ui_theme as ThemeId);
       }
+      if (powerChanged) {
+        const fresh = await api.getSystemStatus().catch(() => null);
+        if (fresh) setSystemStatus(fresh);
+      }
     },
-    [setSettings, setTheme],
+    [settings, setSettings, setSystemStatus, setTheme],
   );
 
   const handleThemeChange = useCallback(
@@ -157,13 +163,14 @@ export function useChassisActions({
       try {
         const created = await api.createConfig(copy);
         setConfigs((prev) => [...prev, created]);
+        void refreshRouterStatus();
         onInspectConfig(created.config_id);
         showToast(`Duplicated ${config.display_name || config.config_id}`);
       } catch (err) {
         showToast(`Duplicate failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [onInspectConfig, setConfigs, showToast],
+    [onInspectConfig, refreshRouterStatus, setConfigs, showToast],
   );
 
   const handleDeleteConfig = useCallback(
@@ -182,8 +189,8 @@ export function useChassisActions({
                 }
               : prev,
           );
-          void refreshRouterStatus();
         }
+        void refreshRouterStatus();
         onInspectConfig(null);
         showToast(
           res.unpinned_roles?.length
@@ -270,13 +277,14 @@ export function useChassisActions({
       try {
         const created = await api.createConfig(newConfig);
         setConfigs((prev) => [...prev, created]);
+        void refreshRouterStatus();
         onInspectConfig(created.config_id);
         showToast(`Created Config ${created.display_name}`);
       } catch (err) {
         showToast(`Create failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [engines, hardware, onInspectConfig, setConfigs, settings, showToast],
+    [engines, hardware, onInspectConfig, refreshRouterStatus, setConfigs, settings, showToast],
   );
 
   const handleApplyRecipeAsConfig = useCallback(
@@ -351,10 +359,11 @@ export function useChassisActions({
       };
       const created = await api.createConfig(newConfig);
       setConfigs((prev) => [...prev, created]);
+      void refreshRouterStatus();
       onInspectConfig(created.config_id);
       showToast(`Applied benchmark recipe as Config ${created.config_id}`);
     },
-    [hardware, onInspectConfig, setConfigs, settings, showToast],
+    [hardware, onInspectConfig, refreshRouterStatus, setConfigs, settings, showToast],
   );
 
   const applyAutoRoleTagLocally = useCallback(
@@ -446,13 +455,14 @@ export function useChassisActions({
           prev ? { ...prev, roles: [...prev.roles, saved] } : { schema_version: 2, roles: [saved] },
         );
         applyAutoRoleTagLocally(saved.id, saved.config_id);
-          showToast(`Created API Role ${saved.id}`);
+        void refreshRouterStatus();
+        showToast(`Created API Role ${saved.id}`);
       } catch (err) {
         showToast(`Create role failed: ${err instanceof Error ? err.message : String(err)}`);
         throw err;
       }
     },
-    [applyAutoRoleTagLocally, setRoles, showToast],
+    [applyAutoRoleTagLocally, refreshRouterStatus, setRoles, showToast],
   );
 
   const handleUpdateRole = useCallback(
@@ -463,13 +473,14 @@ export function useChassisActions({
           prev ? { ...prev, roles: prev.roles.map((r) => (r.id === saved.id ? saved : r)) } : prev,
         );
         applyAutoRoleTagLocally(saved.id, saved.config_id);
-          showToast(`Updated API Role ${saved.id}`);
+        void refreshRouterStatus();
+        showToast(`Updated API Role ${saved.id}`);
       } catch (err) {
         showToast(`Update role failed: ${err instanceof Error ? err.message : String(err)}`);
         throw err;
       }
     },
-    [applyAutoRoleTagLocally, setRoles, showToast],
+    [applyAutoRoleTagLocally, refreshRouterStatus, setRoles, showToast],
   );
 
   const handleDeleteRole = useCallback(
@@ -479,13 +490,14 @@ export function useChassisActions({
         setRoles((prev) =>
           prev ? { ...prev, roles: prev.roles.filter((r) => r.id !== roleId) } : prev,
         );
-          showToast(`Deleted API Role ${roleId}`);
+        void refreshRouterStatus();
+        showToast(`Deleted API Role ${roleId}`);
       } catch (err) {
         showToast(`Delete role failed: ${err instanceof Error ? err.message : String(err)}`);
         throw err;
       }
     },
-    [setRoles, showToast],
+    [refreshRouterStatus, setRoles, showToast],
   );
 
   const handleReorderRoles = useCallback(
@@ -499,12 +511,13 @@ export function useChassisActions({
       try {
         const saved = await api.updateRoles(nextPayload);
         setRoles(saved);
+        void refreshRouterStatus();
       } catch (err) {
         setRoles(prevRoles);
         showToast(`Reorder failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
-    [roles, setRoles, showToast],
+    [refreshRouterStatus, roles, setRoles, showToast],
   );
 
   const handleToggleLaunch = useCallback(
@@ -513,10 +526,10 @@ export function useChassisActions({
       try {
         if (currentlyLoaded) {
           await api.pauseRouter(config.config_id);
-          showToast(`Paused ${label}`);
+        showToast(`Paused ${label}`);
         } else {
           if (launchingConfigsRef.current.has(config.config_id)) {
-            showToast(`Already loading ${label}...`);
+          showToast(`Already loading ${label}...`);
             return;
           }
           launchingConfigsRef.current.add(config.config_id);
@@ -524,11 +537,11 @@ export function useChassisActions({
             prev.includes(config.config_id) ? prev : [...prev, config.config_id],
           );
           try {
-            showToast(`Loading ${label}...`);
+          showToast(`Loading ${label}...`);
             await api.applyRouterConfig(false);
             await api.resumeRouter(config.config_id).catch(() => {});
             await api.warmConfig(config.config_id);
-            showToast(`Ready to serve ${label} on :${settings.router_port}`);
+          showToast(`Ready to serve ${label} on :${settings.router_port}`);
           } finally {
             launchingConfigsRef.current.delete(config.config_id);
             setLaunchingConfigIds((prev) => prev.filter((id) => id !== config.config_id));
@@ -549,10 +562,10 @@ export function useChassisActions({
       try {
         if (currentlyLoaded) {
           await api.pauseRouter(bound.config_id);
-          showToast(`Paused ${label}`);
+        showToast(`Paused ${label}`);
         } else {
           if (launchingConfigsRef.current.has(bound.config_id)) {
-            showToast(`Already loading ${label}...`);
+          showToast(`Already loading ${label}...`);
             return;
           }
           launchingConfigsRef.current.add(bound.config_id);
@@ -560,11 +573,11 @@ export function useChassisActions({
             prev.includes(bound.config_id) ? prev : [...prev, bound.config_id],
           );
           try {
-            showToast(`Loading ${label}...`);
+          showToast(`Loading ${label}...`);
             await api.applyRouterConfig(false);
             await api.resumeRouter(bound.config_id).catch(() => {});
             await api.warmRole(role.id);
-            showToast(`Ready to serve ${label} on :${settings.router_port}`);
+          showToast(`Ready to serve ${label} on :${settings.router_port}`);
           } finally {
             launchingConfigsRef.current.delete(bound.config_id);
             setLaunchingConfigIds((prev) => prev.filter((id) => id !== bound.config_id));
@@ -613,6 +626,7 @@ export function useChassisActions({
   const handleSubmitQueuedDownloads = useCallback(async () => {
     const queued = [...(settings.pending_downloads ?? [])];
     let submitted = 0;
+    const failedItems: typeof queued = [];
     for (const item of queued) {
       try {
         let fname = item.filename ?? "";
@@ -630,8 +644,11 @@ export function useChassisActions({
         if (fname) {
           await api.downloadHf(item.repo_id, fname);
           submitted += 1;
+        } else {
+          failedItems.push(item);
         }
       } catch (err) {
+        failedItems.push(item);
         showToast(
           `Download failed for ${item.repo_id}: ${err instanceof Error ? err.message : String(err)}`,
         );
@@ -639,9 +656,7 @@ export function useChassisActions({
     }
     if (submitted > 0) {
       showToast(`Queued ${submitted} download job(s). Track progress on Models page.`);
-    }
-    if (queued.length > 0) {
-      const cleared = { ...settings, pending_downloads: [] };
+      const cleared = { ...settings, pending_downloads: failedItems };
       setSettings(cleared);
       await api.saveSettings(cleared).catch(() => {});
     }

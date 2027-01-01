@@ -21,7 +21,7 @@ export function RoleEditorModal({
   onSubmit,
 }: RoleEditorModalProps) {
   return (
-    <Modal maxWidthClass="max-w-md" onClose={onClose} contentClassName="ch-card rounded-xl p-5 space-y-3 text-xs" contentStyle={{ backgroundColor: "var(--ch-card)" }}>
+    <Modal ariaLabel={roleForm.isNew ? "New API Role" : `Edit API Role ${roleForm.role.id}`} maxWidthClass="max-w-md" onClose={onClose} contentClassName="ch-card rounded-xl p-5 space-y-3 text-xs" contentStyle={{ backgroundColor: "var(--ch-card)" }}>
     <form
       className="space-y-3 text-xs"
       onSubmit={(e) => {

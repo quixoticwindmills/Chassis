@@ -91,7 +91,9 @@ export function parseExtraArgsText(raw: string): string[] {
 export function formatExtraArgsText(args: string[]): string {
   return args
     .map((a) => {
+      if (a === "") return `'""'`;
       if (!(/\s/.test(a) || a.includes('"') || a.includes("'"))) return a;
+      if (a === "") return `'""'`;
       if (a.includes('"') && !a.includes("'")) return `'${a}'`;
       return `"${a.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
     })
@@ -170,6 +172,12 @@ export function ConfigInspector({
       setExtraArgsDraft(formatExtraArgsText(config?.runtime.extra_args ?? []));
     }
   }, [config]);
+
+  useEffect(() => {
+    if (!confirmDelete) return;
+    const t = window.setTimeout(() => setConfirmDelete(false), 4000);
+    return () => window.clearTimeout(t);
+  }, [confirmDelete]);
 
   useEffect(() => {
     if (!draft?.artifact_id || engines.length === 0) {
@@ -359,6 +367,10 @@ export function ConfigInspector({
       };
       setDraft(nextDraft);
       await onSaveConfig(nextDraft);
+      initialDraftRef.current = structuredClone(nextDraft);
+      setStripParamsDraft(nextDraft.runtime.strip_params.join(", "));
+      setExtraArgsDraft(formatExtraArgsText(nextDraft.runtime.extra_args));
+      setNCtxInput(String(nextDraft.runtime.n_ctx));
       onToast(`Saved ${nextDraft.display_name || nextDraft.config_id}`);
     } catch (error) {
       onToast(`Save failed: ${error instanceof Error ? error.message : String(error)}`);

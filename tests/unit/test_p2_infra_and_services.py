@@ -107,3 +107,22 @@ def test_spa_index_html_cache_control_no_cache(tmp_path: Path) -> None:
         resp = client.get("/")
         assert resp.status_code == 200
         assert resp.headers.get("cache-control") == "no-cache"
+
+
+def test_is_pid_alive_large_starttime_ticks(monkeypatch) -> None:
+    proc = _spawn_sleeper()
+    try:
+        monkeypatch.setattr("chassis.core.proc.read_proc_stat_fields", lambda pid: ("S", 2_000_000_000))
+        assert is_pid_alive(proc.pid, expected_start_time=2_000_000_000)
+        assert not is_pid_alive(proc.pid, expected_start_time=2_000_000_001)
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def test_engine_install_job_registry_prunes_done_warn_skipped() -> None:
+    reg = EngineInstallJobRegistry(max_completed=2)
+    for i, status in enumerate(["done", "warn", "skipped", "failed"]):
+        reg.put({"job_id": f"j{i}", "status": status, "created_at": f"2026-01-01T00:00:0{i}Z"})
+    assert len(reg.jobs) == 2
+    assert set(reg.jobs) == {"j2", "j3"}

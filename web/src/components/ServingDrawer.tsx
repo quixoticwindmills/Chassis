@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Check,
   Copy,
@@ -9,7 +9,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api } from "../api/client";
-import { useDownloadStream, useRouterStreamState } from "../api/useTelemetryStream";
+import { useDownloadStream, useRouterStreamState, isDownloadDismissed } from "../api/useTelemetryStream";
 import { isActiveStatus } from "../utils/format";
 import type {
   RolesConfig,
@@ -79,7 +79,10 @@ export function ServingDrawer({
 
   const { downloads: wsDownloads } = useDownloadStream();
   const { authBlocked } = useRouterStreamState();
-  const downloads = Object.values(wsDownloads);
+  const [hydratedDownloads, setHydratedDownloads] = useState<Record<string, (typeof wsDownloads)[string]>>({});
+  const downloads = Object.values({ ...hydratedDownloads, ...wsDownloads }).filter(
+    (d) => !isDownloadDismissed(d.job_id),
+  );
   const [engineJobs, setEngineJobs] = useState<EngineJobItem[]>([]);
   const [benchRuns, setBenchRuns] = useState<BenchmarkRunItem[]>([]);
   const updates = updatesProp ?? null;
@@ -97,10 +100,18 @@ export function ServingDrawer({
       const results = await Promise.allSettled([
         api.listEngineJobs(),
         api.getBenchmarkRuns(8),
+        api.listDownloads(),
       ]);
       if (results[0].status === "fulfilled") setEngineJobs(results[0].value.jobs ?? []);
       if (results[1].status === "fulfilled") {
         setBenchRuns(Array.isArray(results[1].value) ? results[1].value : []);
+      }
+      if (results[2].status === "fulfilled") {
+        const next: Record<string, (typeof wsDownloads)[string]> = {};
+        for (const job of results[2].value.downloads ?? []) {
+          if (!isDownloadDismissed(job.job_id)) next[job.job_id] = job;
+        }
+        setHydratedDownloads(next);
       }
     } finally {
       setLoadingJobs(false);
@@ -118,10 +129,19 @@ export function ServingDrawer({
     void refreshData();
   }, [open, authBlocked, refreshData]);
 
-  // Poll only while the jobs section is expanded or jobs are active.
+  const prevJobsOpenRef = useRef(false);
   useEffect(() => {
-    if (!open || authBlocked || !(jobsOpen || hasActiveJobs)) return;
-    const interval = window.setInterval(() => void refreshData(), 6000);
+    const wasOpen = prevJobsOpenRef.current;
+    prevJobsOpenRef.current = jobsOpen;
+    if (open && !authBlocked && jobsOpen && !wasOpen) void refreshData();
+  }, [jobsOpen, open, authBlocked, refreshData]);
+
+  useEffect(() => {
+    if (!open || authBlocked) return;
+    const interval = window.setInterval(
+      () => void refreshData(),
+      jobsOpen || hasActiveJobs ? 5000 : 15000,
+    );
     return () => window.clearInterval(interval);
   }, [open, authBlocked, jobsOpen, hasActiveJobs, refreshData]);
 

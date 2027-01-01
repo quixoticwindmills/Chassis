@@ -355,139 +355,146 @@ class BenchmarkRunner:
                             ephemeral_id = f"{run_id}-{trial_id}"
                             gpu_uuids = [g.gpu_uuid for g in config.placement.gpus]
                             startup_timeout = float(getattr(adapter, "startup_timeout_s", 30.0))
-                            async with ephemeral_worker_session(
-                                workspace=self.workspace, config=trial_config, artifact=artifact, adapter=adapter,
-                                binary_path=binary_path, hw=hw, use_subprocess=self.nvml_backend is None,
-                                nvml_backend=self.nvml_backend, template_path=template_path, lora_paths=lora_paths,
-                                prefer_systemd=prefer_systemd, log_path=log_path, recovery=self.recovery,
-                                worker_id=ephemeral_id, gpu_uuids=gpu_uuids, check_endpoint=adapter.check_endpoint,
-                                timeout_s=startup_timeout,
-                            ) as handle:
-                                port = handle.port
-                                worker_task = handle.worker_task  # noqa: F841
-                                worker_stop = handle.stop_event  # noqa: F841
-                                pid_box = handle.pid_box
-                                sampler: _ActiveTrialSampler | None = None
-                                try:
-                                    worker_pid = pid_box[0] if pid_box else None
-                                    startup_rss = await asyncio.to_thread(_measure_process_rss_mib, worker_pid)
-                                    gpu_start = await asyncio.to_thread(
-                                        lambda: _snapshot_gpu_metrics(
-                                            self.nvml_backend,
-                                            hw,
-                                            target_uuids,
-                                            worker_pids=_collect_pid_tree(worker_pid),
+                            try:
+                                async with ephemeral_worker_session(
+                                    workspace=self.workspace, config=trial_config, artifact=artifact, adapter=adapter,
+                                    binary_path=binary_path, hw=hw, use_subprocess=self.nvml_backend is None,
+                                    nvml_backend=self.nvml_backend, template_path=template_path, lora_paths=lora_paths,
+                                    prefer_systemd=prefer_systemd, log_path=log_path, recovery=self.recovery,
+                                    worker_id=ephemeral_id, gpu_uuids=gpu_uuids, check_endpoint=adapter.check_endpoint,
+                                    timeout_s=startup_timeout,
+                                ) as handle:
+                                    port = handle.port
+                                    worker_task = handle.worker_task  # noqa: F841
+                                    worker_stop = handle.stop_event  # noqa: F841
+                                    pid_box = handle.pid_box
+                                    sampler: _ActiveTrialSampler | None = None
+                                    try:
+                                        worker_pid = pid_box[0] if pid_box else None
+                                        startup_rss = await asyncio.to_thread(_measure_process_rss_mib, worker_pid)
+                                        gpu_start = await asyncio.to_thread(
+                                            lambda: _snapshot_gpu_metrics(
+                                                self.nvml_backend,
+                                                hw,
+                                                target_uuids,
+                                                worker_pids=_collect_pid_tree(worker_pid),
+                                            )
                                         )
-                                    )
-                                    sampler = _ActiveTrialSampler(
-                                        nvml=self.nvml_backend,
-                                        hw=hw,
-                                        target_uuids=target_uuids,
-                                        worker_pid=worker_pid,
-                                        interval_s=0.15,
-                                        initial_gpu=gpu_start,
-                                        initial_rss_mib=startup_rss,
-                                    )
-                                    sampler.start()
-                                    request_model = adapter.upstream_model_name(trial_config, artifact) or trial_config.config_id
-                                    probe_concurrency = (
-                                        max(1, int(trial_config.runtime.parallel))
-                                        if bool(getattr(adapter, "dynamic_kv_allocation", False))
-                                        else 1
-                                    )
-                                    if probe_concurrency > 1:
-                                        async def _one_probe_req(req_idx: int) -> Any:
-                                            p_text, _ = make_cold_prompt(
+                                        sampler = _ActiveTrialSampler(
+                                            nvml=self.nvml_backend,
+                                            hw=hw,
+                                            target_uuids=target_uuids,
+                                            worker_pid=worker_pid,
+                                            interval_s=0.15,
+                                            initial_gpu=gpu_start,
+                                            initial_rss_mib=startup_rss,
+                                        )
+                                        sampler.start()
+                                        request_model = adapter.upstream_model_name(trial_config, artifact) or trial_config.config_id
+                                        probe_concurrency = (
+                                            max(1, int(trial_config.runtime.parallel))
+                                            if bool(getattr(adapter, "dynamic_kv_allocation", False))
+                                            else 1
+                                        )
+                                        if probe_concurrency > 1:
+                                            async def _one_probe_req(req_idx: int) -> Any:
+                                                p_text, _ = make_cold_prompt(
+                                                    fill_tokens,
+                                                    seed=42 + step_seq * 100 + req_idx,
+                                                    max_n_ctx=n_ctx,
+                                                    gen_tokens=min(gen_tokens, 64),
+                                                )
+                                                return await measure_sse_completion(
+                                                    base_url=f"http://127.0.0.1:{port}",
+                                                    model=request_model,
+                                                    prompt=p_text,
+                                                    max_tokens=min(gen_tokens, 64),
+                                                    estimated_prompt_tokens=fill_tokens,
+                                                    adapter=adapter,
+                                                )
+
+                                            results = await asyncio.gather(*(_one_probe_req(i) for i in range(probe_concurrency)))
+                                            res = results[0]
+                                        else:
+                                            prompt_text, _ = make_cold_prompt(
                                                 fill_tokens,
-                                                seed=42 + step_seq * 100 + req_idx,
+                                                seed=42 + step_seq,
                                                 max_n_ctx=n_ctx,
                                                 gen_tokens=min(gen_tokens, 64),
                                             )
-                                            return await measure_sse_completion(
+                                            res = await measure_sse_completion(
                                                 base_url=f"http://127.0.0.1:{port}",
                                                 model=request_model,
-                                                prompt=p_text,
+                                                prompt=prompt_text,
                                                 max_tokens=min(gen_tokens, 64),
                                                 estimated_prompt_tokens=fill_tokens,
                                                 adapter=adapter,
                                             )
-
-                                        results = await asyncio.gather(*(_one_probe_req(i) for i in range(probe_concurrency)))
-                                        res = results[0]
-                                    else:
-                                        prompt_text, _ = make_cold_prompt(
-                                            fill_tokens,
-                                            seed=42 + step_seq,
-                                            max_n_ctx=n_ctx,
-                                            gen_tokens=min(gen_tokens, 64),
-                                        )
-                                        res = await measure_sse_completion(
-                                            base_url=f"http://127.0.0.1:{port}",
-                                            model=request_model,
-                                            prompt=prompt_text,
-                                            max_tokens=min(gen_tokens, 64),
-                                            estimated_prompt_tokens=fill_tokens,
-                                            adapter=adapter,
-                                        )
-                                    await sampler.sample_once()
-                                    await sampler.stop()
-                                    post_rss = max(startup_rss, sampler.peak_rss_mib)
-                                    peak_gpu = sampler.peak_gpu
-                                    pool_peaks = _map_gpu_peaks_to_pools(peak_gpu, trial_config, hw)
-                                    total_power_w = sampler.total_active_power_w()
-                                    toks_per_watt = (
-                                        round(res.client_decode_tps / total_power_w, 4)
-                                        if total_power_w > 0
-                                        else None
-                                    )
-                                    await self.bench_repo.update_trial(
-                                        trial_id,
-                                        status="passed",
-                                        client_ttft_ms=round(res.client_ttft_ms, 3),
-                                        client_effective_prefill_tps=round(res.client_effective_prefill_tps, 3),
-                                        client_decode_tps=round(res.client_decode_tps, 3),
-                                        client_wall_tps=round(res.client_wall_tps, 3),
-                                        host_startup_rss_mib=startup_rss,
-                                        host_peak_rss_mib=post_rss,
-                                        host_peak_rss_delta_mib=max(0, post_rss - startup_rss),
-                                        toks_per_watt=toks_per_watt,
-                                        finished_at=utc_now_iso(),
-                                    )
-                                    await self.bench_repo.upsert_trial_gpu_metrics(
-                                        trial_id, sampler.gpu_metric_rows()
-                                    )
-                                    return ProbeStepMeasurement(
-                                        n_ctx=n_ctx,
-                                        succeeded=True,
-                                        decode_tps=res.client_decode_tps,
-                                        prefill_tps=res.client_effective_prefill_tps,
-                                        peak_vram_by_pool=pool_peaks,
-                                        startup_host_rss_mib=startup_rss,
-                                        post_prefill_host_rss_mib=post_rss,
-                                    )
-                                except asyncio.CancelledError:
-                                    await self.bench_repo.update_trial(
-                                        trial_id,
-                                        status="cancelled",
-                                        error_reason="Probe cancelled",
-                                        finished_at=utc_now_iso(),
-                                    )
-                                    raise
-                                except Exception as exc:
-                                    await self.bench_repo.update_trial(
-                                        trial_id,
-                                        status="failed",
-                                        error_reason=str(exc),
-                                        finished_at=utc_now_iso(),
-                                    )
-                                    return ProbeStepMeasurement(
-                                        n_ctx=n_ctx,
-                                        succeeded=False,
-                                        error_reason=str(exc),
-                                    )
-                                finally:
-                                    if sampler is not None:
+                                        await sampler.sample_once()
                                         await sampler.stop()
+                                        post_rss = max(startup_rss, sampler.peak_rss_mib)
+                                        peak_gpu = sampler.peak_gpu
+                                        pool_peaks = _map_gpu_peaks_to_pools(peak_gpu, trial_config, hw)
+                                        total_power_w = sampler.total_active_power_w()
+                                        toks_per_watt = (
+                                            round(res.client_decode_tps / total_power_w, 4)
+                                            if total_power_w > 0
+                                            else None
+                                        )
+                                        await self.bench_repo.update_trial(
+                                            trial_id,
+                                            status="passed",
+                                            client_ttft_ms=round(res.client_ttft_ms, 3),
+                                            client_effective_prefill_tps=round(res.client_effective_prefill_tps, 3),
+                                            client_decode_tps=round(res.client_decode_tps, 3),
+                                            client_wall_tps=round(res.client_wall_tps, 3),
+                                            host_startup_rss_mib=startup_rss,
+                                            host_peak_rss_mib=post_rss,
+                                            host_peak_rss_delta_mib=max(0, post_rss - startup_rss),
+                                            toks_per_watt=toks_per_watt,
+                                            finished_at=utc_now_iso(),
+                                        )
+                                        await self.bench_repo.upsert_trial_gpu_metrics(
+                                            trial_id, sampler.gpu_metric_rows()
+                                        )
+                                        return ProbeStepMeasurement(
+                                            n_ctx=n_ctx,
+                                            succeeded=True,
+                                            decode_tps=res.client_decode_tps,
+                                            prefill_tps=res.client_effective_prefill_tps,
+                                            peak_vram_by_pool=pool_peaks,
+                                            startup_host_rss_mib=startup_rss,
+                                            post_prefill_host_rss_mib=post_rss,
+                                        )
+                                    except asyncio.CancelledError:
+                                        await self.bench_repo.update_trial(
+                                            trial_id,
+                                            status="cancelled",
+                                            error_reason="Probe cancelled",
+                                            finished_at=utc_now_iso(),
+                                        )
+                                        raise
+                                    except Exception as exc:
+                                        await self.bench_repo.update_trial(
+                                            trial_id,
+                                            status="failed",
+                                            error_reason=str(exc),
+                                            finished_at=utc_now_iso(),
+                                        )
+                                        return ProbeStepMeasurement(
+                                            n_ctx=n_ctx,
+                                            succeeded=False,
+                                            error_reason=str(exc),
+                                        )
+                                    finally:
+                                        if sampler is not None:
+                                            await sampler.stop()
+                            except asyncio.CancelledError:
+                                await self.bench_repo.update_trial(trial_id, status="cancelled", error_reason="Probe cancelled", finished_at=utc_now_iso())
+                                raise
+                            except Exception as exc:
+                                await self.bench_repo.update_trial(trial_id, status="failed", error_reason=str(exc), finished_at=utc_now_iso())
+                                return ProbeStepMeasurement(n_ctx=n_ctx, succeeded=False, error_reason=str(exc))
 
                         exclusive_gpu_pool = bool(
                             getattr(getattr(getattr(adapter, "manifest", None), "serving", None), "exclusive_gpu_pool_default", False)
@@ -559,150 +566,175 @@ class BenchmarkRunner:
                         ephemeral_id = f"{run_id}-{trial_id}"
                         gpu_uuids = [g.gpu_uuid for g in config.placement.gpus]
                         startup_timeout = float(getattr(adapter, "startup_timeout_s", 30.0))
-                        async with ephemeral_worker_session(
-                            workspace=self.workspace, config=trial_config, artifact=artifact, adapter=adapter,
-                            binary_path=binary_path, hw=hw, use_subprocess=self.nvml_backend is None,
-                            nvml_backend=self.nvml_backend, template_path=template_path, lora_paths=lora_paths,
-                            prefer_systemd=prefer_systemd, log_path=log_path, recovery=self.recovery,
-                            worker_id=ephemeral_id, gpu_uuids=gpu_uuids, check_endpoint=adapter.check_endpoint,
-                            timeout_s=startup_timeout,
-                        ) as handle:
-                            port = handle.port
-                            worker_task = handle.worker_task  # noqa: F841
-                            worker_stop = handle.stop_event  # noqa: F841
-                            pid_box = handle.pid_box
-                            sampler: _ActiveTrialSampler | None = None
-                            try:
-                                # Apply optional power cap for this trial, or reset to baseline when transitioning
-                                # from a capped trial back to an uncapped trial.
-                                power_cap_w = trial["power_cap_w"]
-                                if (
-                                    power_cap_w is not None
-                                    and self.power_controller is not None
-                                    and self.power_controller.enabled
-                                ):
-                                    live_snap = await asyncio.to_thread(
-                                        _snapshot_gpu_metrics,
-                                        self.nvml_backend,
-                                        hw,
-                                        target_uuids,
-                                    )
-                                    for binding in config.placement.gpus:
-                                        gpu_info = hw.gpu_by_uuid(binding.gpu_uuid)
-                                        if gpu_info and gpu_info.pci_bus_id not in baseline_power_w:
-                                            live_lim = (live_snap.get(binding.gpu_uuid) or {}).get("power_limit_w")
-                                            base_w = (
-                                                int(round(float(live_lim)))
-                                                if live_lim is not None
-                                                else (int(gpu_info.power_default_w) if gpu_info.power_default_w else None)
-                                            )
-                                            if base_w is not None:
-                                                baseline_power_w[gpu_info.pci_bus_id] = base_w
-                                                self.recovery.record_power_baseline(gpu_info.pci_bus_id, base_w)
-                                    _targets = {b.pci_bus_id: int(power_cap_w) for b in config.placement.gpus}
-                                    if callable(getattr(self.power_controller, "apply_power_limits", None)):
-                                        await self.power_controller.apply_power_limits(hw, _targets, record_recovery=True)
-                                    else:
-                                        for _pci, _w in _targets.items():
-                                            await self.power_controller.set_power_limit(hw, _pci, _w, record_recovery=True)
-                                elif (
-                                    power_cap_w is None
-                                    and prev_power_cap_w is not None
-                                    and baseline_power_w
-                                    and self.power_controller is not None
-                                    and self.power_controller.enabled
-                                ):
-                                    if callable(getattr(self.power_controller, "apply_power_limits", None)):
-                                        with contextlib.suppress(Exception):
-                                            await self.power_controller.apply_power_limits(hw, dict(baseline_power_w))
-                                    else:
-                                        for pci, watts in baseline_power_w.items():
+                        try:
+                            async with ephemeral_worker_session(
+                                workspace=self.workspace, config=trial_config, artifact=artifact, adapter=adapter,
+                                binary_path=binary_path, hw=hw, use_subprocess=self.nvml_backend is None,
+                                nvml_backend=self.nvml_backend, template_path=template_path, lora_paths=lora_paths,
+                                prefer_systemd=prefer_systemd, log_path=log_path, recovery=self.recovery,
+                                worker_id=ephemeral_id, gpu_uuids=gpu_uuids, check_endpoint=adapter.check_endpoint,
+                                timeout_s=startup_timeout,
+                            ) as handle:
+                                port = handle.port
+                                worker_task = handle.worker_task  # noqa: F841
+                                worker_stop = handle.stop_event  # noqa: F841
+                                pid_box = handle.pid_box
+                                sampler: _ActiveTrialSampler | None = None
+                                try:
+                                    # Apply optional power cap for this trial, or reset to baseline when transitioning
+                                    # from a capped trial back to an uncapped trial.
+                                    power_cap_w = trial["power_cap_w"]
+                                    if (
+                                        power_cap_w is not None
+                                        and self.power_controller is not None
+                                        and self.power_controller.enabled
+                                    ):
+                                        live_snap = await asyncio.to_thread(
+                                            _snapshot_gpu_metrics,
+                                            self.nvml_backend,
+                                            hw,
+                                            target_uuids,
+                                        )
+                                        for binding in config.placement.gpus:
+                                            gpu_info = hw.gpu_by_uuid(binding.gpu_uuid)
+                                            if gpu_info and gpu_info.pci_bus_id not in baseline_power_w:
+                                                live_lim = (live_snap.get(binding.gpu_uuid) or {}).get("power_limit_w")
+                                                base_w = (
+                                                    int(round(float(live_lim)))
+                                                    if live_lim is not None
+                                                    else (int(gpu_info.power_default_w) if gpu_info.power_default_w else None)
+                                                )
+                                                if base_w is not None:
+                                                    baseline_power_w[gpu_info.pci_bus_id] = base_w
+                                                    self.recovery.record_power_baseline(gpu_info.pci_bus_id, base_w)
+                                        _targets = {b.pci_bus_id: int(power_cap_w) for b in config.placement.gpus}
+                                        if callable(getattr(self.power_controller, "apply_power_limits", None)):
+                                            await self.power_controller.apply_power_limits(hw, _targets, record_recovery=True)
+                                        else:
+                                            for _pci, _w in _targets.items():
+                                                await self.power_controller.set_power_limit(hw, _pci, _w, record_recovery=True)
+                                    elif (
+                                        power_cap_w is None
+                                        and prev_power_cap_w is not None
+                                        and baseline_power_w
+                                        and self.power_controller is not None
+                                        and self.power_controller.enabled
+                                    ):
+                                        if callable(getattr(self.power_controller, "apply_power_limits", None)):
                                             with contextlib.suppress(Exception):
-                                                await self.power_controller.set_power_limit(hw, pci, watts)
-                                prev_power_cap_w = int(power_cap_w) if power_cap_w is not None else None
+                                                await self.power_controller.apply_power_limits(hw, dict(baseline_power_w))
+                                        else:
+                                            for pci, watts in baseline_power_w.items():
+                                                with contextlib.suppress(Exception):
+                                                    await self.power_controller.set_power_limit(hw, pci, watts)
+                                    prev_power_cap_w = int(power_cap_w) if power_cap_w is not None else None
 
-                                worker_pid = pid_box[0] if pid_box else None
-                                startup_rss = await asyncio.to_thread(_measure_process_rss_mib, worker_pid)
-                                gpu_start = await asyncio.to_thread(
-                                    lambda wp=worker_pid: _snapshot_gpu_metrics(
-                                        self.nvml_backend,
-                                        hw,
-                                        target_uuids,
-                                        worker_pids=_collect_pid_tree(wp),
+                                    worker_pid = pid_box[0] if pid_box else None
+                                    startup_rss = await asyncio.to_thread(_measure_process_rss_mib, worker_pid)
+                                    gpu_start = await asyncio.to_thread(
+                                        lambda wp=worker_pid: _snapshot_gpu_metrics(
+                                            self.nvml_backend,
+                                            hw,
+                                            target_uuids,
+                                            worker_pids=_collect_pid_tree(wp),
+                                        )
                                     )
-                                )
-                                sampler = _ActiveTrialSampler(
-                                    nvml=self.nvml_backend,
-                                    hw=hw,
-                                    target_uuids=target_uuids,
-                                    worker_pid=worker_pid,
-                                    interval_s=0.15,
-                                    initial_gpu=gpu_start,
-                                    initial_rss_mib=startup_rss,
-                                )
-                                sampler.start()
-
-                                ttfts: list[float] = []
-                                prefills: list[float] = []
-                                decodes: list[float] = []
-                                walls: list[float] = []
-                                eng_prefill: float | None = None
-                                eng_decode: float | None = None
-                                eng_prompt_ms: float | None = None
-                                last_output = ""
-
-                                base_url = f"http://127.0.0.1:{port}"
-                                fill_tokens = int(trial["prompt_fill_tokens"])
-                                trial_concurrency = max(1, int(trial.get("concurrency") or 1))
-                                request_model = adapter.upstream_model_name(trial_config, artifact) or trial_config.config_id
-
-                                # Optional warmup pass before timed passes
-                                if warmup_tokens > 0:
-                                    warmup_prompt, _ = make_cold_prompt(
-                                        min(max(32, fill_tokens), 256),
-                                        seed=0,
-                                        max_n_ctx=trial_config.runtime.n_ctx,
-                                        gen_tokens=warmup_tokens,
+                                    sampler = _ActiveTrialSampler(
+                                        nvml=self.nvml_backend,
+                                        hw=hw,
+                                        target_uuids=target_uuids,
+                                        worker_pid=worker_pid,
+                                        interval_s=0.15,
+                                        initial_gpu=gpu_start,
+                                        initial_rss_mib=startup_rss,
                                     )
-                                    await measure_sse_completion(
-                                        base_url=base_url,
-                                        model=request_model,
-                                        prompt=warmup_prompt,
-                                        max_tokens=warmup_tokens,
-                                        estimated_prompt_tokens=min(max(32, fill_tokens), 256),
-                                        adapter=adapter,
-                                    )
+                                    sampler.start()
 
-                                # Cold Prefill passes (cache-busted with unique random nonce each pass)
-                                for p_idx in range(passes):
-                                    if trial_concurrency > 1:
-                                        async def _one_req(
-                                            r_idx: int,
-                                            _p_idx: int = p_idx,
-                                            _fill_tokens: int = fill_tokens,
-                                            _n_ctx: int = trial_config.runtime.n_ctx,
-                                            _base_url: str = base_url,
-                                            _model: str = request_model,
-                                        ) -> Any:
-                                            p_text, _n = make_cold_prompt(
-                                                _fill_tokens,
-                                                seed=42 + (_p_idx * 100) + r_idx,
-                                                max_n_ctx=_n_ctx,
+                                    ttfts: list[float] = []
+                                    prefills: list[float] = []
+                                    decodes: list[float] = []
+                                    walls: list[float] = []
+                                    eng_prefill: float | None = None
+                                    eng_decode: float | None = None
+                                    eng_prompt_ms: float | None = None
+                                    last_output = ""
+
+                                    base_url = f"http://127.0.0.1:{port}"
+                                    fill_tokens = int(trial["prompt_fill_tokens"])
+                                    trial_concurrency = max(1, int(trial.get("concurrency") or 1))
+                                    request_model = adapter.upstream_model_name(trial_config, artifact) or trial_config.config_id
+
+                                    # Optional warmup pass before timed passes
+                                    if warmup_tokens > 0:
+                                        warmup_prompt, _ = make_cold_prompt(
+                                            min(max(32, fill_tokens), 256),
+                                            seed=0,
+                                            max_n_ctx=trial_config.runtime.n_ctx,
+                                            gen_tokens=warmup_tokens,
+                                        )
+                                        await measure_sse_completion(
+                                            base_url=base_url,
+                                            model=request_model,
+                                            prompt=warmup_prompt,
+                                            max_tokens=warmup_tokens,
+                                            estimated_prompt_tokens=min(max(32, fill_tokens), 256),
+                                            adapter=adapter,
+                                        )
+
+                                    # Cold Prefill passes (cache-busted with unique random nonce each pass)
+                                    for p_idx in range(passes):
+                                        if trial_concurrency > 1:
+                                            async def _one_req(
+                                                r_idx: int,
+                                                _p_idx: int = p_idx,
+                                                _fill_tokens: int = fill_tokens,
+                                                _n_ctx: int = trial_config.runtime.n_ctx,
+                                                _base_url: str = base_url,
+                                                _model: str = request_model,
+                                            ) -> Any:
+                                                p_text, _n = make_cold_prompt(
+                                                    _fill_tokens,
+                                                    seed=42 + (_p_idx * 100) + r_idx,
+                                                    max_n_ctx=_n_ctx,
+                                                    gen_tokens=gen_tokens,
+                                                )
+                                                return await measure_sse_completion(
+                                                    base_url=_base_url,
+                                                    model=_model,
+                                                    prompt=p_text,
+                                                    max_tokens=gen_tokens,
+                                                    estimated_prompt_tokens=_fill_tokens,
+                                                    adapter=adapter,
+                                                )
+
+                                            results = await asyncio.gather(
+                                                *(_one_req(r_idx) for r_idx in range(trial_concurrency))
+                                            )
+                                            for res in results:
+                                                ttfts.append(res.client_ttft_ms)
+                                                prefills.append(res.client_effective_prefill_tps)
+                                                decodes.append(res.client_decode_tps)
+                                                walls.append(res.client_wall_tps)
+                                                last_output = res.output_text
+                                                if res.engine_timings:
+                                                    eng_prefill = res.engine_timings.prefill_tps
+                                                    eng_decode = res.engine_timings.decode_tps
+                                                    eng_prompt_ms = res.engine_timings.prompt_eval_ms
+                                        else:
+                                            prompt_text, _nonce = make_cold_prompt(
+                                                fill_tokens,
+                                                seed=42 + p_idx,
+                                                max_n_ctx=trial_config.runtime.n_ctx,
                                                 gen_tokens=gen_tokens,
                                             )
-                                            return await measure_sse_completion(
-                                                base_url=_base_url,
-                                                model=_model,
-                                                prompt=p_text,
+                                            res = await measure_sse_completion(
+                                                base_url=base_url,
+                                                model=request_model,
+                                                prompt=prompt_text,
                                                 max_tokens=gen_tokens,
-                                                estimated_prompt_tokens=_fill_tokens,
+                                                estimated_prompt_tokens=fill_tokens,
                                                 adapter=adapter,
                                             )
-
-                                        results = await asyncio.gather(
-                                            *(_one_req(r_idx) for r_idx in range(trial_concurrency))
-                                        )
-                                        for res in results:
                                             ttfts.append(res.client_ttft_ms)
                                             prefills.append(res.client_effective_prefill_tps)
                                             decodes.append(res.client_decode_tps)
@@ -712,164 +744,147 @@ class BenchmarkRunner:
                                                 eng_prefill = res.engine_timings.prefill_tps
                                                 eng_decode = res.engine_timings.decode_tps
                                                 eng_prompt_ms = res.engine_timings.prompt_eval_ms
-                                    else:
-                                        prompt_text, _nonce = make_cold_prompt(
+
+                                    # Optional separate Prefix-Cache Restore phase
+                                    prefix_restore_ttft: float | None = None
+                                    if measure_prefix:
+                                        shared_prompt = build_corpus_prompt(
                                             fill_tokens,
-                                            seed=42 + p_idx,
+                                            seed=777,
+                                            nonce="fixed-prefix",
                                             max_n_ctx=trial_config.runtime.n_ctx,
-                                            gen_tokens=gen_tokens,
+                                            gen_tokens=16,
                                         )
-                                        res = await measure_sse_completion(
+                                        await measure_sse_completion(
                                             base_url=base_url,
                                             model=request_model,
-                                            prompt=prompt_text,
-                                            max_tokens=gen_tokens,
+                                            prompt=shared_prompt,
+                                            max_tokens=16,
                                             estimated_prompt_tokens=fill_tokens,
                                             adapter=adapter,
                                         )
-                                        ttfts.append(res.client_ttft_ms)
-                                        prefills.append(res.client_effective_prefill_tps)
-                                        decodes.append(res.client_decode_tps)
-                                        walls.append(res.client_wall_tps)
-                                        last_output = res.output_text
-                                        if res.engine_timings:
-                                            eng_prefill = res.engine_timings.prefill_tps
-                                            eng_decode = res.engine_timings.decode_tps
-                                            eng_prompt_ms = res.engine_timings.prompt_eval_ms
+                                        restore_res = await measure_sse_completion(
+                                            base_url=base_url,
+                                            model=request_model,
+                                            prompt=shared_prompt,
+                                            max_tokens=16,
+                                            estimated_prompt_tokens=fill_tokens,
+                                            adapter=adapter,
+                                        )
+                                        prefix_restore_ttft = restore_res.client_ttft_ms
 
-                                # Optional separate Prefix-Cache Restore phase
-                                prefix_restore_ttft: float | None = None
-                                if measure_prefix:
-                                    shared_prompt = build_corpus_prompt(
-                                        fill_tokens,
-                                        seed=777,
-                                        nonce="fixed-prefix",
-                                        max_n_ctx=trial_config.runtime.n_ctx,
-                                        gen_tokens=16,
-                                    )
-                                    await measure_sse_completion(
-                                        base_url=base_url,
-                                        model=request_model,
-                                        prompt=shared_prompt,
-                                        max_tokens=16,
-                                        estimated_prompt_tokens=fill_tokens,
-                                        adapter=adapter,
-                                    )
-                                    restore_res = await measure_sse_completion(
-                                        base_url=base_url,
-                                        model=request_model,
-                                        prompt=shared_prompt,
-                                        max_tokens=16,
-                                        estimated_prompt_tokens=fill_tokens,
-                                        adapter=adapter,
-                                    )
-                                    prefix_restore_ttft = restore_res.client_ttft_ms
-
-                                # Stop active sampler before sanity gate so active power averages aren't diluted
-                                await sampler.sample_once()
-                                await sampler.stop()
-                                peak_rss = max(startup_rss, sampler.peak_rss_mib)
-                                peak_gpu = sampler.peak_gpu
-
-                                # 1-second output-sanity gate
-                                sanity_passed: int | None = None
-                                sanity_details: str | None = None
-                                if do_sanity:
-                                    sanity = await run_sanity_gate(
-                                        base_url=base_url,
-                                        model=request_model,
-                                        sample_output=last_output,
-                                        config=trial_config,
-                                    )
-                                    sanity_passed = 1 if sanity.passed else 0
-                                    sanity_details = json.dumps(sanity.details)
-                                    if sanity.passed:
-                                        sanity_passed_count += 1
-                                    else:
-                                        sanity_failed_count += 1
-
-                                speculative_meta: dict[str, Any] | None = None
-                                if trial_config.runtime.enable_drafter:
-                                    ov = trial_config.runtime.engine_config_overrides
-                                    speculative_meta = {
-                                        "drafter": Path(trial_config.runtime.drafter_path).name
-                                        if trial_config.runtime.drafter_path
-                                        else (Path(artifact.drafter_path).name if artifact.drafter_path else None),
-                                        "spec_type": ov.get("spec_type"),
-                                        "spec_tree": ov.get("spec_tree"),
-                                        "spec_draft_n_max": ov.get("spec_draft_n_max"),
-                                    }
-
-                                med_decode = round(statistics.median(decodes), 3)
-                                total_power_w = sampler.total_active_power_w()
-                                toks_per_watt = (
-                                    round(med_decode / total_power_w, 4) if total_power_w > 0 else None
-                                )
-
-                                await self.bench_repo.update_trial(
-                                    trial_id,
-                                    status="passed",
-                                    client_ttft_ms=round(statistics.median(ttfts), 3),
-                                    client_effective_prefill_tps=round(statistics.median(prefills), 3),
-                                    client_decode_tps=med_decode,
-                                    client_wall_tps=round(statistics.median(walls), 3),
-                                    engine_prefill_tps=eng_prefill,
-                                    engine_decode_tps=eng_decode,
-                                    engine_prompt_eval_ms=eng_prompt_ms,
-                                    prefix_restore_ttft_ms=prefix_restore_ttft,
-                                    host_startup_rss_mib=startup_rss,
-                                    host_peak_rss_mib=peak_rss,
-                                    host_peak_rss_delta_mib=max(0, peak_rss - startup_rss),
-                                    toks_per_watt=toks_per_watt,
-                                    sanity_passed=sanity_passed,
-                                    sanity_details_json=sanity_details,
-                                    speculative_json=json.dumps(speculative_meta) if speculative_meta else None,
-                                    finished_at=utc_now_iso(),
-                                )
-                                await self.bench_repo.upsert_trial_gpu_metrics(
-                                    trial_id, sampler.gpu_metric_rows()
-                                )
-                                trial_pool_peaks = _map_gpu_peaks_to_pools(
-                                    peak_gpu, trial_config, hw, peak_rss_mib=peak_rss
-                                )
-                                for pool_name, peak_val in trial_pool_peaks.items():
-                                    run_peak_by_pool[pool_name] = max(run_peak_by_pool.get(pool_name, 0), peak_val)
-                                completed_count += 1
-
-                                # Mode B (speed_floor): track sweet spot & stop expanding once decode drops below floor
-                                if is_mode_b and speed_floor_tps is not None:
-                                    if med_decode >= speed_floor_tps:
-                                        best_mode_b_n_ctx = int(trial["n_ctx"])
-                                        best_mode_b_decode_tps = med_decode
-                                    else:
-                                        mode_b_stopped_early = True
-                                        for rem_trial in trials[trial_idx + 1 :]:
-                                            if rem_trial["status"] not in ("passed", "failed", "oom", "skipped"):
-                                                await self.bench_repo.update_trial(
-                                                    rem_trial["trial_id"],
-                                                    status="skipped",
-                                                    error_reason=(
-                                                        f"Below speed floor ({med_decode:.2f} < "
-                                                        f"{speed_floor_tps:.2f} tok/s)"
-                                                    ),
-                                                    finished_at=utc_now_iso(),
-                                                )
-                                        break
-                            except asyncio.CancelledError:
-                                await self.bench_repo.update_trial(trial_id, status="cancelled", error_reason="Sweep cancelled", finished_at=utc_now_iso())
-                                await self.bench_repo.update_run_status(run_id, "cancelled")
-                                raise
-                            except Exception as exc:
-                                failed_count += 1
-                                await self.bench_repo.update_trial(
-                                    trial_id,
-                                    status="failed",
-                                    error_reason=str(exc),
-                                    finished_at=utc_now_iso(),
-                                )
-                            finally:
-                                if sampler is not None:
+                                    # Stop active sampler before sanity gate so active power averages aren't diluted
+                                    await sampler.sample_once()
                                     await sampler.stop()
+                                    peak_rss = max(startup_rss, sampler.peak_rss_mib)
+                                    peak_gpu = sampler.peak_gpu
+
+                                    # 1-second output-sanity gate
+                                    sanity_passed: int | None = None
+                                    sanity_details: str | None = None
+                                    if do_sanity:
+                                        sanity = await run_sanity_gate(
+                                            base_url=base_url,
+                                            model=request_model,
+                                            sample_output=last_output,
+                                            config=trial_config,
+                                        )
+                                        sanity_passed = 1 if sanity.passed else 0
+                                        sanity_details = json.dumps(sanity.details)
+                                        if sanity.passed:
+                                            sanity_passed_count += 1
+                                        else:
+                                            sanity_failed_count += 1
+
+                                    speculative_meta: dict[str, Any] | None = None
+                                    if trial_config.runtime.enable_drafter:
+                                        ov = trial_config.runtime.engine_config_overrides
+                                        speculative_meta = {
+                                            "drafter": Path(trial_config.runtime.drafter_path).name
+                                            if trial_config.runtime.drafter_path
+                                            else (Path(artifact.drafter_path).name if artifact.drafter_path else None),
+                                            "spec_type": ov.get("spec_type"),
+                                            "spec_tree": ov.get("spec_tree"),
+                                            "spec_draft_n_max": ov.get("spec_draft_n_max"),
+                                        }
+
+                                    med_decode = round(statistics.median(decodes), 3)
+                                    total_power_w = sampler.total_active_power_w()
+                                    toks_per_watt = (
+                                        round(med_decode / total_power_w, 4) if total_power_w > 0 else None
+                                    )
+
+                                    await self.bench_repo.update_trial(
+                                        trial_id,
+                                        status="passed",
+                                        client_ttft_ms=round(statistics.median(ttfts), 3),
+                                        client_effective_prefill_tps=round(statistics.median(prefills), 3),
+                                        client_decode_tps=med_decode,
+                                        client_wall_tps=round(statistics.median(walls), 3),
+                                        engine_prefill_tps=eng_prefill,
+                                        engine_decode_tps=eng_decode,
+                                        engine_prompt_eval_ms=eng_prompt_ms,
+                                        prefix_restore_ttft_ms=prefix_restore_ttft,
+                                        host_startup_rss_mib=startup_rss,
+                                        host_peak_rss_mib=peak_rss,
+                                        host_peak_rss_delta_mib=max(0, peak_rss - startup_rss),
+                                        toks_per_watt=toks_per_watt,
+                                        sanity_passed=sanity_passed,
+                                        sanity_details_json=sanity_details,
+                                        speculative_json=json.dumps(speculative_meta) if speculative_meta else None,
+                                        finished_at=utc_now_iso(),
+                                    )
+                                    await self.bench_repo.upsert_trial_gpu_metrics(
+                                        trial_id, sampler.gpu_metric_rows()
+                                    )
+                                    trial_pool_peaks = _map_gpu_peaks_to_pools(
+                                        peak_gpu, trial_config, hw, peak_rss_mib=peak_rss
+                                    )
+                                    for pool_name, peak_val in trial_pool_peaks.items():
+                                        run_peak_by_pool[pool_name] = max(run_peak_by_pool.get(pool_name, 0), peak_val)
+                                    completed_count += 1
+
+                                    # Mode B (speed_floor): track sweet spot & stop expanding once decode drops below floor
+                                    if is_mode_b and speed_floor_tps is not None:
+                                        if med_decode >= speed_floor_tps:
+                                            best_mode_b_n_ctx = int(trial["n_ctx"])
+                                            best_mode_b_decode_tps = med_decode
+                                        else:
+                                            mode_b_stopped_early = True
+                                            for rem_trial in trials[trial_idx + 1 :]:
+                                                if rem_trial["status"] not in ("passed", "failed", "oom", "skipped"):
+                                                    await self.bench_repo.update_trial(
+                                                        rem_trial["trial_id"],
+                                                        status="skipped",
+                                                        error_reason=(
+                                                            f"Below speed floor ({med_decode:.2f} < "
+                                                            f"{speed_floor_tps:.2f} tok/s)"
+                                                        ),
+                                                        finished_at=utc_now_iso(),
+                                                    )
+                                            break
+                                except asyncio.CancelledError:
+                                    await self.bench_repo.update_trial(trial_id, status="cancelled", error_reason="Sweep cancelled", finished_at=utc_now_iso())
+                                    await self.bench_repo.update_run_status(run_id, "cancelled")
+                                    raise
+                                except Exception as exc:
+                                    failed_count += 1
+                                    await self.bench_repo.update_trial(
+                                        trial_id,
+                                        status="failed",
+                                        error_reason=str(exc),
+                                        finished_at=utc_now_iso(),
+                                    )
+                                finally:
+                                    if sampler is not None:
+                                        await sampler.stop()
+                        except asyncio.CancelledError:
+                            await self.bench_repo.update_trial(trial_id, status="cancelled", error_reason="Sweep cancelled", finished_at=utc_now_iso())
+                            await self.bench_repo.update_run_status(run_id, "cancelled")
+                            raise
+                        except Exception as exc:
+                            failed_count += 1
+                            await self.bench_repo.update_trial(trial_id, status="failed", error_reason=str(exc), finished_at=utc_now_iso())
 
                     final_status = "completed" if completed_count > 0 or failed_count == 0 else "failed"
                     calibrated_caps: dict[str, int] = {}

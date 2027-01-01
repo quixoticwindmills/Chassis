@@ -61,7 +61,7 @@ _free_port = find_free_loopback_port
 
 
 async def _wait_http_ok(url: str, *, headers: dict[str, str] | None = None, timeout_s: float = 15.0) -> bool:
-    return await wait_for_http_ready(url, headers=headers, timeout_s=timeout_s, raise_on_timeout=False)
+    return await wait_for_http_ready(url, headers=headers, timeout_s=timeout_s, raise_on_timeout=False, expected_status=200)
 
 
 async def run_engine_canary(
@@ -93,6 +93,8 @@ async def run_engine_canary(
             owner="chassis:update",
             pause_all=lease_manager is None,
             ttl_s=600.0,
+            suppress_pause_errors=True,
+            release_reason="canary_complete",
         ),
         ephemeral_worker_session(
             workspace=workspace,
@@ -111,6 +113,7 @@ async def run_engine_canary(
             check_endpoint=adapter.check_endpoint,
             timeout_s=float(getattr(adapter, "startup_timeout_s", 30.0)),
             raise_on_timeout=False,
+            expected_status=200,
         ) as handle
     ):
         base_url = handle.base_url

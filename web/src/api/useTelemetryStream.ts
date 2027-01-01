@@ -6,7 +6,7 @@ import type {
   RouterStatus,
   VramDriftAlert,
 } from "../types/chassis";
-import { notifyAuthRequired } from "./client";
+import { notifyAuthRequired, onAuthRequired } from "./client";
 
 export interface TelemetrySnapshot {
   ts: number;
@@ -46,6 +46,7 @@ let downloads: Record<string, DownloadJob> = {};
 const metricsListeners = new Set<() => void>();
 const routerListeners = new Set<() => void>();
 const downloadListeners = new Set<() => void>();
+const dismissedDownloadIds = new Set<string>();
 const emit = (s: Set<() => void>) => s.forEach((fn) => fn());
 const subscribe = (s: Set<() => void>) => (fn: () => void) => {
   s.add(fn);
@@ -71,7 +72,20 @@ function setDownloads(next: Record<string, DownloadJob>) {
   emit(downloadListeners);
 }
 
+export function isDownloadDismissed(jobId: string): boolean {
+  return dismissedDownloadIds.has(jobId);
+}
+
+export function markTelemetryAuthBlocked(): void {
+  setRouter({ ...router, connected: false, authBlocked: true });
+}
+
+export function setRouterPendingStaged(value: boolean | null): void {
+  setRouter({ ...router, pendingStaged: value });
+}
+
 export function dismissDownload(jobId: string): void {
+  dismissedDownloadIds.add(jobId);
   if (!(jobId in downloads)) return;
   const next = { ...downloads };
   delete next[jobId];
@@ -85,9 +99,19 @@ export function useTelemetryConnection(authRevision = 0): void {
     let retryTimer: number | null = null;
     let backoff = 1500;
     // Clear stale state on auth change / (re)connect.
-    setRouter({ ...router, connected: false, authBlocked: false });
+    setRouter({ ...router, connected: false, authBlocked: false, routerLive: null, pendingStaged: null });
     setMetrics({ host: null, gpus: {}, history: [], vramDriftAlerts: [] });
     setDownloads({});
+    const unsubscribeAuth = onAuthRequired(() => {
+      if (closed) return;
+      closed = true;
+      if (retryTimer !== null) {
+        window.clearTimeout(retryTimer);
+        retryTimer = null;
+      }
+      ws?.close();
+      markTelemetryAuthBlocked();
+    });
 
     const schedule = () => {
       if (closed) return;
@@ -106,17 +130,21 @@ export function useTelemetryConnection(authRevision = 0): void {
     function connect() {
       if (closed) return;
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+      let sock: WebSocket;
       try {
-        ws = new WebSocket(`${proto}//${window.location.host}/api/v1/stream`);
+        sock = new WebSocket(`${proto}//${window.location.host}/api/v1/stream`);
       } catch {
         schedule();
         return;
       }
-      ws.onopen = () => {
+      ws = sock;
+      sock.onopen = () => {
+        if (closed || sock !== ws) return;
         backoff = 1500;
         setRouter({ ...router, connected: true, authBlocked: false });
       };
-      ws.onmessage = (ev) => {
+      sock.onmessage = (ev) => {
+        if (closed || sock !== ws) return;
         try {
           const msg = JSON.parse(ev.data as string) as Record<string, unknown>;
           if (msg.type === "hello") {
@@ -174,8 +202,8 @@ export function useTelemetryConnection(authRevision = 0): void {
           // ignore malformed frames
         }
       };
-      ws.onclose = (ev) => {
-        if (closed) return;
+      sock.onclose = (ev) => {
+        if (closed || sock !== ws) return;
         setRouter({ ...router, connected: false });
         if (ev.code === 4403) {
           const isAuth = !ev.reason || /auth|token|login|session/i.test(ev.reason);
@@ -188,6 +216,7 @@ export function useTelemetryConnection(authRevision = 0): void {
           }
           return;
         }
+        if (router.authBlocked) return;
         schedule();
       };
     }
@@ -198,6 +227,7 @@ export function useTelemetryConnection(authRevision = 0): void {
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       closed = true;
+      unsubscribeAuth();
       window.removeEventListener("online", fastReconnect);
       document.removeEventListener("visibilitychange", onVisibility);
       if (retryTimer !== null) window.clearTimeout(retryTimer);

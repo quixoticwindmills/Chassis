@@ -1,4 +1,4 @@
-import { useEffect, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useRef, type CSSProperties, type ReactNode } from "react";
 import { X } from "lucide-react";
 
 export interface ModalProps {
@@ -13,6 +13,16 @@ export interface ModalProps {
   ariaLabel?: string;
 }
 
+const modalStack: Array<() => void> = [];
+function onModalEscape(e: KeyboardEvent) {
+  if (e.key !== "Escape" || e.defaultPrevented) return;
+  const top = modalStack[modalStack.length - 1];
+  if (!top) return;
+  e.preventDefault();
+  e.stopPropagation();
+  top();
+}
+
 export function Modal({
   title,
   subtitle,
@@ -24,16 +34,18 @@ export function Modal({
   backdropClassName = "fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4",
   ariaLabel,
 }: ModalProps) {
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        onClose();
-      }
+    const close = () => onCloseRef.current();
+    modalStack.push(close);
+    if (modalStack.length === 1) window.addEventListener("keydown", onModalEscape);
+    return () => {
+      const idx = modalStack.lastIndexOf(close);
+      if (idx >= 0) modalStack.splice(idx, 1);
+      if (modalStack.length === 0) window.removeEventListener("keydown", onModalEscape);
     };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [onClose]);
+  }, []);
 
   return (
     <div
@@ -45,7 +57,7 @@ export function Modal({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className={`w-full ${maxWidthClass} ${contentClassName}`} style={contentStyle}>
+      <div className={`w-full ${maxWidthClass} ${contentClassName} max-h-[90vh] overflow-y-auto`} style={contentStyle}>
         {title && (
           <div className="flex items-start justify-between gap-2">
             <div className="min-w-0">

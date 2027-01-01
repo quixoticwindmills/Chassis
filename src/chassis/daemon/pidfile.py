@@ -2,10 +2,8 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
 import os
-import signal
 import subprocess
 import sys
 import time
@@ -128,20 +126,6 @@ def status_dict(workspace: Workspace) -> dict[str, Any]:
         "log_file": str(daemon_log_path(workspace)),
     }
 
-
-def _terminate(pid: int, sig: int) -> None:
-    if os.name == "posix":
-        with contextlib.suppress(ProcessLookupError):
-            os.kill(pid, sig)
-    else:
-        try:
-            import psutil
-            if sig == signal.SIGTERM:
-                psutil.Process(pid).terminate()
-            else:
-                psutil.Process(pid).kill()
-        except Exception:
-            pass
 
 
 def stop_record(workspace: Workspace, *, grace_s: float = 10.0) -> dict[str, Any]:

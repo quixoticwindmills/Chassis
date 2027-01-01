@@ -207,7 +207,7 @@ export function LaunchpadPage(props: LaunchpadPageProps) {
       (r) =>
         r.source !== "community" &&
         r.engine === config.engine_component &&
-        artifact ? artifactMatchesMatrixRow(artifact, r) : false,
+        Boolean(artifact && artifactMatchesMatrixRow(artifact, r)),
     );
     return {
       artifact,

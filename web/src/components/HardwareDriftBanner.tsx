@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { AlertTriangle } from "lucide-react";
 import { api } from "../api/client";
 import type { SystemStatus } from "../types/chassis";
@@ -17,6 +18,7 @@ export function HardwareDriftBanner({
   rescanning = false,
   showFallbackNote = true,
 }: HardwareDriftBannerProps) {
+  const [busyConfigId, setBusyConfigId] = useState<string | null>(null);
   if (!systemStatus?.boot_drift?.drifted) return null;
   const rawAffected = systemStatus.boot_drift.affected_configs;
   const affectedConfigIds = Array.isArray(rawAffected)
@@ -51,17 +53,21 @@ export function HardwareDriftBanner({
           <button
             key={sid}
             type="button"
+            disabled={busyConfigId === sid}
             onClick={async () => {
+              setBusyConfigId(sid);
               try {
                 const res = await api.recalibrateConfig(sid);
                 onToast?.(`Queued recalibration for ${sid} (${res.run_id})`);
               } catch (err) {
                 onToast?.(`Recalibration failed: ${err instanceof Error ? err.message : String(err)}`);
+              } finally {
+                setBusyConfigId((cur) => (cur === sid ? null : cur));
               }
             }}
-            className="px-3 py-1.5 rounded-lg ch-btn-primary font-medium"
+            className="px-3 py-1.5 rounded-lg ch-btn-primary font-medium disabled:opacity-60"
           >
-            Recalibrate {sid}
+            {busyConfigId === sid ? "Queueing…" : `Recalibrate ${sid}`}
           </button>
         ))}
         <button

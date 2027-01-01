@@ -531,7 +531,7 @@ class DeclarativeEngineAdapter:
         raw_abliteration = config.runtime.abliteration_path
         effective_abliteration_path = (
             str(Path(raw_abliteration).resolve())
-            if raw_abliteration and raw_abliteration not in ("auto", "")
+            if config.runtime.enable_abliteration and raw_abliteration and raw_abliteration not in ("auto", "")
             else None
         )
         ro_binds = self._collect_ro_binds(

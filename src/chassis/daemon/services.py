@@ -148,7 +148,7 @@ async def run_component_doctor(state: Any, component: str) -> dict[str, Any]:
     }
 
 
-_FINISHED = {"failed", "complete", "completed", "success", "succeeded", "cancelled", "canceled", "ready", "installed"}
+_FINISHED = {"failed", "complete", "completed", "success", "succeeded", "cancelled", "canceled", "ready", "installed", "done", "warn", "skipped"}
 
 
 class EngineInstallJobRegistry:

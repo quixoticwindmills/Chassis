@@ -135,4 +135,3 @@ def diff_config_schema(old_cfg: dict[str, Any], new_cfg: dict[str, Any]) -> dict
         "type_changed_keys": type_changed,
         "passed": len(removed) == 0 and len(type_changed) == 0,
     }
-

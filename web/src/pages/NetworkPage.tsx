@@ -173,8 +173,10 @@ export function NetworkPage({ settings, onSaveSettings, onSignedOut, onToast }: 
       const res = await api.createRouterApiKey(custom?.trim() || null);
       setCustomRouterKey("");
       setRevealedRouterKey(res.key);
-      setDraft((prev) => ({ ...prev, router_auth_enabled: true }));
+      const next = { ...draft, router_auth_enabled: true };
+      setDraft(next);
       await loadAuth();
+      await onSaveSettings(next).catch(() => {});
       onToast("Added router API key to config/auth.yaml");
     } catch (err) {
       onToast(`Failed to add router key: ${err instanceof Error ? err.message : String(err)}`);
@@ -564,6 +566,7 @@ export function NetworkPage({ settings, onSaveSettings, onSignedOut, onToast }: 
           <div className="flex flex-wrap gap-2">
             <input
               type="password"
+              disabled={authStatus?.authenticated_via === "lan_open"}
               value={customAdminToken}
               onChange={(e) => setCustomAdminToken(e.target.value)}
               placeholder="Set a specific CHASSIS_ADMIN_TOKEN..."
@@ -571,7 +574,7 @@ export function NetworkPage({ settings, onSaveSettings, onSignedOut, onToast }: 
             />
             <button
               type="button"
-              disabled={!customAdminToken.trim()}
+              disabled={!customAdminToken.trim() || authStatus?.authenticated_via === "lan_open"}
               onClick={() => void handleSaveAdminToken({ token: customAdminToken.trim() })}
               className="px-3 py-1.5 rounded-lg ch-btn font-medium"
             >

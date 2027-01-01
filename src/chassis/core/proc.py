@@ -79,14 +79,16 @@ def is_pid_alive(
             return False
         if expected_start_time is None:
             return True
-        if float(expected_start_time) > 1e9:  # epoch timestamp
+        if float(starttime) == float(expected_start_time):
+            return True
+        if float(expected_start_time) > 1e9:  # epoch timestamp fallback
             try:
                 import psutil
 
                 return abs(psutil.Process(pid).create_time() - float(expected_start_time)) <= tolerance_s
             except Exception:
                 return False
-        return abs(float(starttime) - float(expected_start_time)) <= max(0.0, tolerance_s)
+        return False
 
     if os.name == "posix":
         try:

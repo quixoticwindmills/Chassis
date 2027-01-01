@@ -435,10 +435,10 @@ export function ModelsPage({
           next[jobId] = { ...prev[jobId], status: "cancelled" };
         } else {
           delete next[jobId];
-          dismissDownload(jobId);
         }
         return next;
       });
+      if (!res.cancelled) dismissDownload(jobId);
       onToast(res.cancelled ? `Cancelled download ${jobId}` : `Removed download ${jobId}`);
     } catch (err) {
       onToast(`Download action failed: ${err instanceof Error ? err.message : String(err)}`);

@@ -28,6 +28,7 @@ interface RigPageProps {
   onRescanHardware: () => Promise<void>;
   onActivatePowerProfile?: (profileId: string) => Promise<void>;
   onGoToSettings: () => void;
+  onToast?: (msg: string) => void;
 }
 
 export function RigPage({
@@ -37,6 +38,7 @@ export function RigPage({
   onRescanHardware,
   onActivatePowerProfile,
   onGoToSettings,
+  onToast,
 }: RigPageProps) {
   const { host: liveHost, gpus: liveGpus, history: telemetryHistory } = useTelemetryMetrics();
   const [showLogs, setShowLogs] = useState(false);
@@ -305,7 +307,7 @@ export function RigPage({
         </div>
       )}
 
-      <HardwareDriftBanner systemStatus={systemStatus} onRescanHardware={handleRescan} rescanning={rescanning} showFallbackNote={false} />
+      <HardwareDriftBanner systemStatus={systemStatus} onRescanHardware={handleRescan} onToast={onToast} rescanning={rescanning} showFallbackNote={false} />
 
       {/* Apollo Flashbang-style Segmented Memory Capacity Bars */}
       <div className="space-y-3">
