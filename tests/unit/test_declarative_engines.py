@@ -668,3 +668,27 @@ def test_builtin_manifest_fixes() -> None:
     basalt_amp = reg.get_manifest("strata:basalt-ampere")
     for strat in basalt_amp.provisioning.strategies:
         assert strat.cuda_arch_override is None
+
+
+def test_abliteration_path_bound_in_ro_binds(tmp_path: Path) -> None:
+    registry = build_registry()
+    companion = tmp_path / "vector.gguf"
+    companion.write_bytes(b"vector")
+    spec, companion = _build_llama_launch_spec(
+        registry, tmp_path, "llama.cpp:baseline",
+        ConfigRuntime(enable_abliteration=True, abliteration_mode="control_vector",
+                      abliteration_path=str(companion), abliteration_scale=1.0),
+    )
+    assert str(companion.resolve()) in spec.ro_bind_paths
+    # "auto" and missing files are not bound
+    auto_spec, _ = _build_llama_launch_spec(
+        registry, tmp_path, "llama.cpp:baseline",
+        ConfigRuntime(enable_abliteration=True, abliteration_path="auto"),
+    )
+    assert "auto" not in auto_spec.ro_bind_paths
+    missing = tmp_path / "nope.gguf"
+    miss_spec, _ = _build_llama_launch_spec(
+        registry, tmp_path, "llama.cpp:baseline",
+        ConfigRuntime(enable_abliteration=True, abliteration_path=str(missing)),
+    )
+    assert str(missing.resolve()) not in miss_spec.ro_bind_paths

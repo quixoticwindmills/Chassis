@@ -116,7 +116,7 @@ export function ServingDrawer({
   if (!open) return null;
 
   const settings = settingsProp;
-  const powerEnabled = Boolean(settings?.power_enabled || systemStatusProp?.power_enabled);
+  const powerEnabled = Boolean(systemStatusProp?.power_enabled);
 
   const routerRunning = Boolean(
     (routerStatus?.process.running || routerStatus?.live.connected) &&

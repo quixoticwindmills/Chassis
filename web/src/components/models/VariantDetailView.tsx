@@ -9,7 +9,7 @@ import type {
   RolesConfig,
   RunConfig,
 } from "../../types/chassis";
-import { compatibleEnginesForFormat, fmtBytesGiB, fmtCtx, fmtGiB, hfFileUrl, hfRepoUrl } from "../../utils/format";
+import { artifactMatchesMatrixRow, compatibleEnginesForFormat, fmtBytesGiB, fmtCtx, fmtGiB, hfFileUrl, hfRepoUrl } from "../../utils/format";
 import { ConfigCard } from "../ConfigCard";
 
 export interface VariantDetailViewProps {
@@ -59,9 +59,7 @@ export function VariantDetailView({
 }: VariantDetailViewProps) {
   const apiRoles = roles?.roles ?? [];
   const varConfigs = configs.filter((s) => s.artifact_id === activeVariant.artifact_id);
-  const varBench = matrixRows.filter(
-    (r) => r.artifact_sha256 === activeVariant.sha256 || r.model === activeVariant.name,
-  );
+  const varBench = matrixRows.filter((r) => artifactMatchesMatrixRow(activeVariant, r));
   const compatLoras = loras.filter(
     (l) => !activeVariant.arch || !l.base_arch || l.base_arch.toLowerCase() === activeVariant.arch.toLowerCase(),
   );
@@ -177,7 +175,7 @@ export function VariantDetailView({
             <div className="pt-1 text-[var(--ch-muted)]">
               Family Template:{" "}
               <span className="font-mono">
-                {templates.find((t) => t.template_id === activeFamily.default_template_id)?.name ??
+                {templates.find((t) => t.template_id === activeFamily.default_template_id)?.template_id ??
                   "Native / Embedded"}
               </span>
             </div>
@@ -262,7 +260,7 @@ export function VariantDetailView({
                   (r) =>
                     r.source !== "community" &&
                     r.engine === config.engine_component &&
-                    (activeVariant.sha256 ? r.artifact_sha256 === activeVariant.sha256 : true),
+                    artifactMatchesMatrixRow(activeVariant, r),
                 );
                 const measuredDecodeTps = matchingBench.length
                   ? Math.max(...matchingBench.map((r) => Number(r.decode_tps ?? 0)))

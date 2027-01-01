@@ -173,6 +173,7 @@ export function NetworkPage({ settings, onSaveSettings, onSignedOut, onToast }: 
       const res = await api.createRouterApiKey(custom?.trim() || null);
       setCustomRouterKey("");
       setRevealedRouterKey(res.key);
+      setDraft((prev) => ({ ...prev, router_auth_enabled: true }));
       await loadAuth();
       onToast("Added router API key to config/auth.yaml");
     } catch (err) {
@@ -538,9 +539,14 @@ export function NetworkPage({ settings, onSaveSettings, onSignedOut, onToast }: 
                 </button>
                 <button
                   type="button"
+                  disabled={authStatus?.authenticated_via === "lan_open"}
                   onClick={() => void handleSaveAdminToken({ generate: true })}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg ch-btn text-[11px]"
-                  title="Generate a new CHASSIS_ADMIN_TOKEN and invalidate other sessions"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg ch-btn text-[11px] disabled:opacity-50"
+                  title={
+                    authStatus?.authenticated_via === "lan_open"
+                      ? "Disabled over unauthenticated open LAN — rotate from localhost or enable remote auth and sign in"
+                      : "Generate a new CHASSIS_ADMIN_TOKEN and invalidate other sessions"
+                  }
                 >
                   <RefreshCw className="w-3 h-3" />
                   Rotate
@@ -650,7 +656,7 @@ export function NetworkPage({ settings, onSaveSettings, onSignedOut, onToast }: 
                   <button
                     type="button"
                     onClick={() => handleDeleteRouterKey(k.hash_prefix)}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded ch-btn text-[11px] text-[var(--ch-danger)]"
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded ch-btn text-[11px] text-[var(--ch-err)]"
                   >
                     <Trash2 className="w-3 h-3" />
                     Revoke

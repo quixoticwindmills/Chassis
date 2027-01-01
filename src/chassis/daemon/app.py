@@ -181,6 +181,7 @@ class DaemonState:
         self.stream_hub = StreamHub()
         self._config_validator_override = config_validator
         self._prev_router_model_states: dict[str, str] = {}
+        self._pending_boot_pause_replay: bool = False
 
         self.router_lifecycle = RouterLifecycleManager(workspace, settings)
         base_url = router_base_url or format_http_url(settings.router_host, settings.router_port)
@@ -380,10 +381,17 @@ class DaemonState:
         )
 
     async def _on_router_event(self, event: RouterEvent) -> None:
-        # If boot recovery left paused configs dirty because llama-swap wasn't listening yet, replay now
-        if self.recovery.load().paused_configs and not self.lease_manager.list_leases():
-            with contextlib.suppress(Exception):
+        # One-shot deferred boot pause replay: only when startup left dirty
+        # paused_configs (llama-swap wasn't listening yet). Manual pauses
+        # recorded after startup must not be unpaused by SSE events.
+        if self._pending_boot_pause_replay and not self.lease_manager.list_leases():
+            try:
                 await self.recovery.replay(router_resumer=self._resume_journal_configs)
+            except Exception:
+                logger.warning("Deferred boot pause replay failed", exc_info=True)
+            else:
+                if not self.recovery.load().paused_configs:
+                    self._pending_boot_pause_replay = False
         if event.event_type in ("ProcessStateChange", "modelStatus"):
             from chassis.daemon.routes.router import apply_config_power
 
@@ -532,13 +540,19 @@ class DaemonState:
                 _terminate_orphaned_pid(rec.pid)
                 from chassis.worker.nvml_barrier import wait_for_nvml_vram_release
 
-                with contextlib.suppress(Exception):
+                try:
                     await asyncio.to_thread(
                         wait_for_nvml_vram_release,
                         {rec.pid},
-                        gpu_uuids=rec.gpu_uuids or None,
+                        target_gpu_uuids=rec.gpu_uuids or None,
                         nvml_backend=self.nvml_backend,
                         timeout_s=10.0,
+                    )
+                except Exception:
+                    logger.warning(
+                        "NVML VRAM barrier failed for orphaned ephemeral worker pid=%s",
+                        rec.pid,
+                        exc_info=True,
                     )
 
         self.boot_recovery_report = await self.recovery.replay(
@@ -548,6 +562,7 @@ class DaemonState:
             lease_cleaner=_clean_orphaned_lease,
             ephemeral_worker_cleaner=_clean_ephemeral_worker,
         )
+        self._pending_boot_pause_replay = bool(self.recovery.load().paused_configs)
 
         # 4. Load plugins, start lease reaper, EgressWatchdog, telemetry & router SSE
         self.plugin_manager.load_all(daemon_port=settings.daemon_port)

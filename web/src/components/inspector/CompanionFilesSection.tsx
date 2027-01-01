@@ -237,7 +237,7 @@ export function CompanionFilesSection({
             )
             .map((template) => (
               <option key={template.template_id} value={template.template_id}>
-                {template.name || template.template_id}
+                {template.template_id}
               </option>
             ))}
         </select>

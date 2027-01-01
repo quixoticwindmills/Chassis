@@ -6,8 +6,31 @@ import type {
   ModelArtifact,
   ModelFamily,
   ApiRole,
+  BenchmarkMatrixRow,
   RunConfig,
 } from "../types/chassis";
+
+export function normalizeArtifactHash(value?: string | null): string {
+  return String(value ?? "").trim().toLowerCase().replace(/^sha256:/, "");
+}
+
+export function artifactMatchesMatrixRow(artifact: ModelArtifact, row: BenchmarkMatrixRow): boolean {
+  const rowHash = String(row.artifact_sha256 ?? "").trim();
+  if (rowHash) {
+    const normRow = normalizeArtifactHash(rowHash);
+    if (normalizeArtifactHash(artifact.sha256) && normalizeArtifactHash(artifact.sha256) === normRow) return true;
+    if (normalizeArtifactHash(artifact.artifact_id) && normalizeArtifactHash(artifact.artifact_id) === normRow) return true;
+    return rowHash === artifact.artifact_id;
+  }
+  return row.model === artifact.name || String(row.model ?? "").startsWith(`${artifact.name} (`);
+}
+
+export function resolveArtifactForMatrixRow(
+  row: BenchmarkMatrixRow,
+  artifacts: ModelArtifact[],
+): ModelArtifact | undefined {
+  return artifacts.find((a) => artifactMatchesMatrixRow(a, row));
+}
 
 export function fmtGiB(mib: number): string {
   const gib = mib / 1024;
@@ -299,15 +322,19 @@ export function computeEngineRelativePerf(
     familyByModelName.set(fam.name.toLowerCase(), fam.family_id);
     for (const v of fam.variants) {
       familyByModelName.set(v.name.toLowerCase(), fam.family_id);
-      if (v.sha256) familyByModelName.set(v.sha256, fam.family_id);
+      const sha = normalizeArtifactHash(v.sha256);
+      if (sha) familyByModelName.set(sha, fam.family_id);
+      const aid = normalizeArtifactHash(v.artifact_id);
+      if (aid) familyByModelName.set(aid, fam.family_id);
     }
   }
 
   const getFamKey = (r: MatrixRow) => {
-    if (r.artifact_sha256 && familyByModelName.has(r.artifact_sha256)) {
-      return familyByModelName.get(r.artifact_sha256)!;
+    const normHash = normalizeArtifactHash(r.artifact_sha256);
+    if (normHash && familyByModelName.has(normHash)) {
+      return familyByModelName.get(normHash)!;
     }
-    const m = String(r.model ?? "").toLowerCase();
+    const m = String(r.model ?? "").replace(/\s+\([0-9a-fA-F]+\)\s*$/, "").toLowerCase();
     return familyByModelName.get(m) ?? m;
   };
 

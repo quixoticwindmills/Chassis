@@ -348,13 +348,13 @@ def test_open_lan_cannot_reveal_admin_token_and_localhost_enabling_remote_auth_d
         assert saved.status_code == 200
         assert "chassis_session=" not in saved.headers.get("set-cookie", "")
 
-    # 3. Reset to open LAN and verify remote LAN caller enabling require_remote_auth DOES get a session cookie
+    # 3. Reset to open LAN: remote LAN caller enabling require_remote_auth gets NO session cookie
     app2 = _daemon_app(tmp_path / "open-lan-upgrade", open_lan_settings)
     with TestClient(app2, base_url="http://192.168.1.50:8420") as lan_client:
         cur = lan_client.get("/api/v1/settings").json()
         cur["require_remote_auth"] = True
         saved = lan_client.put("/api/v1/settings", json=cur)
         assert saved.status_code == 200
-        assert "chassis_session=chs_sess_" in saved.headers.get("set-cookie", "")
-        # Now authenticated via session_cookie, revealing admin token succeeds
-        assert lan_client.get("/api/v1/network/admin-token").status_code == 200
+        assert "chassis_session=" not in saved.headers.get("set-cookie", "")
+        # Still unauthenticated, revealing admin token now requires auth
+        assert lan_client.get("/api/v1/network/admin-token").status_code == 401

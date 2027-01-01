@@ -279,3 +279,32 @@ async def test_uds_bridge_clean_shutdown_with_slow_client_and_long_path(
     with pytest.raises((OSError, asyncio.IncompleteReadError)):
         await asyncio.wait_for(reader.readexactly(1), timeout=1.0)
     await writer.wait_closed()
+
+
+def test_bwrap_rejects_symlink_escape_to_ssh_and_tmp(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _mock_which_bwrap(monkeypatch)
+    ws = _make_workspace(tmp_path)
+    sock_dir = tmp_path / "sock"
+    sock_dir.mkdir()
+    ssh_dir = tmp_path / "home" / ".ssh"
+    ssh_dir.mkdir(parents=True)
+    (ssh_dir / "id_rsa").write_bytes(b"key")
+    secret = tmp_path / "secret"
+    secret.write_bytes(b"s")
+    for target in (ssh_dir / "id_rsa", secret):
+        model_dir = tmp_path / f"model-{target.name}"
+        model_dir.mkdir()
+        (model_dir / "model.gguf").symlink_to(target)
+        with pytest.raises(PermissionError):
+            build_bwrap_argv(engine_argv=["/bin/true"], inner_port=18080, sock_dir=sock_dir,
+                             workspace=ws, ro_bind_paths=[str(model_dir)])
+    # Symlink inside data_dir (non-db) is allowed
+    inside = ws.data_dir / "models" / "inside.gguf"
+    inside.parent.mkdir(parents=True, exist_ok=True)
+    inside.write_bytes(b"w")
+    model_dir = tmp_path / "model-inside"
+    model_dir.mkdir()
+    (model_dir / "model.gguf").symlink_to(inside)
+    argv = build_bwrap_argv(engine_argv=["/bin/true"], inner_port=18080, sock_dir=sock_dir,
+                            workspace=ws, ro_bind_paths=[str(model_dir)])
+    assert str(inside.parent.resolve()) in argv

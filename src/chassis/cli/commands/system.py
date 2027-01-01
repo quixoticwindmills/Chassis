@@ -144,7 +144,8 @@ def init(
         secrets = SecretsStore(ws)
         secrets.ensure_router_admin_token()
         secrets.ensure_admin_token()
-        secrets.write_auth_keys([])
+        if not ws.auth_yaml.exists():
+            secrets.write_auth_keys([])
         async def _migrate():
             async with Database(ws.db_path) as db:
                 return await db.migrate()

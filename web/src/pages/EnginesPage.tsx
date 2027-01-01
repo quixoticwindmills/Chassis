@@ -258,7 +258,7 @@ export function EnginesPage({
     if (!lock?.versions) return null;
     const versions = Object.keys(lock.versions);
     const other = versions.find((v) => v !== lock.active_version && v !== lock.previous_version);
-    return other ? { component, version: other } : null;
+    return other ? { component, version: other, assessed_at: null, binary_path: null } : null;
   };
 
   const renderForkModal = () =>

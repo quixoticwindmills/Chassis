@@ -529,6 +529,12 @@ class DeclarativeEngineAdapter:
             argv.extend(extra_args)
 
         # Stage 4: Sandbox & RO-bind synthesis
+        raw_abliteration = config.runtime.abliteration_path
+        effective_abliteration_path = (
+            str(Path(raw_abliteration).resolve())
+            if raw_abliteration and raw_abliteration not in ("auto", "")
+            else None
+        )
         ro_binds = self._collect_ro_binds(
             artifact=artifact,
             binary_path=binary_path,
@@ -536,6 +542,7 @@ class DeclarativeEngineAdapter:
             drafter_resolved=drafter_resolved,
             tpl_resolved=tpl_resolved,
             lora_paths=lora_paths,
+            abliteration_resolved=effective_abliteration_path,
         )
 
         spec = LaunchSpec(
@@ -641,6 +648,7 @@ class DeclarativeEngineAdapter:
         drafter_resolved: str | None,
         tpl_resolved: str | None,
         lora_paths: dict[int, Path],
+        abliteration_resolved: str | None = None,
     ) -> list[str]:
         binds: list[str] = []
         runtime = self.manifest.launch.runtime
@@ -671,6 +679,8 @@ class DeclarativeEngineAdapter:
             binds.append(str(Path(artifact.drafter_path).resolve()))
         if tpl_resolved:
             binds.append(tpl_resolved)
+        if abliteration_resolved and Path(abliteration_resolved).exists():
+            binds.append(abliteration_resolved)
         for idx in sorted(lora_paths):
             binds.append(str(lora_paths[idx].resolve()))
         return list(dict.fromkeys(binds))

@@ -503,7 +503,7 @@ export function App() {
               className="w-full px-3 py-2 rounded-lg ch-btn font-mono text-xs"
             />
             {authError && (
-              <p className="text-[11px] text-[var(--ch-danger)]">{authError}</p>
+              <p className="text-[11px] text-[var(--ch-err)]">{authError}</p>
             )}
             <div className="flex justify-end gap-2">
               <button

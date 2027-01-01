@@ -307,3 +307,72 @@ def test_all_registered_routes_have_explicit_auth_classification(tmp_path: Path)
 
     assert audited_count >= 90, f"Expected to audit all registered API routes, got {audited_count}"
     assert unclassified == [], f"Found unclassified routes lacking auth dependencies: {unclassified}"
+
+
+@pytest.mark.asyncio
+async def test_ipv6_private_lan_host_allowed_and_unconfigured_tailscale_not_trusted(tmp_path: Path) -> None:
+    ws = Workspace(tmp_path / "ws")
+    ws.ensure_layout()
+    secrets = SecretsStore(ws)
+
+    async def inner_app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b"ok"})
+
+    async def _call(settings, host, client_ip, *, ts_user=None):
+        mw = ControlPlaneSecurityMiddleware(inner_app, settings_provider=lambda: settings, secrets_store=secrets)
+        status_box: list[int] = []
+
+        async def _send(msg):
+            if msg["type"] == "http.response.start":
+                status_box.append(msg["status"])
+
+        headers = [(b"host", host.encode())]
+        if ts_user:
+            headers.append((b"tailscale-user-login", ts_user.encode()))
+        scope = {"type": "http", "method": "GET", "scheme": "http", "path": "/api/v1/health",
+                 "client": (client_ip, 54321), "headers": headers}
+        await mw(scope, lambda: None, _send)  # type: ignore[arg-type]
+        return status_box[0]
+
+    lan = SettingsConfig(lan_enabled=True, require_remote_auth=False)
+    assert await _call(lan, "[fd00::1]:8420", "fd00::1") == 200
+    assert await _call(lan, "[fe80::1]:8420", "fe80::1") == 200
+    assert await _call(lan, "[2606:4700::1]:8420", "2606:4700::1") == 403
+    # Unconfigured tailscale_hostname: arbitrary .ts.net + spoofed identity must not bypass auth
+    unconf = SettingsConfig(tailscale_enabled=True, tailscale_hostname="", require_remote_auth=True)
+    assert await _call(unconf, "anything.ts.net:8420", "127.0.0.1", ts_user="alice@x") == 403
+    # Configured but mismatched hostname
+    conf = SettingsConfig(tailscale_enabled=True, tailscale_hostname="rig.ts.net", require_remote_auth=True)
+    assert await _call(conf, "evil.ts.net:8420", "127.0.0.1", ts_user="alice@x") == 403
+    assert await _call(conf, "rig.ts.net:8420", "127.0.0.1", ts_user="alice@x") == 200
+    # require_local_auth: loopback peer with LAN Host must not bypass via allow_open_lan
+    local_auth = SettingsConfig(lan_enabled=True, require_local_auth=True, require_remote_auth=False,
+                                allowed_lan_hosts=["10.0.0.1"])
+    assert await _call(local_auth, "10.0.0.1:8420", "127.0.0.1") == 401
+    assert await _call(local_auth, "10.0.0.1:8420", "10.0.0.1") == 200
+    # Without require_local_auth, loopback peer (incl. TestClient) with LAN Host stays open
+    open_lan = SettingsConfig(lan_enabled=True, require_local_auth=False, require_remote_auth=False,
+                              allowed_lan_hosts=["10.0.0.1"])
+    assert await _call(open_lan, "10.0.0.1:8420", "testclient") == 200
+
+
+def _lan_app(tmp_path: Path, settings: SettingsConfig):
+    ws = Workspace(tmp_path / "ws")
+    ws.ensure_layout()
+    ConfigStore(ws).save_settings(settings)
+    SecretsStore(ws).ensure_daemon_token("chs_fixed")
+    return create_app(workspace=ws, nvml_backend=make_single_3090_nvml(),
+                      config_validator=validate_llama_swap_yaml, start_telemetry=False, start_router_sse=False)
+
+
+def test_lan_open_cannot_put_admin_token_and_settings_mints_no_cookie(tmp_path: Path) -> None:
+    settings = SettingsConfig(lan_enabled=True, require_remote_auth=False, require_local_auth=False,
+                              allowed_lan_hosts=["192.168.1.50"])
+    with TestClient(_lan_app(tmp_path, settings), base_url="http://192.168.1.50:8420") as c:
+        assert c.put("/api/v1/network/admin-token", json={"generate": True}).status_code == 403
+        cur = c.get("/api/v1/settings").json()
+        cur["require_remote_auth"] = True
+        saved = c.put("/api/v1/settings", json=cur)
+        assert saved.status_code == 200
+        assert "chassis_session=" not in saved.headers.get("set-cookie", "")

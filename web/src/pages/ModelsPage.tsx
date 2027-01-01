@@ -17,7 +17,7 @@ import type {
   SettingsConfig,
   RunConfig,
 } from "../types/chassis";
-import { compatibleEnginesForFormat, fmtBytesGiB, hfRepoUrl } from "../utils/format";
+import { artifactMatchesMatrixRow, compatibleEnginesForFormat, fmtBytesGiB, hfRepoUrl } from "../utils/format";
 import { FamilyDetailView } from "../components/models/FamilyDetailView";
 import { HfDownloaderPanel } from "../components/models/HfDownloaderPanel";
 import { VariantDetailView } from "../components/models/VariantDetailView";
@@ -594,7 +594,7 @@ export function ModelsPage({
   // Helper to get best local benchmark decode speed for an artifact or family
   const bestPerfForArtifact = (art: ModelArtifact) => {
     const hits = matrixRows.filter(
-      (r) => r.source !== "community" && r.artifact_sha256 === art.sha256 && Number(r.decode_tps ?? 0) > 0,
+      (r) => r.source !== "community" && artifactMatchesMatrixRow(art, r) && Number(r.decode_tps ?? 0) > 0,
     );
     if (!hits.length) return null;
     return hits.reduce((a, b) => (Number(b.decode_tps ?? 0) > Number(a.decode_tps ?? 0) ? b : a), hits[0]);

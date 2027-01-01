@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Copy, Download, Pin, Play, Save, Square, Trash2, X } from "lucide-react";
 import { api } from "../api/client";
 import type {
@@ -53,6 +53,51 @@ export interface ConfigInspectorProps {
   onToast: (msg: string) => void;
 }
 
+export function parseExtraArgsText(raw: string): string[] {
+  const args: string[] = [];
+  let cur = "";
+  let quote: string | null = null;
+  let has = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote === '"') {
+      if (ch === "\\" && i + 1 < raw.length && (raw[i + 1] === '"' || raw[i + 1] === "\\")) {
+        cur += raw[++i];
+      } else if (ch === '"') {
+        quote = null;
+      } else {
+        cur += ch;
+      }
+    } else if (quote === "'") {
+      if (ch === "'") quote = null;
+      else cur += ch;
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+      has = true;
+    } else if (/\s/.test(ch)) {
+      if (has || cur) {
+        args.push(cur);
+        cur = "";
+        has = false;
+      }
+    } else {
+      cur += ch;
+      has = true;
+    }
+  }
+  if (has || cur) args.push(cur);
+  return args;
+}
+export function formatExtraArgsText(args: string[]): string {
+  return args
+    .map((a) => {
+      if (!(/\s/.test(a) || a.includes('"') || a.includes("'"))) return a;
+      if (a.includes('"') && !a.includes("'")) return `'${a}'`;
+      return `"${a.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+    })
+    .join(" ");
+}
+
 export function ConfigInspector({
   config,
   hardware,
@@ -86,15 +131,44 @@ export function ConfigInspector({
     config?.runtime.strip_params.join(", ") ?? "",
   );
   const [extraArgsDraft, setExtraArgsDraft] = useState<string>(
-    config?.runtime.extra_args.join(" ") ?? "",
+    formatExtraArgsText(config?.runtime.extra_args ?? []),
   );
   const [tagInput, setTagInput] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const prevConfigIdRef = useRef<string | null | undefined>(undefined);
+  const initialDraftRef = useRef<RunConfig | null>(null);
+  const draftRef = useRef<RunConfig | null>(null);
+  const nCtxInputRef = useRef(nCtxInput);
+  const stripParamsDraftRef = useRef(stripParamsDraft);
+  const extraArgsDraftRef = useRef(extraArgsDraft);
+  draftRef.current = draft;
+  nCtxInputRef.current = nCtxInput;
+  stripParamsDraftRef.current = stripParamsDraft;
+  extraArgsDraftRef.current = extraArgsDraft;
 
   useEffect(() => {
-    setDraft(config ? structuredClone(config) : null);
-    setNCtxInput(config ? String(config.runtime.n_ctx) : "");
-    setStripParamsDraft(config?.runtime.strip_params.join(", ") ?? "");
-    setExtraArgsDraft(config?.runtime.extra_args.join(" ") ?? "");
+    const configId = config?.config_id ?? null;
+    const idChanged = prevConfigIdRef.current !== configId;
+    prevConfigIdRef.current = configId;
+    if (idChanged) setConfirmDelete(false);
+    const prevInitial = initialDraftRef.current;
+    const curDraft = draftRef.current;
+    const matchesIncoming = Boolean(config && curDraft && JSON.stringify(curDraft) === JSON.stringify(config));
+    const isDirty = Boolean(
+      curDraft &&
+        prevInitial &&
+        (JSON.stringify(curDraft) !== JSON.stringify(prevInitial) ||
+          nCtxInputRef.current !== String(prevInitial.runtime.n_ctx) ||
+          stripParamsDraftRef.current !== prevInitial.runtime.strip_params.join(", ") ||
+          extraArgsDraftRef.current !== formatExtraArgsText(prevInitial.runtime.extra_args)),
+    );
+    if (idChanged || !isDirty || matchesIncoming) {
+      initialDraftRef.current = config ? structuredClone(config) : null;
+      setDraft(config ? structuredClone(config) : null);
+      setNCtxInput(config ? String(config.runtime.n_ctx) : "");
+      setStripParamsDraft(config?.runtime.strip_params.join(", ") ?? "");
+      setExtraArgsDraft(formatExtraArgsText(config?.runtime.extra_args ?? []));
+    }
   }, [config]);
 
   useEffect(() => {
@@ -237,7 +311,7 @@ export function ConfigInspector({
         ? previous.runtime.loaded_loras.filter((lora) => lora.lora_id !== loraId)
         : [
             ...previous.runtime.loaded_loras,
-            { id: previous.runtime.loaded_loras.length, lora_id: loraId, default_scale: 1.0 },
+            { id: previous.runtime.loaded_loras.reduce((max, l) => Math.max(max, l.id), -1) + 1, lora_id: loraId, default_scale: 1.0 },
           ];
       return { ...previous, runtime: { ...previous.runtime, loaded_loras: next } };
     });
@@ -246,8 +320,7 @@ export function ConfigInspector({
   const parseStripParams = (raw: string): string[] =>
     raw.split(",").map((value) => value.trim()).filter(Boolean);
 
-  const parseExtraArgs = (raw: string): string[] =>
-    raw.trim() ? raw.trim().split(/\s+/) : [];
+  const parseExtraArgs = (raw: string): string[] => parseExtraArgsText(raw);
 
   const commitContextInput = (raw: string) => {
     const parsed = parseContextInput(raw);
@@ -297,7 +370,7 @@ export function ConfigInspector({
   const isDirty =
     JSON.stringify(draft) !== JSON.stringify(config) ||
     stripParamsDraft !== (config.runtime.strip_params.join(", ")) ||
-    extraArgsDraft !== (config.runtime.extra_args.join(" ")) ||
+    extraArgsDraft !== formatExtraArgsText(config.runtime.extra_args) ||
     nCtxInput !== String(config.runtime.n_ctx);
 
   const handleExport = async () => {
@@ -504,11 +577,15 @@ export function ConfigInspector({
             </button>
             <button
               type="button"
-              onClick={() => onDeleteConfig(draft.config_id)}
+              onClick={() => {
+                if (confirmDelete) void onDeleteConfig(draft.config_id);
+                else setConfirmDelete(true);
+              }}
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg ch-btn text-[var(--ch-err)]"
-              title="Delete Config"
+              title={confirmDelete ? "Click again to confirm delete" : "Delete Config"}
             >
               <Trash2 className="w-3.5 h-3.5" />
+              {confirmDelete ? "Confirm Delete" : ""}
             </button>
           </div>
           <div className="flex items-center gap-2">

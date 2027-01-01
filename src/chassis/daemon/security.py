@@ -165,24 +165,36 @@ class ControlPlaneSecurityMiddleware:
     def _is_tailscale_host(self, hostname: str, settings: SettingsConfig) -> bool:
         if not settings.tailscale_enabled:
             return False
-        if settings.tailscale_hostname:
-            return hostname == settings.tailscale_hostname.strip().lower()
-        return hostname.endswith(".ts.net")
+        configured = (settings.tailscale_hostname or "").strip().lower()
+        if not configured:
+            return False
+        bare = hostname[1:-1] if hostname.startswith("[") and hostname.endswith("]") else hostname
+        return bare == configured or hostname == configured
 
     def _is_host_allowed(self, hostname: str, settings: SettingsConfig) -> bool:
-        if hostname in _LOCAL_HOSTS:
+        bare = hostname[1:-1] if hostname.startswith("[") and hostname.endswith("]") else hostname
+        if hostname in _LOCAL_HOSTS or bare in _LOCAL_HOSTS:
             return True
-        if self._is_tailscale_host(hostname, settings):
+        if self._is_tailscale_host(hostname, settings) or self._is_tailscale_host(bare, settings):
             return True
         if settings.lan_enabled:
             configured = {h.strip().lower() for h in settings.allowed_lan_hosts if h.strip()}
-            if hostname in self.allowed_lan_hosts or hostname in configured:
+            stripped_configured = {
+                h[1:-1] if h.startswith("[") and h.endswith("]") else h for h in configured
+            }
+            if (
+                hostname in self.allowed_lan_hosts
+                or bare in self.allowed_lan_hosts
+                or hostname in configured
+                or bare in configured
+                or bare in stripped_configured
+            ):
                 return True
             if not configured and not self.allowed_lan_hosts:
-                if hostname.endswith(".local"):
+                if hostname.endswith(".local") or bare.endswith(".local"):
                     return True
                 try:
-                    ip = ipaddress.ip_address(hostname)
+                    ip = ipaddress.ip_address(bare)
                     if ip.is_private or ip.is_link_local:
                         return True
                 except ValueError:
@@ -280,6 +292,7 @@ class ControlPlaneSecurityMiddleware:
         is_local_request = is_loopback_peer and hostname in _LOCAL_HOSTS
         is_tailscale_identity = (
             self._is_tailscale_host(hostname, settings)
+            and bool((settings.tailscale_hostname or "").strip())
             and bool(ts_user)
             and is_loopback_peer
         )
@@ -287,6 +300,7 @@ class ControlPlaneSecurityMiddleware:
             not is_local_request
             and settings.lan_enabled
             and not settings.require_remote_auth
+            and not (is_loopback_peer and settings.require_local_auth)
             and not self._is_tailscale_host(hostname, settings)
         )
         auth_required = (

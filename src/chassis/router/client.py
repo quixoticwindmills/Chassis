@@ -207,7 +207,12 @@ class RouterClient:
         if isinstance(raw_data, str) and raw_data.strip()[:1] in {"[", "{"}:
             with contextlib.suppress(json.JSONDecodeError):
                 raw_data = json.loads(raw_data)
-        event_data = raw_data if isinstance(raw_data, dict) else payload
+        if isinstance(raw_data, dict):
+            event_data = raw_data
+        elif isinstance(raw_data, list):
+            event_data = {**payload, "data": raw_data}
+        else:
+            event_data = payload
 
         if ev_type in ("ProcessStateChange", "modelStatus"):
             # Handle single model update or list of model status items

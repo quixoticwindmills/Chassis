@@ -345,8 +345,28 @@ def config_show(config_id: Annotated[str, typer.Argument()], launch_spec: Annota
     hw = store.load_hardware() or _cli_main.probe_hardware(store.load_settings())
     adapter = eng_reg.get(cfg.engine_component)
     lock = store.load_upstream_lock()
-    bin_path = ws.resolve_component_binary(lock, cfg.engine_component)
-    spec = adapter.build_launch_spec(config=cfg, artifact=art, binary_path=bin_path or Path(f"<{cfg.engine_component}-binary>"), hw=hw, port=18080, synth_dir=ws.run_dir / "preview", template_path=None, lora_paths={})
+    try:
+        bin_path = ws.resolve_component_binary(lock, cfg.engine_component)
+    except Exception:
+        bin_path = None
+    from chassis.library.loras import LoraRegistry
+    from chassis.library.templates import ChatTemplateRegistry
+    from chassis.worker.supervisor import resolve_config_launch_assets
+
+    try:
+        template_path, lora_paths, mmproj_path = resolve_config_launch_assets(
+            cfg,
+            art,
+            config_store=store,
+            template_registry=ChatTemplateRegistry(ws),
+            lora_registry=LoraRegistry(ws),
+        )
+    except FileNotFoundError as exc:
+        _emit({"config_id": config_id, "error": str(exc)}, as_json, str(exc))
+        raise typer.Exit(code=1) from exc
+    if mmproj_path is not None and not art.mmproj_path:
+        art = art.model_copy(update={"mmproj_path": str(mmproj_path)})
+    spec = adapter.build_launch_spec(config=cfg, artifact=art, binary_path=bin_path or Path(f"<{cfg.engine_component}-binary>"), hw=hw, port=18080, synth_dir=ws.run_dir / "preview", template_path=template_path, lora_paths=lora_paths)
     typer.echo(json.dumps({"config_id": config_id, "engine_component": cfg.engine_component, "artifact_id": cfg.artifact_id, "artifact_path": art.path, "binary_path": str(bin_path) if bin_path else None, "argv": spec.argv, "env_overrides": spec.env_overrides, "synthesized_files": list(spec.synthesized_files.keys())}, indent=2))
 
 @config_app.command("delete")

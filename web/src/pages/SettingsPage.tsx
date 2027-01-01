@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AlertTriangle, Plus, Save, Trash2 } from "lucide-react";
 import { api } from "../api/client";
 import type {
@@ -41,10 +41,34 @@ export function SettingsPage({
   const [hfConfigured, setHfConfigured] = useState<boolean>(false);
   const [newRootPath, setNewRootPath] = useState("");
   const [rootBusy, setRootBusy] = useState(false);
+  const draftRef = useRef<SettingsConfig>(settings);
+  const egressRef = useRef(settings.egress_allowlist.join("\n"));
+  draftRef.current = draft;
+  egressRef.current = egressAllowlistDraft;
+  const prevSettingsRef = useRef<SettingsConfig>(settings);
 
   useEffect(() => {
-    setDraft(settings);
-    setEgressAllowlistDraft(settings.egress_allowlist.join("\n"));
+    const prev = prevSettingsRef.current;
+    const isDirty =
+      JSON.stringify(draftRef.current) !== JSON.stringify(prev) ||
+      egressRef.current !== prev.egress_allowlist.join("\n");
+    const onlyThemeChanged =
+      prev.ui_theme !== settings.ui_theme &&
+      JSON.stringify({ ...prev, ui_theme: settings.ui_theme }) === JSON.stringify(settings);
+    if (!isDirty) {
+      setDraft(settings);
+      setEgressAllowlistDraft(settings.egress_allowlist.join("\n"));
+    } else if (onlyThemeChanged) {
+      setDraft((d) => ({ ...d, ui_theme: settings.ui_theme }));
+    } else {
+      // Preserve unsaved edits; sync server-applied roots if they changed.
+      setDraft((d) =>
+        settings.external_model_roots.join("\n") !== prev.external_model_roots.join("\n")
+          ? { ...d, external_model_roots: settings.external_model_roots, ui_theme: settings.ui_theme }
+          : { ...d, ui_theme: d.ui_theme === prev.ui_theme ? settings.ui_theme : d.ui_theme },
+      );
+    }
+    prevSettingsRef.current = settings;
   }, [settings]);
 
   useEffect(() => {

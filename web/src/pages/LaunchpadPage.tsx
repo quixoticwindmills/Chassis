@@ -12,7 +12,7 @@ import type {
   RunConfig,
   SettingsConfig,
 } from "../types/chassis";
-import { dedupeTags, ROLE_PALETTE } from "../utils/format";
+import { artifactMatchesMatrixRow, dedupeTags, ROLE_PALETTE } from "../utils/format";
 import { ConfigCard } from "../components/ConfigCard";
 import { ConfigPickerModal } from "../components/launchpad/ConfigPickerModal";
 import { RoleBayModule } from "../components/launchpad/RoleBayModule";
@@ -207,7 +207,7 @@ export function LaunchpadPage(props: LaunchpadPageProps) {
       (r) =>
         r.source !== "community" &&
         r.engine === config.engine_component &&
-        (artifact?.sha256 ? r.artifact_sha256 === artifact.sha256 : true),
+        artifact ? artifactMatchesMatrixRow(artifact, r) : false,
     );
     return {
       artifact,

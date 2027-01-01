@@ -99,7 +99,7 @@ function MetricChart({
 
   const last = values.length ? values[values.length - 1] : 0;
   const peak = values.length ? Math.max(...values) : 0;
-  const spanSec = Math.max(1, (xCount - 1) * 2);
+  const spanSec = Math.max(1, xCount - 1);
   const midLabel = `-${Math.round(spanSec / 2)}s`;
   const startLabel = spanSec >= 60 ? `-${(spanSec / 60).toFixed(1)}m` : `-${spanSec}s`;
 
@@ -114,7 +114,7 @@ function MetricChart({
       : null;
   const hoverCoord = clampedHover !== null ? coords[clampedHover] : null;
   const hoverVal = clampedHover !== null ? values[clampedHover] : null;
-  const hoverAgoSec = clampedHover !== null ? Math.max(0, (values.length - 1 - clampedHover) * 2) : 0;
+  const hoverAgoSec = clampedHover !== null ? Math.max(0, values.length - 1 - clampedHover) : 0;
 
   return (
     <div className="rounded-lg border ch-divider ch-surface p-3 flex flex-col gap-1.5">
@@ -488,7 +488,7 @@ export function RigPage({
   const ramUsed =
     liveHost?.ram_used_mib ??
     (hardware ? Math.max(0, hardware.host_memory.ram_total_mib - hardware.host_memory.ram_available_mib) : 0);
-  const powerEnabled = Boolean(settings.power_enabled || systemStatus?.power_enabled);
+  const powerEnabled = Boolean(systemStatus?.power_enabled);
 
   type HardwareCheckStatus = "ok" | "failing" | "unknown";
   const hardwareChecks: { label: string; status: HardwareCheckStatus; detail: string }[] = [];

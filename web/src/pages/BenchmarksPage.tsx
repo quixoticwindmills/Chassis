@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   createColumnHelper,
   flexRender,
@@ -18,7 +18,7 @@ import type {
   SettingsConfig,
   RunConfig,
 } from "../types/chassis";
-import { dedupeTags, fmtCtx, fmtGiB } from "../utils/format";
+import { dedupeTags, fmtCtx, fmtGiB, normalizeArtifactHash, resolveArtifactForMatrixRow } from "../utils/format";
 
 interface BenchmarksPageProps {
   rows: MatrixRow[];
@@ -218,6 +218,8 @@ export function BenchmarksPage({
   const [activeRuns, setActiveRuns] = useState<
     { run_id: string; status: string; profile_name: string; config_id: string | null }[]
   >([]);
+  const activeRunsRef = useRef(activeRuns);
+  useEffect(() => { activeRunsRef.current = activeRuns; }, [activeRuns]);
   const [pollTrigger, setPollTrigger] = useState(0);
 
   useEffect(() => {
@@ -232,12 +234,10 @@ export function BenchmarksPage({
         const runs = await api.getBenchmarkRuns(10);
         if (cancelled) return;
         const live = runs.filter((r) => r.status === "queued" || r.status === "running");
-        setActiveRuns((prev) => {
-          if (prev.length > 0 && live.length === 0) {
-            void onRefreshAll();
-          }
-          return live;
-        });
+        const hadActive = activeRunsRef.current.length > 0;
+        activeRunsRef.current = live;
+        setActiveRuns(live);
+        if (hadActive && live.length === 0) void onRefreshAll();
         if (live.length > 0) {
           timer = window.setTimeout(poll, 2500);
         }
@@ -309,11 +309,15 @@ export function BenchmarksPage({
   }, [families]);
 
   const resolveRowVariant = (r: MatrixRow) => {
+    const allVariants = families.flatMap((f) => f.variants);
+    const artifact = resolveArtifactForMatrixRow(r, allVariants);
+    if (artifact) {
+      const fam = families.find((f) => f.variants.some((v) => v.artifact_id === artifact.artifact_id));
+      if (fam) return { variant: artifact, family_id: fam.family_id, sha: normalizeArtifactHash(artifact.sha256) };
+    }
+    // Prefix fallback for truncated hashes not covered by the matcher.
     const raw = r.artifact_sha256 ? stripShaPrefix(String(r.artifact_sha256).trim()) : "";
-    if (!raw) return undefined;
-    const exact = variantLookup.byKey.get(raw);
-    if (exact) return exact;
-    if (raw.length < 8) return undefined;
+    if (!raw || raw.length < 8) return undefined;
     const unique = new Map<string, { variant: ModelArtifact; family_id: string; sha: string }>();
     for (const entry of variantLookup.entries) {
       if (entry.sha && entry.sha.startsWith(raw)) unique.set(entry.variant.artifact_id, entry);
@@ -564,8 +568,8 @@ export function BenchmarksPage({
       const tsv = await api.getMatrixTsv();
       await navigator.clipboard.writeText(tsv);
       onToast("Copied Performance Matrix as TSV (ready for Sheets/Excel)");
-    } catch {
-      onToast("Exported TSV ready");
+    } catch (err) {
+      onToast(`Failed to copy TSV: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -1111,17 +1115,16 @@ export function BenchmarksPage({
             </div>
             <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t ch-divider">
               {(() => {
-                const fam = families.find(
-                  (f) =>
-                    f.name.toLowerCase() === String(detailRow.model ?? "").toLowerCase() ||
-                    f.variants.some((v) => v.sha256 === detailRow.artifact_sha256),
-                );
+                const resolved = resolveRowVariant(detailRow);
+                const fam = resolved
+                  ? families.find((f) => f.family_id === resolved.family_id)
+                  : families.find((f) => f.name.toLowerCase() === String(detailRow.model ?? "").toLowerCase());
                 const matchedVariant =
+                  resolved?.variant ??
                   fam?.variants.find(
                     (v) =>
-                      (detailRow.artifact_sha256 && v.sha256.startsWith(String(detailRow.artifact_sha256))) ||
-                      (detailRow.quant &&
-                        (v.quant ?? "").toLowerCase() === String(detailRow.quant).toLowerCase()),
+                      detailRow.quant &&
+                      (v.quant ?? "").toLowerCase() === String(detailRow.quant).toLowerCase(),
                   ) ?? fam?.variants[0];
                 return (
                   <>

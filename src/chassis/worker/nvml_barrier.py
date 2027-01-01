@@ -156,15 +156,10 @@ def wait_for_nvml_vram_release(
             while True:
                 active_on_gpus: set[int] = set()
                 for handle in handles:
-                    for fn_name in (
-                        "nvmlDeviceGetComputeRunningProcesses",
-                        "nvmlDeviceGetGraphicsRunningProcesses",
-                    ):
-                        fn = getattr(nvml, fn_name, None)
-                        if fn is None:
-                            continue
+                    compute_fn = getattr(nvml, "nvmlDeviceGetComputeRunningProcesses", None)
+                    if compute_fn is not None:
                         try:
-                            for proc in fn(handle) or ():
+                            for proc in compute_fn(handle) or ():
                                 proc_pid = getattr(proc, "pid", None)
                                 if proc_pid is not None:
                                     active_on_gpus.add(int(proc_pid))
@@ -178,6 +173,18 @@ def wait_for_nvml_vram_release(
                                 nvml_available=True,
                                 error=str(exc),
                             )
+                    # Graphics process queries are unsupported on headless /
+                    # compute-only GPUs (NVMLError_NotSupported): treat as empty.
+                    graphics_fn = getattr(nvml, "nvmlDeviceGetGraphicsRunningProcesses", None)
+                    if graphics_fn is not None:
+                        try:
+                            graphics_procs = graphics_fn(handle) or ()
+                        except Exception:
+                            graphics_procs = ()
+                        for proc in graphics_procs:
+                            proc_pid = getattr(proc, "pid", None)
+                            if proc_pid is not None:
+                                active_on_gpus.add(int(proc_pid))
 
                 remaining = pids.intersection(active_on_gpus)
                 if not remaining:

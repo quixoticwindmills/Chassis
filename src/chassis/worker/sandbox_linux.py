@@ -289,6 +289,17 @@ def build_bwrap_argv(
                 if extra_str in seen or not extra_resolved.exists():
                     continue
                 _validate_bind_target(extra_resolved)
+                data_resolved = workspace.data_dir.resolve()
+                inside_data = extra_resolved == data_resolved or data_resolved in extra_resolved.parents
+                is_hf_blobs = extra_resolved.name == "blobs" and extra_resolved.parent in resolved.parents[:3]
+                inside_explicit_bind = any(
+                    extra_resolved == Path(p).resolve() or Path(p).resolve() in extra_resolved.parents
+                    for p in ro_bind_paths
+                )
+                if not (inside_data or is_hf_blobs or inside_explicit_bind):
+                    raise PermissionError(
+                        f"Symlink target escapes safe sandbox bounds: {extra_str} (from {resolved_str})"
+                    )
                 seen.add(extra_str)
                 args.extend(["--ro-bind", extra_str, extra_str])
 

@@ -164,10 +164,10 @@ async def update_settings(body: SettingsConfig, request: Request) -> Any:
     actor = request.scope.get("chassis_auth_actor")
     enabling_auth_from_open_browser = (
         request.scope.get("chassis_auth_scopes") is None
-        and (
-            (actor == "user" and not existing.require_local_auth and body.require_local_auth)
-            or (actor == "lan_open" and not existing.require_remote_auth and body.require_remote_auth)
-        )
+        and actor != "lan_open"
+        and actor == "user"
+        and not existing.require_local_auth
+        and body.require_local_auth
     )
     if enabling_auth_from_open_browser:
         from chassis.core.secrets import derive_session_cookie
@@ -275,6 +275,11 @@ async def update_network_admin_token(body: AdminTokenUpdateRequest, request: Req
 
     if request.scope.get("chassis_auth_scopes") is not None:
         raise HTTPException(status_code=403, detail="Plugins cannot modify admin tokens")
+    if request.scope.get("chassis_auth_actor") == "lan_open":
+        raise HTTPException(
+            status_code=403,
+            detail="Cannot modify CHASSIS_ADMIN_TOKEN over unauthenticated open LAN; change it from localhost or enable remote auth and sign in",
+        )
     if body.clear:
         raise HTTPException(
             status_code=400,

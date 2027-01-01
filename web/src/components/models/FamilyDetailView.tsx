@@ -510,8 +510,8 @@ export function FamilyDetailView({
             children: (
               <div className="space-y-2">
                 {familyTemplates.map((t) => {
-                  const minjaOk = t.dialect?.minja_ok ?? t.minja_ok;
-                  const jinja2Ok = t.dialect?.jinja2_ok ?? t.jinja2_ok;
+                  const minjaOk = t.dialect.minja_ok;
+                  const jinja2Ok = t.dialect.jinja2_ok;
                   return (
                     <div
                       key={t.template_id}
@@ -520,7 +520,7 @@ export function FamilyDetailView({
                       <div className="min-w-0 space-y-0.5">
                         <div className="flex items-center gap-2 flex-wrap">
                           <span className="font-mono font-semibold truncate">
-                            {t.name || t.template_id}
+                            {t.template_id}
                           </span>
                           {(minjaOk !== undefined || jinja2Ok !== undefined) && (
                             <span

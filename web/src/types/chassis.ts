@@ -313,9 +313,12 @@ export interface RouterStatus {
   live: {
     connected: boolean;
     in_flight_requests: number;
+    in_flight_by_model: Record<string, number>;
     model_states: Record<string, string>;
     paused_all?: boolean;
     paused_models?: string[];
+    active_profile: string | null;
+    recent_stats: unknown[];
     last_stats?: Record<string, unknown> | null;
   };
   pending_staged: boolean;
@@ -446,13 +449,12 @@ export interface DownloadJob {
 }
 
 export interface VramDriftAlert {
-  config_id?: string;
-  gpu_uuid?: string;
-  pool?: string;
-  expected_mib?: number;
-  observed_mib?: number;
-  delta_pct?: number;
-  [key: string]: unknown;
+  config_id: string;
+  pool: string;
+  gpu_uuid: string;
+  observed_peak_mib: number;
+  live_vram_mib: number;
+  excess_pct: number;
 }
 
 export interface EnginesListPayload {
@@ -486,6 +488,8 @@ export interface StagedCandidate {
   component: string;
   version: string;
   verdict?: "pass" | "warn" | "fail" | string | null;
+  assessed_at: string | null;
+  binary_path: string | null;
   staged_at?: string | null;
   binary_relpath?: string | null;
   sha256?: string | null;
@@ -555,20 +559,25 @@ export interface MatrixRow {
   artifact_sha256?: string;
 }
 
+export type BenchmarkMatrixRow = MatrixRow;
+
 export interface ChatTemplateRecord {
+  schema_version: number;
   template_id: string;
-  name?: string;
-  family_id?: string | null;
-  source?: string;
+  family_id: string | null;
+  source: string;
   path: string;
   sha256: string;
-  minja_ok?: boolean;
-  jinja2_ok?: boolean;
-  dialect?: {
-    jinja2_ok?: boolean;
-    minja_ok?: boolean;
+  created_at?: string;
+  dialect: {
+    jinja2_ok: boolean;
+    minja_ok: boolean;
     supports_thinking?: boolean;
     supports_tools?: boolean;
+    warnings?: string[];
+    errors?: string[];
+    rendered_preview?: string;
+    [key: string]: unknown;
   };
 }
 
