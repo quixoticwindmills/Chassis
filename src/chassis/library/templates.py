@@ -8,6 +8,7 @@ import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 from jinja2.sandbox import SandboxedEnvironment
@@ -294,7 +295,7 @@ class ChatTemplateRegistry:
         safe_filename = rel_path.relative_to(self.workspace.templates_dir.resolve()).as_posix()
 
         headers = {"Authorization": f"Bearer {hf_token}"} if hf_token else {}
-        url = f"https://huggingface.co/{safe_repo}/resolve/main/{safe_filename}"
+        url = f"https://huggingface.co/{safe_repo}/resolve/main/{quote(safe_filename, safe="/")}"
         async with httpx.AsyncClient(proxy=proxy_url, headers=headers, follow_redirects=True, timeout=30.0) as client:
             resp = await client.get(url)
             if resp.status_code == 200:

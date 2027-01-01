@@ -242,7 +242,7 @@ def test_llamampere_hardware_predicate_and_specific_flags(tmp_path: Path) -> Non
 
 def test_llamampere_v0924_flags_and_nemochonk_muse_glimmer_families(tmp_path: Path) -> None:
     from chassis.bench.estimator import estimate_memory_footprint, kv_bits_for_quant
-    from chassis.daemon.routes.system import _infer_family_name
+    from chassis.library.artifacts import infer_family_name as _infer_family_name
 
     # 1. llamAmpere v0.9.2.4 adaptive MTP, agent failure-loop guard, packed KQ mask, sjkvarn4
     assert kv_bits_for_quant("sjkvarn4") == 4.3

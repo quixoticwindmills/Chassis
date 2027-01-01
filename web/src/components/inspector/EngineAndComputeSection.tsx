@@ -166,7 +166,7 @@ export function EngineAndComputeSection({
       : compatibility?.status === "missing_prereqs"
         ? "ch-pill-warn"
         : "ch-pill-err";
-  const asymmetricKv = selectedEngine?.memory?.supports_asymmetric_kv === false;
+  const symmetricKvOnly = selectedEngine?.memory?.supports_asymmetric_kv === false;
   const supportedOffloads = selectedEngine?.memory?.offload_strategies ?? [];
   const offloadUnsupported =
     supportedOffloads.length > 0 &&
@@ -231,7 +231,6 @@ export function EngineAndComputeSection({
                 <button
                   key={gpu.gpu_uuid}
                   type="button"
-                  disabled={gpus.length === 0}
                   onClick={() => toggleGpuPool(gpu.pool)}
                   className={`px-2.5 py-1 rounded-lg border font-mono ${active ? "ch-btn-primary" : "ch-btn"}`}
                 >
@@ -275,7 +274,7 @@ export function EngineAndComputeSection({
                   kv_quant: {
                     ...draft.runtime.kv_quant,
                     k: event.target.value,
-                    ...(asymmetricKv ? { v: event.target.value } : {}),
+                    ...(symmetricKvOnly ? { v: event.target.value } : {}),
                   },
                 },
               })
@@ -288,14 +287,14 @@ export function EngineAndComputeSection({
             {kvOptions.map((option) => <option key={option} value={option}>{option}</option>)}
           </select>
         </label>
-        <label className={`space-y-1 ${asymmetricKv ? "opacity-50" : ""}`}>
+        <label className={`space-y-1 ${symmetricKvOnly ? "opacity-50" : ""}`}>
           <span className="text-[var(--ch-muted)] flex items-center justify-between gap-1">
             <span>KV Quant (V)</span>
-            {asymmetricKv && <span className="px-1.5 py-0.5 rounded ch-pill-warn text-[10px]">Synced to K</span>}
+            {symmetricKvOnly && <span className="px-1.5 py-0.5 rounded ch-pill-warn text-[10px]">Synced to K</span>}
           </span>
           <select
-            value={asymmetricKv ? draft.runtime.kv_quant.k : draft.runtime.kv_quant.v}
-            disabled={asymmetricKv}
+            value={symmetricKvOnly ? draft.runtime.kv_quant.k : draft.runtime.kv_quant.v}
+            disabled={symmetricKvOnly}
             onChange={(event) =>
               setDraft({
                 ...draft,

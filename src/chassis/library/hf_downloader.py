@@ -5,22 +5,25 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fnmatch
-import hashlib
 import os
 import re
 import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
 from chassis.core.config_store import read_json
+from chassis.core.models import utc_now_iso
+from chassis.core.paths import safe_resolve_under, validate_safe_segment
 from chassis.core.secrets import SecretsStore
 from chassis.core.workspace import Workspace
+from chassis.library.gguf_parser import _SHARD_RE as _GGUF_SHARD_RE
+from chassis.library.gguf_parser import compute_file_sha256
 
 ProgressCallback = Callable[[dict[str, Any]], Awaitable[None]]
 
@@ -34,7 +37,6 @@ DEFAULT_SNAPSHOT_PATTERNS: tuple[str, ...] = (
     "*.txt",
 )
 
-_GGUF_SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 _QUANT_TAG_RE = re.compile(
     r"(?:^|[-_/.])("
     r"(?:UD[-_])?(?:I?Q[1-8]_[0-9A-Z_]+|TQ[12]_0|BF16|F16|F32|FP16|FP32|FP8|"
@@ -47,10 +49,6 @@ _REPO_FORMAT_SUFFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _CONTENT_RANGE_TOTAL_RE = re.compile(r"bytes\s+(\d+)-(\d+|\*)/(\d+|\*)", re.IGNORECASE)
-
-
-def _utcnow_iso() -> str:
-    return datetime.now(UTC).isoformat()
 
 
 def _validate_rel_path(rel_path: str) -> PurePosixPath:
@@ -90,17 +88,7 @@ def _validate_slug(value: str, label: str = "slug") -> str:
     cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "-", value.strip()).strip("-")
     if not cleaned or cleaned in {".", ".."}:
         raise ValueError(f"Invalid {label}: {value!r}")
-    return cleaned
-
-
-def _safe_resolve_under(base: Path, rel: str | Path) -> Path:
-    """Resolve `rel` under `base` and assert strict containment."""
-    base_resolved = base.resolve()
-    rel_posix = _validate_rel_path(str(rel))
-    candidate = (base_resolved / Path(*rel_posix.parts)).resolve()
-    if candidate != base_resolved and base_resolved not in candidate.parents:
-        raise ValueError(f"Resolved path escapes target directory: {rel!r}")
-    return candidate
+    return validate_safe_segment(cleaned, field_name=label)
 
 
 def _validate_repo_id(repo_id: str) -> str:
@@ -198,13 +186,13 @@ def resolve_managed_dest_dir(
     validates explicit `dest_subdir` when provided for backwards compatibility.
     """
     if dest_subdir is not None:
-        return _safe_resolve_under(models_dir, dest_subdir)
+        return safe_resolve_under(models_dir, dest_subdir)
 
     family = derive_family_slug(repo_id, family_slug=family_slug)
     fmt = derive_format(filename=filename, files=files)
     variant = derive_variant_slug(filename=filename, files=files, variant_slug=variant_slug)
     rel = f"{family}/{fmt}/{variant}"
-    return _safe_resolve_under(models_dir, rel)
+    return safe_resolve_under(models_dir, rel)
 
 
 def expand_gguf_shards(
@@ -272,17 +260,6 @@ def filter_snapshot_files(
     return selected
 
 
-def _compute_file_sha256(path: Path) -> str:
-    hasher = hashlib.sha256()
-    with path.open("rb") as fh:
-        while True:
-            chunk = fh.read(1024 * 1024)
-            if not chunk:
-                break
-            hasher.update(chunk)
-    return hasher.hexdigest()
-
-
 def _normalize_sha256(digest: str | None) -> str | None:
     if not digest:
         return None
@@ -326,7 +303,7 @@ class DownloadJob:
     include_patterns: list[str] | None = None
     expected_sha256: str | None = None
     error: str | None = None
-    created_at: str = field(default_factory=_utcnow_iso)
+    created_at: str = field(default_factory=utc_now_iso)
     finished_at: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -509,17 +486,17 @@ class HuggingFaceClient:
         safe_repo = _validate_repo_id(repo_id)
         safe_rel = _validate_rel_path(filename)
         rel_for_dest = safe_rel.as_posix() if preserve_relpath else safe_rel.name
-        dest_path = _safe_resolve_under(dest_dir, rel_for_dest)
+        dest_path = safe_resolve_under(dest_dir, rel_for_dest)
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = dest_path.parent / f".{dest_path.name}.part"
         norm_expected_sha = _normalize_sha256(expected_sha256)
 
-        url = f"{self.api_base_url}/{safe_repo}/resolve/main/{safe_rel.as_posix()}"
+        url = f"{self.api_base_url}/{safe_repo}/resolve/main/{quote(safe_rel.as_posix(), safe="/")}"
 
         async with self._get_dest_lock(dest_path):
             # Skip already-verified destination file on retry
             if dest_path.is_file() and norm_expected_sha:
-                existing_dest_sha = await asyncio.to_thread(_compute_file_sha256, dest_path)
+                existing_dest_sha = await asyncio.to_thread(compute_file_sha256, dest_path)
                 if existing_dest_sha.lower() == norm_expected_sha:
                     final_size = dest_path.stat().st_size
                     if on_file_progress is not None:
@@ -624,7 +601,7 @@ class HuggingFaceClient:
             if not tmp_path.is_file():
                 raise FileNotFoundError(f"Expected partial download file missing: {tmp_path}")
 
-            actual_sha = await asyncio.to_thread(_compute_file_sha256, tmp_path)
+            actual_sha = await asyncio.to_thread(compute_file_sha256, tmp_path)
             if norm_expected_sha and actual_sha.lower() != norm_expected_sha:
                 tmp_path.unlink(missing_ok=True)
                 raise ValueError(
@@ -660,9 +637,6 @@ class HuggingFaceClient:
         self.workspace.ensure_layout()
         safe_repo = _validate_repo_id(repo_id)
         safe_rel = _validate_rel_path(filename)
-        os.environ["HF_HOME"] = str(self.workspace.hf_cache_dir)
-        os.environ["HF_HUB_CACHE"] = str(self.workspace.hf_cache_dir / "hub")
-
         target_dir = resolve_managed_dest_dir(
             self.workspace.models_dir,
             safe_repo,
@@ -698,9 +672,6 @@ class HuggingFaceClient:
         """Download a composite sharded GGUF or multi-file repo snapshot into `data/models/<family>/<format>/<variant>/`."""
         self.workspace.ensure_layout()
         safe_repo = _validate_repo_id(repo_id)
-        os.environ["HF_HOME"] = str(self.workspace.hf_cache_dir)
-        os.environ["HF_HUB_CACHE"] = str(self.workspace.hf_cache_dir / "hub")
-
         repo_files: list[dict[str, Any]] = []
         try:
             repo_files = await self.list_repo_files(safe_repo, recursive=True)
@@ -865,7 +836,7 @@ class DownloadJobManager:
                 await task
             if job.status != "cancelled":
                 job.status = "cancelled"
-                job.finished_at = _utcnow_iso()
+                job.finished_at = utc_now_iso()
             await self._emit_status(job)
             return job, True
 
@@ -964,17 +935,17 @@ class DownloadJobManager:
             job.bytes_downloaded = completed_bytes
             job.total_bytes = max(job.total_bytes, completed_bytes)
             job.status = "completed"
-            job.finished_at = _utcnow_iso()
+            job.finished_at = utc_now_iso()
             if self.on_complete is not None:
                 await self.on_complete(job)
             await self._emit_status(job)
         except asyncio.CancelledError:
             job.status = "cancelled"
-            job.finished_at = _utcnow_iso()
+            job.finished_at = utc_now_iso()
             await self._emit_status(job)
             raise
         except Exception as exc:
             job.status = "failed"
             job.error = str(exc)
-            job.finished_at = _utcnow_iso()
+            job.finished_at = utc_now_iso()
             await self._emit_status(job)

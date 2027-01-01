@@ -141,7 +141,7 @@ def _daemon_app(tmp_path: Path, settings: SettingsConfig, daemon_token: str = "c
     ws.ensure_layout()
     store = ConfigStore(ws)
     store.save_settings(settings)
-    SecretsStore(ws).ensure_daemon_token(daemon_token)
+    SecretsStore(ws).ensure_admin_token(daemon_token)
     return create_app(workspace=ws, nvml_backend=make_single_3090_nvml(),
                       config_validator=validate_llama_swap_yaml,
                       start_telemetry=False, start_router_sse=False)

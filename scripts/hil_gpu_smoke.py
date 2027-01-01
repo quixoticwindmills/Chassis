@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Hardware-in-the-Loop (HIL) GPU smoke verification script for Chassis v1.0.
+"""Hardware-in-the-Loop (HIL) GPU smoke verification script for Chassis v0.1.0.
 
 Validates on a real Linux + NVIDIA or Windows + NVIDIA rig:
 1. Real `pynvml` hardware discovery (GPUs, SM arch, PCIe gen/width, ReBAR, P2P, host RAM, CUDA readiness).
 2. Live 1 Hz NVML telemetry collection into a temporary SQLite WAL store.
-3. Real NVML VRAM-release barrier (`wait_for_pids_to_release_vram`) against live GPU process tables.
+3. Real NVML VRAM-release barrier (`wait_for_nvml_vram_release`) against live GPU process tables.
 4. Hardware-predicated engine adapter matching (`EngineRegistry.matching_hardware`).
 5. Core security boundary checks (worker env allowlist, Host/Origin CSRF rejection, optional bwrap offline).
 """
@@ -33,7 +33,7 @@ from chassis.daemon.app import create_app
 from chassis.db.engine import Database
 from chassis.db.repos.telemetry_repo import TelemetryRepository
 from chassis.engines.base import LaunchSpec
-from chassis.engines.registry import build_default_registry
+from chassis.engines.registry import build_registry
 from chassis.hardware.probe import probe_hardware
 from chassis.hardware.telemetry import TelemetryCollector
 from chassis.worker.nvml_barrier import wait_for_nvml_vram_release
@@ -41,7 +41,7 @@ from chassis.worker.supervisor import build_worker_env
 
 
 async def run_hil_smoke(*, run_bwrap_check: bool = True) -> int:
-    print("=== Chassis v1.0 Hardware-in-the-Loop (HIL) GPU Smoke ===")
+    print("=== Chassis v0.1.0 Hardware-in-the-Loop (HIL) GPU Smoke ===")
 
     # 1. Real NVML + Host Hardware Probe
     hw = probe_hardware()
@@ -70,7 +70,7 @@ async def run_hil_smoke(*, run_bwrap_check: bool = True) -> int:
         )
 
     # 2. Hardware-predicated Engine Adapter Matching
-    reg = build_default_registry()
+    reg = build_registry()
     matched = [f"{a.family}:{a.variant}" for a in reg.matching_hardware(hw)]
     print(f"[PASS] Hardware-matched adapters ({len(matched)}): {', '.join(matched)}")
 

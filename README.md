@@ -58,12 +58,18 @@ Too many inference engines? Trying to optimize for your hardware? **Chassis** mi
 | **`llama.cpp:baseline`** | Any NVIDIA GPU (Linux / Windows) | GGUF | OpenAI, Anthropic |
 | **`llama.cpp:llamAmpere`** | Ampere `sm_86` (RTX 30-series) | GGUF | OpenAI, Anthropic |
 | **`llama.cpp:glimmer-turbo`** | Linux, NVIDIA `sm_80+` (RTX 3090 / Ampere+) | GGUF | OpenAI, Anthropic |
+| **`llama.cpp:custom`** | Any (user-supplied drop-in build / custom fork, extends `llama.cpp:baseline`) | GGUF | OpenAI, Anthropic |
+| **`strata:PolyStrata`** | NVIDIA RTX 20-series+ (community Strata fork, extends `strata:baseline`) | Strata packs, GGUF | OpenAI, Anthropic |
+| **`strata:UnbiasedStrata`** | NVIDIA RTX 20-series+ (community Strata fork, extends `strata:baseline`) | Strata packs, GGUF | OpenAI, Anthropic |
+| **`strata:pancake-strata`** | NVIDIA RTX 20-series+ (community Strata fork, extends `strata:baseline`) | Strata packs, GGUF | OpenAI, Anthropic |
 | **`vllm:baseline`** | NVIDIA `sm_80+` (Linux, confined `uv` venv) | Safetensors (BF16/FP8/AWQ/GPTQ/NVFP4) | OpenAI |
 | **`strata:baseline`** | NVIDIA RTX 20-series+ | Strata packs, GGUF | OpenAI, Anthropic |
 | **`strata:basalt`** | Blackwell `sm_120` (CUDA 13 cuBLAS) | `.basalt` (NVFP4) | OpenAI, Anthropic |
 | **`strata:basalt-ampere`** | Ampere `sm_80`/`sm_86` | `.basalt` | OpenAI, Anthropic |
 | **`ninfer:official`** / **`ninfer:community`** | Blackwell `sm_120`/`sm_121` (Linux) | `.ninfer` | OpenAI, Anthropic |
 | **`exllamav3:tabbyapi`** | CUDA 12/13 GPUs (confined `uv` venv) | EXL3 | OpenAI |
+
+> The `llama.cpp:custom` and `strata:*` community-fork rows above are opt-in built-in manifests (`default_on_match: false`, no bundled provisioning) that extend their respective baselines.
 
 > **Want to try another engine or custom fork?** Chassis is specifically designed to make it easy to add and experiment with any engine of your choice — just point your coding agent at Chassis (see [docs/ADD_ENGINE_GUIDE.md](docs/ADD_ENGINE_GUIDE.md)) and have it install and wire up the engine for you. Engines are defined as single-file YAML manifests under `$CHASSIS_HOME/config/engines.d/`, so adding a fork like `ik_llama.cpp` or a brand-new server doesn't require modifying Chassis's core code.
 

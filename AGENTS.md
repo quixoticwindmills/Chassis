@@ -4,7 +4,7 @@ Hardware-adaptive local LLM serving and optimization control plane. Always use `
 
 ## Workspace & Runtime Layout
 
-- **Repo**: `src/chassis/` (`engines/`, `bench/`, `cli/`, `core/`, `db/`, `hardware/`, `library/`, `router/`, `worker/`), `docs/`, `tests/`, `web/`.
+- **Repo**: `src/chassis/` (`engines/`, `bench/`, `cli/`, `core/`, `daemon/`, `db/`, `ecosystem/`, `hardware/`, `library/`, `router/`, `updates/`, `worker/`), `docs/`, `tests/`, `web/`.
 - **Runtime home** (`$CHASSIS_HOME`, resolved from `.chassis-home`):
   - `config/configs.d/<config_id>.yaml` — runnable model configs (`RunConfig`, `schema_version: 2`)
   - `config/roles.yaml` — flat v2 API Roles (`RolesConfig(roles=[ApiRole(...)])`, pure `role -> config_id` pins)
@@ -32,7 +32,7 @@ Hardware-adaptive local LLM serving and optimization control plane. Always use `
 ./chassis engine schema --out docs/engine_manifest.schema.json
 
 # Library & Models
-./chassis library download <hf_repo> --file <glob>  # Uses huggingface_hub (hf_xet)
+./chassis library download <hf_repo> --file <glob>  # Chassis's confined EgressWatchdog-governed httpx downloader (huggingface_hub with hf_xet optionally available in .venv via .[hf] for manual downloads; never raw curl for multi-GB HF files)
 ./chassis library scan                              # Re-index model roots
 ./chassis library list [--json]                     # List artifact_id, format, quant, size, path
 
@@ -64,7 +64,7 @@ Hardware-adaptive local LLM serving and optimization control plane. Always use `
   3. Add the engine ID to `ALL_COMPONENT_IDS` in `tests/contract/test_all_adapters.py`.
   4. Verify with `chassis engine validate`, `install`, `doctor`, and `.venv/bin/pytest tests/unit/test_declarative_engines.py tests/contract/test_all_adapters.py`.
 - **Add a model quant or companion** (see [docs/ADD_MODEL_GUIDE.md](docs/ADD_MODEL_GUIDE.md)):
-  - Download weights via `./chassis library download` (or `huggingface_hub` with `hf_xet` in `.venv`, never raw `curl` for multi-GB HuggingFace files).
+  - Download weights via `./chassis library download` (Chassis's confined `EgressWatchdog`-governed `httpx` downloader; `huggingface_hub` with `hf_xet` is optionally available in `.venv` via `.[hf]` for manual downloads — never raw `curl` for multi-GB HuggingFace files).
   - **Companion file placement**:
     - `mmproj` / `vision` / `audio` / `media`, `drafter` (`*dflash*`, `*draft*`, `*mtp*`), and `abliteration` (`*decensor*`, `*abliterat*`, `*control-vector*`, `*cvec*`) GGUFs go in the **same folder as the model weights** (or a sibling quant subdir under `$CHASSIS_HOME/data/models/<family>/<format>/`), then run `./chassis library scan` so they are indexed as companions (not base models). Never copy/move files inside user external roots — attach them via `POST /api/v1/families/<family_id>/companions`.
     - Chat templates (`.jinja`) go into `$CHASSIS_HOME/data/templates/` via `./chassis template import <path_or_hf_repo> --family-id <family_id>` (never drop raw `.jinja` files into `data/models/`).

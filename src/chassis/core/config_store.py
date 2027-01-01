@@ -178,7 +178,7 @@ class ConfigStore:
             return True
         return False
 
-    # Roles & Operating Modes
+    # API Roles
     def load_roles(self) -> RolesConfig:
         path = self.workspace.roles_yaml
         if not path.exists():
@@ -226,7 +226,7 @@ def ensure_role_tag_on_config(
     if not tag:
         return False
     config = store.load_config(config_id)
-    if config is None or tag in config.tags:
+    if config is None or tag.strip().lower() in {t.lower() for t in config.tags}:
         return False
     config.tags.append(tag)
     store.save_config(config)

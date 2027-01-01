@@ -59,7 +59,7 @@ Inspect compatible engines and per-GPU rankings via `GET /api/v1/engines` + `POS
 * **Core Base Defaults:** `llama.cpp:baseline` (GGUF), `vllm:baseline` (`safetensors` — BF16/FP16/AWQ/GPTQ/FP8/NVFP4), `strata:baseline` (`.strata`/`.gguf`).
 * **Ampere (`sm_86` / `sm_80`):** `llama.cpp:llamAmpere` is auto-enabled by default on `sm_86` and outranks generic `llama.cpp:baseline` (`priority: 80`); `strata:basalt-ampere` (`dunkman/Basalt-Ampere`) for `.basalt` packs; `exllamav3:tabbyapi` for EXL3.
 * **Blackwell (`sm_120` / `sm_120a`):** `strata:basalt` (`.basalt` NVFP4, requires CUDA 13 cuBLAS) or `ninfer:official` (`.ninfer`), plus `vllm:baseline` (native FP8/NVFP4/MXFP4) and `llama.cpp:baseline`.
-* Confirm the selected engine passes its native `doctor` check (`POST /api/v1/engines/<engine_id>/doctor` or `chassis engine doctor <engine_id>`) before creating a Config.
+* Confirm the selected engine passes its native `doctor` check (`POST /api/v1/engines/<engine_id>/doctor` or `./chassis engine doctor <engine_id>`) before creating a Config.
 
 ### 5. Create the Config (`RunConfig`) & Ask User About Tags
 
@@ -79,7 +79,7 @@ Inspect compatible engines and per-GPU rankings via `GET /api/v1/engines` + `POS
 Run a pause-isolated `quick` benchmark on the new Config:
 
 ```bash
-chassis bench run --config <config_id> --profile quick
+./chassis bench run --config <config_id> --profile quick
 ```
 
 Verify in the run summary (`GET /api/v1/benchmarks/runs/<run_id>`):
@@ -91,8 +91,8 @@ Verify in the run summary (`GET /api/v1/benchmarks/runs/<run_id>`):
 
 If this Config should serve external API clients under a stable model-agnostic API Role name (e.g., `model: "coding"`):
 
-1. Ensure the Role exists in flat `config/roles.yaml` (`chassis role create <role_id>`) and does not collide with an existing `config_id`.
-2. Pin `<role_id> -> <config_id>` (`chassis role set <role_id> <config_id>` or `PUT /api/v1/roles/{role_id}`); the router recompiles automatically. Deleting/disabling the Config unpins referencing Roles.
+1. Ensure the Role exists in flat `config/roles.yaml` (`./chassis role create <role_id>`) and does not collide with an existing `config_id`.
+2. Pin `<role_id> -> <config_id>` (`./chassis role set <role_id> <config_id>` or `PUT /api/v1/roles/{role_id}`); the router recompiles automatically. Deleting/disabling the Config unpins referencing Roles.
 3. Confirm with a quick smoke request against `:8080/v1/chat/completions` (or Launchpad's **Quick Test** button).
 
 ---
@@ -101,13 +101,13 @@ If this Config should serve external API clients under a stable model-agnostic A
 
 When adding code-level support for a brand-new open-weights architecture (e.g., `nemochonk`, `muse-glimmer`), verify all four layers before closing out:
 
-1. **GGUF Architecture & Hybrid-Attention Metadata (`src/chassis/library/artifacts.py`):**
+1. **GGUF Architecture & Hybrid-Attention Metadata (`src/chassis/library/gguf_parser.py`):**
    * Confirm the exact `general.architecture` string from upstream `src/llama-arch.cpp` (e.g., `"nemochonk"`, `"muse-glimmer"`).
    * For **hybrid linear-attention** or **sliding-window attention (SWA)** models with >64 layers, verify `parse_gguf_header()` captures per-layer `attention.head_count_kv` arrays (cap is currently `256`) and emits `attention_layer_count`, `sliding_window`, and `effective_kv_ratio` (e.g., `0.25` for 3:1 SWA) into `artifact.metadata` so both `bench/estimator.py` and the Web UI compute accurate 128K–1M context VRAM estimates automatically.
-2. **Quantization & Companion Filename Patterns (`src/chassis/library/artifacts.py` & `src/chassis/library/inspectors.py`):**
-   * Verify any new quant naming conventions (e.g., Unsloth `UD-*`, `*_XL`, `IQ4_NL`, `MXFP4`) and GGML tensor type IDs match `_GGML_TYPE_NAMES`, `_QUANT_FILENAME_RE`, and the shared `infer_family_name()` normalizer in `artifacts.py` / `inspectors.py` so sibling quants auto-group into one `ModelFamily` and per-GPU compatibility rules evaluate accurately.
+2. **Quantization & Companion Filename Patterns (`src/chassis/library/gguf_parser.py` & `src/chassis/library/inspectors.py`):**
+   * Verify any new quant naming conventions (e.g., Unsloth `UD-*`, `*_XL`, `IQ4_NL`, `MXFP4`) and GGML tensor type IDs match `_GGML_TYPE_NAMES` and `_QUANT_FILENAME_RE` (both defined in `gguf_parser.py`), and the shared `infer_family_name()` normalizer in `artifacts.py` / `inspectors.py` so sibling quants auto-group into one `ModelFamily` and per-GPU compatibility rules evaluate accurately.
    * Verify any new multimodal/speculative/abliteration companion naming (e.g., `*perception*.gguf`, `*dflash*.gguf`, `*mtp*.gguf`, `*decensor*.gguf`, `*abliterat*.gguf`, `*control-vector*.gguf`) is included in `_find_all_companion_files()` and `_is_companion_gguf_filename()` in `src/chassis/library/inspectors.py` so companions attach automatically instead of showing up as standalone base models.
 3. **Starter Models Catalog Hygiene (`src/chassis/library/starter_models.json`):**
-   * Always provide a real `hf_repo` (entries with empty `hf_repo` are hidden from the `chassis init` wizard) and an explicit `estimated_kv_mib` for hybrid/SWA architectures whose KV footprint differs from dense-model heuristics. Engine compatibility is ranked dynamically from engine manifests rather than hardcoded per-fork lists.
+   * Always provide a real `hf_repo` (entries with empty `hf_repo` are hidden from the `./chassis init` wizard) and an explicit `estimated_kv_mib` for hybrid/SWA architectures whose KV footprint differs from dense-model heuristics. Engine compatibility is ranked dynamically from engine manifests rather than hardcoded per-fork lists.
 4. **Synthetic GGUF Contract Test (`tests/contract/test_adapter_llama_cpp.py`, `tests/unit/test_phase_b_artifacts.py`):**
    * Add a test using `write_synthetic_gguf()` (which supports scalar + `list[int]` GGUF arrays and tensor info entries) verifying `arch`, `quant_scheme`/`quant_meta`, `attention_layer_count`/`sliding_window`/`effective_kv_ratio`, companion discovery, `infer_family_name()`, and `estimate_memory_footprint()`.

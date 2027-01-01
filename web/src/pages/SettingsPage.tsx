@@ -181,8 +181,7 @@ export function SettingsPage({
         <div>
           <h1 className="text-xl font-semibold tracking-tight">Settings</h1>
           <p className="text-xs text-[var(--ch-muted)] mt-0.5">
-            Scrollable configuration for Roles, Appearance, Power Profiles, Networking, and
-            Sandboxing.
+            Appearance, Power Profiles, Secrets & Storage, Sandboxing, and Hardware Drift.
           </p>
         </div>
         <button
@@ -283,7 +282,7 @@ export function SettingsPage({
         </div>
       </section>
 
-      {/* 3. Power Control & Profiles (Configure here, switch live on Rig) */}
+      {/* 2. Power Control & Profiles (Configure here, switch live on Rig) */}
       <section className="ch-card rounded-xl p-5 space-y-4 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -383,7 +382,7 @@ export function SettingsPage({
         )}
       </section>
 
-      {/* 4. Credentials & Hugging Face Token */}
+      {/* 3. Credentials & Hugging Face Token */}
       <section className="ch-card rounded-xl p-5 space-y-4 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
@@ -431,7 +430,7 @@ export function SettingsPage({
         </div>
       </section>
 
-      {/* 5. GPU Headroom & External Model Roots */}
+      {/* 4. GPU Headroom & External Model Roots */}
       <section className="ch-card rounded-xl p-5 space-y-4 text-xs">
         <div>
           <h2 className="font-semibold text-sm">GPU Headroom &amp; External Model Roots</h2>
@@ -532,7 +531,7 @@ export function SettingsPage({
         </div>
       </section>
 
-      {/* 6. Sandbox & EgressWatchdog */}
+      {/* 5. Sandbox & EgressWatchdog */}
       <section className="ch-card rounded-xl p-5 space-y-4 text-xs">
         <div>
           <h2 className="font-semibold text-sm">Sandbox &amp; EgressWatchdog</h2>

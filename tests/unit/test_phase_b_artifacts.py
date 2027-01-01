@@ -10,7 +10,6 @@ import pytest
 from chassis.core.config_store import ConfigStore
 from chassis.core.models import GpuInfo, HardwareProfile, HostMemoryInfo, ModelArtifact
 from chassis.core.workspace import Workspace
-from chassis.daemon.routes.system import _infer_family_name
 from chassis.engines.declarative import evaluate_compatibility
 from chassis.engines.registry import build_registry
 from chassis.library.artifacts import (
@@ -394,9 +393,9 @@ def test_shared_canonical_family_name_normalizer() -> None:
         arch="muse-glimmer",
     )
     assert infer_family_name(art_nemo) == "NemoChonk Nano 95B-A7B"
-    assert _infer_family_name(art_nemo) == "NemoChonk Nano 95B-A7B"
+    assert infer_family_name(art_nemo) == "NemoChonk Nano 95B-A7B"
     assert slugify_family_name(infer_family_name(art_nemo)) == "nemochonk-nano-95b-a7b"
 
     assert infer_family_name(art_muse) == "Muse Glimmer 1.5 30B"
-    assert _infer_family_name(art_muse) == "Muse Glimmer 1.5 30B"
+    assert infer_family_name(art_muse) == "Muse Glimmer 1.5 30B"
     assert slugify_family_name(infer_family_name(art_muse)) == "muse-glimmer-1-5-30b"

@@ -166,8 +166,6 @@ export function findApiRole(roles: ApiRole[], roleId: string | null | undefined)
     }
   );
 }
-export const findRole = findApiRole;
-
 export function kvBitsForQuant(quantName: string, engine?: EngineSummary): number {
   const key = quantName.trim().toLowerCase();
   if (engine?.memory) {

@@ -213,13 +213,6 @@ _ARCH_EFFECTIVE_KV_RATIO: dict[str, float] = {
     "muse-glimmer": 0.25,
 }
 
-_DEFAULT_FILE_EXTENSIONS: dict[str, str] = {
-    ".gguf": "gguf",
-    ".basalt": "basalt",
-    ".ninfer": "ninfer",
-    ".strata": "strata",
-}
-
 _QUANT_FILENAME_RE = re.compile(
     r"(?:^|[-_.])((?:UD-)?(?:I?Q[1-8]_[01KLMNSX_]+|BF16|F16|F32|FP8|NVFP4|MXFP4|EXL3|TQ[12]_0))(?:[-_.]|$)",
     re.IGNORECASE,

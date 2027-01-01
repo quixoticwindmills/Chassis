@@ -39,7 +39,7 @@ function companionFileOptions(
 }
 
 function fileName(path: string): string {
-  return path.split("/").pop() || path;
+  return path.split(/[\\/]/).pop() || path;
 }
 
 function updateEngineOverride(

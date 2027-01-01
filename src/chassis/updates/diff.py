@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Any
 
 from chassis.engines.base import EngineAdapter
-from chassis.router.compiler import make_llama_swap_validator
 
 
 @dataclass
@@ -18,12 +17,6 @@ class FlagDiffReport:
     removed_flags: list[str] = field(default_factory=list)
     breaking_removed_flags: list[str] = field(default_factory=list)
     passed: bool = True
-
-
-@dataclass
-class RouterSchemaDiffReport:
-    validate_passed: bool
-    output: str
 
 
 def _extract_flag_token(arg: str) -> str | None:
@@ -143,13 +136,3 @@ def diff_config_schema(old_cfg: dict[str, Any], new_cfg: dict[str, Any]) -> dict
         "passed": len(removed) == 0 and len(type_changed) == 0,
     }
 
-
-def validate_candidate_router_config(
-    *,
-    candidate_router_bin: Path,
-    compiled_yaml_path: Path,
-) -> RouterSchemaDiffReport:
-    """Run staged `llama-swap -config <tmp_yaml> -validate` to catch schema breaks before promotion."""
-    validator = make_llama_swap_validator(candidate_router_bin)
-    ok, output = validator(compiled_yaml_path)
-    return RouterSchemaDiffReport(validate_passed=ok, output=output)

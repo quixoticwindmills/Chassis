@@ -18,7 +18,6 @@ from pydantic import BaseModel
 from chassis.core.models import (
     CompanionAsset,
     CompanionKind,
-    ModelArtifact,
     ModelFamiliesConfig,
     ModelFamilyRecord,
     SettingsConfig,
@@ -30,19 +29,9 @@ from chassis.daemon.security import (
     require_scope_dep,
 )
 from chassis.hardware.power import PowerControlError
-from chassis.library.artifacts import infer_family_name, slugify_family_name
 from chassis.library.families import resolve_families_with_artifacts, update_family_tags_in_store
 
 router = APIRouter(prefix="/api/v1", tags=["system"])
-
-
-def _slugify_family_name(name: str) -> str:
-    return slugify_family_name(name)
-
-
-def _infer_family_name(artifact: ModelArtifact) -> str:
-    """Derive a clean human-readable ModelFamily name using the shared canonical normalizer."""
-    return infer_family_name(artifact)
 
 
 class FamilyAssignRequest(BaseModel):

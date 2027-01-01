@@ -95,10 +95,6 @@ def render_assessment_markdown(report: AssessmentReport) -> str:
     return "\n".join(lines)
 
 
-def _sha256_file(path: Path) -> str:
-    return sha256_file(path)
-
-
 class UpdateManager:
     """Orchestrates `assess`, atomic `promote`, and 1-command `rollback` across engines & llama-swap."""
 
@@ -392,7 +388,7 @@ class UpdateManager:
 
         # Persist staged candidate metadata alongside the package so cross-process `promote` works
         meta_path = self._staged_metadata_path(component, candidate_version)
-        binary_sha = _sha256_file(staged.binary_path) if staged.binary_path.is_file() else None
+        binary_sha = sha256_file(staged.binary_path) if staged.binary_path.is_file() else None
         atomic_write_json(
             meta_path,
             {
@@ -580,7 +576,7 @@ class UpdateManager:
             expected_bin_sha = meta.get("binary_sha256") if isinstance(meta, dict) else None
             if isinstance(expected_bin_sha, str) and expected_bin_sha:
                 expected = expected_bin_sha.removeprefix("sha256:").lower()
-                actual = _sha256_file(rollback_bin.resolve()).lower()
+                actual = sha256_file(rollback_bin.resolve()).lower()
                 if actual != expected:
                     raise ValueError(
                         f"Rollback binary SHA-256 mismatch for {component}@{target_version}: "

@@ -319,7 +319,7 @@ export function RigPage({
             const usedMib = live?.vram_used_mib ?? 0;
             const headroomMib = g.reserved_headroom_mib ?? (g.display_attached ? 1024 : 256);
             const activeMib = Math.max(0, usedMib);
-            const reservedExtra = Math.max(0, headroomMib - (g.display_attached ? 0 : 0));
+            const reservedExtra = Math.max(0, headroomMib);
             const capReserved = Math.min(reservedExtra, Math.max(0, g.vram_total_mib - activeMib));
 
             return (

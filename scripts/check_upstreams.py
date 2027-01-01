@@ -205,11 +205,12 @@ def _collect_all_manifest_flags(manifest: ComponentManifest) -> tuple[set[str], 
                     overrides.add(tok)
 
     rmap = manifest.launch.reasoning_map
-    for seq in (rmap.off, rmap.low, rmap.medium, rmap.high):
-        for arg in seq:
-            tok = _extract_flag_token(arg)
-            if tok:
-                overrides.add(tok)
+    if rmap is not None:
+        for seq in (rmap.off, rmap.low, rmap.medium, rmap.high):
+            for arg in seq:
+                tok = _extract_flag_token(arg)
+                if tok:
+                    overrides.add(tok)
 
     return core, overrides
 

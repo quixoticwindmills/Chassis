@@ -84,7 +84,6 @@ class ActiveLeaseState:
     endpoint_url: str | None = None
     worker_stop_event: asyncio.Event | None = None
     worker_task: asyncio.Task[Any] | None = None
-    keepalive_task: asyncio.Task[None] | None = None
     power_baselines_w: dict[str, int] = field(default_factory=dict)
 
 
@@ -272,7 +271,7 @@ class LeaseManager:
                     if config.scheduling.ttl_seconds > 0 and config.scheduling.ttl_seconds < ttl_seconds:
                         lease_warnings.append(
                             f"Config {target_config_id!r} has ttl_seconds={config.scheduling.ttl_seconds}s < lease ttl={ttl_seconds}s; "
-                            "activate Eval Mode (disable_ttl_eviction=true) to guarantee no idle eviction during long grading pauses."
+                            "keep the lease alive (renew it) and make request traffic during long grading pauses, since a router_exclusive lease does not disable the config's idle TTL eviction."
                         )
                     if restrict_router_auth:
                         if self.workspace.llama_swap_yaml.is_file() and not _router_config_uses_auth_file(self.workspace):
@@ -302,15 +301,6 @@ class LeaseManager:
                         self.secrets.write_auth_keys(keys_to_write)
                         state.scoped_router_key = scoped_key
                         state.record.scoped_auth_active = True
-
-                    # Keepalive loop polls router liveness during the lease
-                    async def _keepalive() -> None:
-                        while True:
-                            await asyncio.sleep(30.0)
-                            with contextlib.suppress(Exception):
-                                await self.router_client.running_models()
-
-                    state.keepalive_task = asyncio.create_task(_keepalive(), name=f"lease-ka-{lease_id}")
 
                 else:
                     # `ephemeral_worker`: spawn private isolated worker on ephemeral loopback port
@@ -465,11 +455,6 @@ class LeaseManager:
             }
 
     async def _teardown_state(self, state: ActiveLeaseState, hw: HardwareProfile) -> None:
-        if state.keepalive_task is not None:
-            state.keepalive_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await state.keepalive_task
-
         if state.worker_stop_event is not None:
             state.worker_stop_event.set()
         if state.worker_task is not None:

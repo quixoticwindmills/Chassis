@@ -704,7 +704,7 @@ const isBenchDropActive = benchDropRoleId === role.id && canDropOnBench;
             >
               <Plus className="w-4 h-4 text-[var(--ch-fg)]" />
             </span>
-            <div className="text-xs font-semibold">Empty {role.label} Slot</div>
+            <div className="text-xs font-semibold">Empty {role.label} Bay</div>
             <p className="text-[11px] text-[var(--ch-muted)] max-w-xs">
               Click to choose a Config or drag one here to pin for{" "}
               <code>{role.id}</code>

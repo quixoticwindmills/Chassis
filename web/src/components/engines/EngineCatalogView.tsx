@@ -106,7 +106,7 @@ return (
           <span className="px-2 py-0.5 rounded-full text-xs ch-pill-ok">Router</span>
         </div>
         <div className="text-xs text-[var(--ch-muted)]">
-          Decoupled sibling inference router · capacity pools &amp; Role profiles
+          Decoupled sibling inference router · capacity pools &amp; Configs
         </div>
       </div>
 

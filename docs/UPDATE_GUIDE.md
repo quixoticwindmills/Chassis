@@ -7,8 +7,8 @@ This guide is structured for both **human maintainers** and **coding agents** up
 ## Core Invariants (Never Violate)
 
 1. **Confined Versioned Storage:** All versioned native binaries live under `$CHASSIS_HOME/data/bin/pkg/<component>/<version>/` and Python venv engines live under `$CHASSIS_HOME/data/venvs/<component>/<version>/`, resolved directly from `config/upstream.lock.json` (`active_version` + `install_dir` + `binary_relpath`).
-2. **Never Mutate Live State During Assessment:** `chassis update assess` stages candidate downloads into `data/bin/pkg/<component>/<candidate_version>/` without editing `upstream.lock.json` or live `llama-swap.yaml`.
-3. **Router Restart Boundary:** Promoting an inference engine **never** restarts the sibling `llama-swap` process. Only `chassis update promote llama-swap` (or `rollback llama-swap`) restarts `llama-swap`.
+2. **Never Mutate Live State During Assessment:** `./chassis update assess` stages candidate downloads into `data/bin/pkg/<component>/<candidate_version>/` without editing `upstream.lock.json` or live `llama-swap.yaml`.
+3. **Router Restart Boundary:** Promoting an inference engine **never** restarts the sibling `llama-swap` process. Only `./chassis update promote llama-swap` (or `rollback llama-swap`) restarts `llama-swap`.
 4. **Always Verify SHA-256:** Every staged archive or binary must pass SHA-256 verification before extraction.
 
 ---
@@ -20,6 +20,7 @@ This guide is structured for both **human maintainers** and **coding agents** up
 | `llama-swap` | `mostlygeek/llama-swap` (`v286` verified) | Decoupled sibling (`-watch-config`) | `llama-swap -config <tmp> -validate` (`authFile` `settings.path` + explicit grants, `capacity.pools`, `evict_cost`, `cmdStop` wait, `*checksums.txt`, `linux-amd64`/`linux-arm64`/`windows-amd64`) + ephemeral contract canary |
 | `llama.cpp:baseline` | `ggml-org/llama.cpp` (`v1.2.0` / `b13368+` verified) | CLI flags (`llama-server`) | `nightly-tag.txt` pointer resolution, `llama-*-bin-*` CUDA 13/12/CPU patterns (excluding `cudart-*`), `--help` flag diff (`--no-chat-input-special`, `--no-webui`) + OpenAI/Anthropic SSE + sanity canary |
 | `llama.cpp:llamAmpere` | `JakeATX/llamAmpere` (`v0.9.6.3` verified) | CLI flags (`llama-server`, `sm_86`, prebuilt CUDA 12 `.tar`/`.zip` + `git_cmake`) | `--help` flag diff (`--preset`, `--moe-ram-mib`, `--sjkvarn-body-type`, `--spec-draft-n-min-adaptive`, `--draft-temp-scale`, `--embd-gpu`/`--embd-host`, `--moe-cache-prior*`, `--agent-loop-warn`/`--agent-loop-block`, `--ple`, `--kv-tier`, `--attn-sparse`, `--lsa-map`, `--spec-tree`, `--moe-cache`, `--cpu-moe`, `--loop-effort-map`, `--decensor`, `--decensor-strength`, `--cvec-mode`, `--load-mode`) + canary |
+| `llama.cpp:glimmer-turbo` | `NevermindNilas/glimmer-turbo` | CLI flags (`llama-server`, `sm_80+`, `git_script` `install.sh --build-only`) | `--help` flag diff + canary |
 | `vllm:baseline` | `vllm-project/vllm` | Confined `uv` venv (`python -m vllm.entrypoints.openai.api_server`, `sm_80+`) | `--help` flag diff + `/health` + OpenAI SSE + canary |
 | `strata:baseline` | `niko1221/strata` | Synthesized `engine_config.json` | `serve --help` + JSON schema + canary |
 | `strata:basalt` | `jesdga95/basalt` (`v0.10.0` schema) | Synthesized `engine_config.json` (`sm_120`, OpenAI + Anthropic) | `basalt doctor` + CUDA 13 `cuBLAS` check + strict `basalt_config.schema.json` + canary |
@@ -57,7 +58,7 @@ After adapting manifests/tests for a new release and confirming `--probe-binarie
 ### 1. Stage & Assess Candidate Release
 
 ```bash
-chassis update assess <component> \
+./chassis update assess <component> \
   --version <candidate_version> \
   --source <release_url_or_local_archive> \
   --binary-relpath <relpath_inside_pkg> \
@@ -86,17 +87,17 @@ When `assess` reports `verdict: "fail"` — or before promoting any major upstre
    - `llama-swap` compiler & auth → `src/chassis/router/compiler.py`, `src/chassis/core/secrets.py`
    - **KV cache estimator sync:** If an engine adds new KV quant types (e.g., `sjkvarn4..8`), add their aliases and bits-per-element to `memory.kv_aliases` and `memory.kv_bits_per_element` in that engine's YAML manifest so analytical `n_ctx` seeding and the Web UI Memory Simulator stay in sync automatically.
    - **Test-double parity:** Update `tests/fakes/fake_llama_swap.py` whenever `llama-swap` changes accepted/rejected config keys or `authFile` grants so offline CI unit tests stay faithful to the real binary.
-   - Validate any modified manifest with `chassis engine validate <path>`.
+   - Validate any modified manifest with `./chassis engine validate <path>`.
 4. Run the unified adapter contract suite, upstream audit unit tests, and router compiler tests:
    ```bash
    pytest tests/contract/test_all_adapters.py tests/contract/test_adapter_llama_cpp.py tests/unit/test_latest_upstream_support.py tests/unit/test_check_upstreams.py tests/unit/test_router_compiler.py tests/unit/test_secrets_recovery.py tests/integration/test_update_canary.py
    ```
-5. Re-run `scripts/check_upstreams.py --component <id> --probe-binaries --strict` (updating `docs/upstream_compat.json` with `--update-compat` once clean) and `chassis update assess` until `verdict` is `"pass"`.
+5. Re-run `scripts/check_upstreams.py --component <id> --probe-binaries --strict` (updating `docs/upstream_compat.json` with `--update-compat` once clean) and `./chassis update assess` until `verdict` is `"pass"`.
 
 ### 3. Atomic Promotion
 
 ```bash
-chassis update promote <component> --version <candidate_version>
+./chassis update promote <component> --version <candidate_version>
 ```
 
 This atomically updates `config/upstream.lock.json` (`previous_version` ← old `active_version`, `active_version` ← `<candidate_version>`), recompiles and validates `llama-swap.yaml`, and restarts `llama-swap` **only** if `<component> == "llama-swap"`.
@@ -106,7 +107,7 @@ This atomically updates `config/upstream.lock.json` (`previous_version` ← old 
 If an issue is discovered after promotion:
 
 ```bash
-chassis update rollback <component>
+./chassis update rollback <component>
 ```
 
 Reverts `active_version` to `previous_version` atomically with zero re-download required.

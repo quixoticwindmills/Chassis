@@ -361,7 +361,7 @@ def _lan_app(tmp_path: Path, settings: SettingsConfig):
     ws = Workspace(tmp_path / "ws")
     ws.ensure_layout()
     ConfigStore(ws).save_settings(settings)
-    SecretsStore(ws).ensure_daemon_token("chs_fixed")
+    SecretsStore(ws).ensure_admin_token("chs_fixed")
     return create_app(workspace=ws, nvml_backend=make_single_3090_nvml(),
                       config_validator=validate_llama_swap_yaml, start_telemetry=False, start_router_sse=False)
 

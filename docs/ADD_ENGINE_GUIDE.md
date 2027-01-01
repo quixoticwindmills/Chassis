@@ -9,15 +9,15 @@ Chassis models every inference engine and fork as a self-contained YAML manifest
 Export the live JSON Schema (or point your YAML LSP at the bundled copy at `docs/engine_manifest.schema.json`):
 
 ```bash
-chassis engine schema
-chassis engine schema --out docs/engine_manifest.schema.json
+./chassis engine schema
+./chassis engine schema --out docs/engine_manifest.schema.json
 ```
 
 List all currently resolved engines and check hardware match status:
 
 ```bash
-chassis engine list
-chassis engine list --json
+./chassis engine list
+./chassis engine list --json
 ```
 
 ---
@@ -29,7 +29,7 @@ chassis engine list --json
 To extend an existing engine (e.g., `llama.cpp:baseline`):
 
 ```bash
-chassis engine fork llama.cpp:baseline ik_llama \
+./chassis engine fork llama.cpp:baseline ik_llama \
   --repo ikawrakow/ik_llama.cpp \
   --display-name "ik_llama.cpp"
 ```
@@ -83,7 +83,7 @@ Common null-safe filters:
 
 Inside `config_file.template` mappings, use `$merge: "{{overrides.engine}}"` to merge user-supplied dictionaries into the rendered config before JSON/TOML/YAML serialization.
 
-`static_config_only` marks launch specs that must be rendered once per Config (not per request). Use `{{config.config_id}}` (not `{{slot.slot_id}}`) in templates.
+`static_config_only` is a `serving.lora_capability` enum value: LoRAs are baked into launch args / static config rather than hot-loaded via API (e.g., `strata:baseline`). It is not a general launch-spec marker.
 
 Exact top-level context roots allowed by `validate_manifest_expressions` and populated by `DeclarativeEngineAdapter` in `src/chassis/engines/declarative.py`:
 
@@ -117,37 +117,37 @@ The static expression validator also permits Jinja literals `true`, `false`, `no
 Validate schema, `extends:` resolution, cycle detection, and static expression ASTs:
 
 ```bash
-chassis engine validate ~/.chassis/config/engines.d/llama.cpp/ik_llama.yaml
+./chassis engine validate $CHASSIS_HOME/config/engines.d/llama.cpp/ik_llama.yaml  # default: ~/.local/share/chassis/config/engines.d/llama.cpp/ik_llama.yaml
 ```
 
 Inspect the resolved merged manifest and contributing source files in load order:
 
 ```bash
-chassis engine show llama.cpp:ik_llama --resolved --sources
-chassis engine show llama.cpp:ik_llama --resolved --sources --json
+./chassis engine show llama.cpp:ik_llama --resolved --sources
+./chassis engine show llama.cpp:ik_llama --resolved --sources --json
 ```
 
 ---
 
 ## 6. Provision, Doctor & Canary
 
-Provision from manifest strategies (`uv_venv`, `git_cmake`, `git_go`, `git_auto_native`) or register an existing local binary:
+Provision from manifest strategies (`github_release`, `git_script`, `uv_venv`, `git_cmake`, `git_go`, `git_auto_native`) or register an existing local binary:
 
 ```bash
-chassis engine install llama.cpp:ik_llama
-chassis engine install llama.cpp:ik_llama --existing-binary /path/to/llama-server
+./chassis engine install llama.cpp:ik_llama
+./chassis engine install llama.cpp:ik_llama --existing-binary /path/to/llama-server
 ```
 
 Run diagnostics (`adapter.doctor()`) against the active binary:
 
 ```bash
-chassis engine doctor llama.cpp:ik_llama
+./chassis engine doctor llama.cpp:ik_llama
 ```
 
-Boot an ephemeral `chassis _worker` canary (respects `serving.startup_timeout_s`, SSE streaming, and the 1s sanity gate):
+Boot an ephemeral `./chassis _worker` canary (respects `serving.startup_timeout_s`, SSE streaming, and the 1s sanity gate):
 
 ```bash
-chassis engine canary llama.cpp:ik_llama --artifact <artifact_id>
+./chassis engine canary llama.cpp:ik_llama --artifact <artifact_id>
 ```
 
 If the manifest declares `provisioning.repo` and a `github_release` strategy, verify live asset-pattern matching, checksum discovery, and `--help` flag compatibility against GitHub Releases (see [UPDATE_GUIDE.md](UPDATE_GUIDE.md)):
@@ -179,7 +179,7 @@ tuning_knobs:
 Run a profile-tiered sweep against a config:
 
 ```bash
-chassis bench run --config <config_id> --sweep
+./chassis bench run --config <config_id> --sweep
 ```
 
 Quick checks target `tier: "quick"` knobs; broader profiles explore `reasonable` / `exhaustive` tiers, record metrics in SQLite, and write calibrated memory budgets back to `configs.d/<config_id>.yaml`.

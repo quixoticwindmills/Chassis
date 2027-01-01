@@ -445,7 +445,7 @@ export function EngineDetailView({
             </div>
           ) : (
             <div className="text-[var(--ch-muted)]">
-              Decoupled sibling router managing VRAM/RAM capacity pools, Role profiles, and
+              Decoupled sibling router managing VRAM/RAM capacity pools, Configs, and
               zero-hop streaming.
             </div>
           )}

@@ -911,9 +911,8 @@ export function BenchmarksPage({
               </thead>
               <tbody>
                 {sortedRows.map((r, idx) => {
-                  const matchedConfig = configForRow(r);
                   const powerInfo = getRowPower(r);
-                  const role = { color: "#60a5fa", label: matchedConfig?.display_name || "Config" };
+                  const role = { color: "var(--ch-accent)" };
                   const dec = Number(r.decode_tps ?? 0);
                   const pre = Number(r.prefill_tps ?? 0);
                   const decW = Math.round((dec / maxDecode) * 100);

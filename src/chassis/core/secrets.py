@@ -98,14 +98,6 @@ class SecretsStore:
         env = self.load_env()
         return env.get("CHASSIS_ADMIN_TOKEN") or env.get("CHASSIS_DAEMON_TOKEN")
 
-    def ensure_daemon_token(self, plaintext: str | None = None) -> str:
-        """Deprecated alias for `ensure_admin_token()`."""
-        return self.ensure_admin_token(plaintext)
-
-    def get_daemon_token(self) -> str | None:
-        """Deprecated alias for `get_admin_token()`."""
-        return self.get_admin_token()
-
     # ------------------------------------------------------------------
     # Control-plane secrets.env (HF_TOKEN, admin tokens, etc.)
     # ------------------------------------------------------------------
@@ -236,9 +228,6 @@ class SecretsStore:
         atomic_write_yaml(self.workspace.auth_yaml, payload, mode=0o600)
         apply_owner_only_acl(self.workspace.auth_yaml)
         return self.workspace.auth_yaml
-
-    def write_auth_yaml(self, hashed_keys: list[str], **kwargs: Any) -> Path:
-        return self.write_auth_keys(hashed_keys, **kwargs)
 
     def add_router_api_key(self, plaintext_key: str | None = None) -> tuple[str, str]:
         """Generate (or hash provided) router API key and persist its sha256 hash.
