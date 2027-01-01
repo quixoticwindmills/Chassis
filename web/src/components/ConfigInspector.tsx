@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Copy, Download, Play, Save, Square, Trash2, X } from "lucide-react";
+import { Copy, Download, Pin, Play, Save, Square, Trash2, X } from "lucide-react";
 import { api } from "../api/client";
 import type {
   ChatTemplateRecord,
@@ -197,7 +197,6 @@ export function ConfigInspector({
 
   const apiRoles = roles?.roles ?? [];
   const pinnedRoles = apiRoles.filter((role) => role.config_id === draft.config_id);
-  const pinnedRoleIds = new Set(pinnedRoles.map((role) => role.id.toLowerCase()));
   const roleTagIds = apiRoles.map((role) => role.id);
   const roleTagSet = new Set(roleTagIds.map((tag) => tag.toLowerCase()));
   const customTags = [...new Set(allConfigs.flatMap((item) => item.tags ?? []))]
@@ -346,46 +345,52 @@ export function ConfigInspector({
               <h2 className="text-base font-semibold truncate">
                 {draft.display_name || draft.config_id}
               </h2>
-              {pinnedRoles.map((role) => {
-                const color = resolveRoleColor(role.color);
+              {(draft.tags ?? []).map((tag) => {
+                const matched = findRoleByTag(apiRoles, tag);
+                const color = matched ? resolveRoleColor(matched.color) : null;
                 return (
                   <span
-                    key={role.id}
-                    className="inline-flex items-center px-1.5 py-0.5 rounded-[4px] text-[11px] font-medium border"
-                    style={{
-                      backgroundColor: `color-mix(in srgb, ${color} 16%, transparent)`,
-                      borderColor: `color-mix(in srgb, ${color} 36%, transparent)`,
-                      color,
-                    }}
+                    key={tag}
+                    className="px-1.5 py-0.5 rounded-[4px] text-[11px] font-mono border"
+                    style={
+                      color
+                        ? {
+                            borderColor: `color-mix(in srgb, ${color} 45%, transparent)`,
+                            backgroundColor: `color-mix(in srgb, ${color} 7%, transparent)`,
+                            color,
+                          }
+                        : { borderColor: "var(--ch-border)", color: "var(--ch-muted)" }
+                    }
                   >
-                    {role.label}
+                    {tag}
                   </span>
                 );
               })}
-              {(draft.tags ?? [])
-                .filter((tag) => !pinnedRoleIds.has(tag.toLowerCase()))
-                .map((tag) => {
-                  const matched = findRoleByTag(apiRoles, tag);
-                  const color = matched ? resolveRoleColor(matched.color) : null;
+            </div>
+            {pinnedRoles.length > 0 && (
+              <div className="flex items-center gap-1.5 flex-wrap text-[11px]">
+                <span className="inline-flex items-center gap-1 text-[var(--ch-muted)]">
+                  <Pin className="w-3 h-3" />
+                  Pinned API Role{pinnedRoles.length > 1 ? "s" : ""}:
+                </span>
+                {pinnedRoles.map((role) => {
+                  const color = resolveRoleColor(role.color);
                   return (
                     <span
-                      key={tag}
-                      className="px-1.5 py-0.5 rounded-[4px] text-[11px] font-mono border"
-                      style={
-                        color
-                          ? {
-                              borderColor: `color-mix(in srgb, ${color} 45%, transparent)`,
-                              backgroundColor: `color-mix(in srgb, ${color} 7%, transparent)`,
-                              color,
-                            }
-                          : { borderColor: "var(--ch-border)", color: "var(--ch-muted)" }
-                      }
+                      key={role.id}
+                      className="inline-flex items-center px-1.5 py-0.5 rounded-[4px] font-medium border"
+                      style={{
+                        backgroundColor: `color-mix(in srgb, ${color} 16%, transparent)`,
+                        borderColor: `color-mix(in srgb, ${color} 36%, transparent)`,
+                        color,
+                      }}
                     >
-                      {tag}
+                      {role.label}
                     </span>
                   );
                 })}
-            </div>
+              </div>
+            )}
             <div className="flex items-center gap-2 flex-wrap text-xs text-[var(--ch-muted)]">
               <span className="font-mono">{draft.config_id}</span>
               {artifact && (

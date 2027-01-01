@@ -1,4 +1,4 @@
-import { useEffect, useState, type DragEvent } from "react";
+import { useEffect, useState, type CSSProperties, type DragEvent } from "react";
 import {
   AlertTriangle,
   Check,
@@ -59,8 +59,35 @@ export function ConfigCard({
   onDragEndCard,
 }: ConfigCardProps) {
   const roleLookup = allRoles ?? pinnedRoles;
-  const pinnedRoleIds = new Set(pinnedRoles.map((pr) => pr.id.toLowerCase()));
-  const visibleTags = (config.tags ?? []).filter((tag) => !pinnedRoleIds.has(tag.toLowerCase()));
+  const visibleTags = config.tags ?? [];
+  const pinnedColors = pinnedRoles.map((pr) => resolveRoleColor(pr.color));
+  const pinnedTooltip =
+    pinnedRoles.length > 0
+      ? `Pinned API Role${pinnedRoles.length > 1 ? "s" : ""}: ${pinnedRoles.map((pr) => pr.label).join(", ")}`
+      : undefined;
+  const pinnedCardStyle: CSSProperties | undefined = (() => {
+    if (pinnedColors.length === 1) {
+      return {
+        borderColor: pinnedColors[0],
+        boxShadow: `0 0 0 1px color-mix(in srgb, ${pinnedColors[0]} 55%, transparent)`,
+      };
+    }
+    if (pinnedColors.length > 1) {
+      const stops = pinnedColors
+        .map((col, idx) => {
+          const start = Math.round((idx / pinnedColors.length) * 100);
+          const end = Math.round(((idx + 1) / pinnedColors.length) * 100);
+          return `${col} ${start}%, ${col} ${end}%`;
+        })
+        .join(", ");
+      return {
+        borderColor: "transparent",
+        borderWidth: "2px",
+        background: `linear-gradient(var(--ch-card), var(--ch-card)) padding-box, linear-gradient(135deg, ${stops}) border-box`,
+      };
+    }
+    return undefined;
+  })();
 
   const quantLabel = artifact?.quant ?? artifact?.format.toUpperCase() ?? "";
   const defaultTitle = family
@@ -124,7 +151,7 @@ export function ConfigCard({
   const hasWarning = config.status === "needs_recalibration" || config.tight_headroom_warning;
   const warningText =
     config.status === "needs_recalibration" ? "Needs recalibration" : "Tight VRAM headroom";
-  const hasTagRow = pinnedRoles.length > 0 || visibleTags.length > 0 || hasWarning;
+  const hasTagRow = visibleTags.length > 0 || hasWarning;
 
   return (
     <div
@@ -153,6 +180,8 @@ export function ConfigCard({
       className={`group ch-card ch-card-interactive rounded-xl p-4 cursor-pointer flex flex-col justify-between gap-3 text-left min-w-0 overflow-hidden h-[272px] ${
         draggableCard && !renaming ? "active:cursor-grabbing" : ""
       }`}
+      style={pinnedCardStyle}
+      title={pinnedTooltip}
     >
       {/* Top: Customizable Title, Metadata Subtitle (config_id · quant (size)), Squared Clickable Tags */}
       <div className="space-y-1.5 min-w-0">
@@ -251,37 +280,12 @@ export function ConfigCard({
           {metadataLine}
         </div>
 
-        {/* Squared Clickable Tags (no # prefix) */}
+        {/* Squared Clickable Tags (always strictly config.tags; API Role pin is shown via card outline) */}
         {hasTagRow ? (
           <div
             className="h-6 flex items-center gap-1.5 overflow-hidden flex-nowrap"
             onClick={(e) => e.stopPropagation()}
           >
-            {pinnedRoles.map((pr) => {
-              const roleCol = resolveRoleColor(pr.color);
-              return (
-                <button
-                  key={pr.id}
-                  type="button"
-                  onClick={() => onSelectTag?.(pr.id)}
-                  className={`inline-flex items-center px-1.5 py-0.5 rounded-[4px] text-[11px] font-medium border transition whitespace-nowrap shrink-0 ${
-                    onSelectTag ? "cursor-pointer hover:brightness-110" : "cursor-default"
-                  }`}
-                  style={{
-                    backgroundColor: `color-mix(in srgb, ${roleCol} 16%, transparent)`,
-                    borderColor: `color-mix(in srgb, ${roleCol} 38%, transparent)`,
-                    color: roleCol,
-                  }}
-                  title={
-                    onSelectTag
-                      ? `Filter Configs tagged ${pr.id}`
-                      : `Pinned API Role: ${pr.id}`
-                  }
-                >
-                  {pr.label}
-                </button>
-              );
-            })}
             {visibleTags.map((tag) => {
               const matchedRole = findRoleByTag(roleLookup, tag);
               const matchedCol = matchedRole ? resolveRoleColor(matchedRole.color) : null;
