@@ -12,6 +12,7 @@ import type {
 } from "../../types/chassis";
 import {
   compatibleEnginesForFormat,
+  dedupeTags,
   findRoleByTag,
   fmtBytesGiB,
   hfFileUrl,
@@ -85,14 +86,10 @@ export function FamilyDetailView({
   const roleQuickAddTags = apiRoles
     .map((role) => role.id)
     .filter((id) => !isTagPresent(id));
-  const existingCustomTags = Array.from(
-    new Set(
-      configs
-        .filter((c) => familyArtifactIds.has(c.artifact_id))
-        .flatMap((c) => c.tags ?? [])
-        .map((t) => t.trim())
-        .filter(Boolean),
-    ),
+  const existingCustomTags = dedupeTags(
+    configs
+      .filter((c) => familyArtifactIds.has(c.artifact_id))
+      .flatMap((c) => c.tags ?? []),
   ).filter((tag) => !isTagPresent(tag) && !apiRoles.some((r) => r.id.toLowerCase() === tag.toLowerCase()));
   const affectedConfigsForRemoval = tagToRemove
     ? configs.filter(

@@ -18,7 +18,7 @@ import type {
   SettingsConfig,
   RunConfig,
 } from "../types/chassis";
-import { fmtCtx, fmtGiB } from "../utils/format";
+import { dedupeTags, fmtCtx, fmtGiB } from "../utils/format";
 
 interface BenchmarksPageProps {
   rows: MatrixRow[];
@@ -280,7 +280,9 @@ export function BenchmarksPage({
       (c) => c.engine_component === rowEngine && c.display_name === String(r.model ?? ""),
     );
   };
-  const allTags = [...new Set(configs.flatMap((c) => c.tags ?? []))].sort();
+  const allTags = dedupeTags(configs.flatMap((c) => c.tags ?? [])).sort((a, b) =>
+    a.localeCompare(b),
+  );
   const powerProfiles = settings?.power_profiles ?? [];
 
   const uniqueEngines = useMemo(
@@ -459,7 +461,12 @@ export function BenchmarksPage({
           return false;
         }
       }
-      if (tagFilter !== "all" && !(configForRow(r)?.tags ?? []).includes(tagFilter)) return false;
+      if (
+        tagFilter !== "all" &&
+        !(configForRow(r)?.tags ?? []).some((t) => t.toLowerCase() === tagFilter.toLowerCase())
+      ) {
+        return false;
+      }
       if (search.trim()) {
         const pInfo = getRowPower(r);
         const hay = `${r.model ?? ""} ${r.quant ?? ""} ${r.engine ?? ""} ${r.gpu ?? ""} ${r.kv_quant ?? ""} ${pInfo.displayLabel} ${pInfo.capLabel}`.toLowerCase();

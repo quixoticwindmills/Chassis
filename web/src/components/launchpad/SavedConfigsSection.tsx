@@ -246,7 +246,7 @@ export function SavedConfigsSection({
             key={id}
             type="button"
             onClick={() => onTagFilterChange(active ? "all" : id)}
-            className="inline-flex items-center px-2.5 py-1 rounded-[4px] text-xs font-medium border transition cursor-pointer"
+            className="inline-flex items-center px-2.5 py-1 rounded-[4px] text-xs font-medium font-mono border transition cursor-pointer"
             style={
               active && matchedCol
                 ? {
@@ -263,7 +263,7 @@ export function SavedConfigsSection({
             }
             title={matched ? `Filter Configs tagged ${id} (${matched.label} role)` : undefined}
           >
-            {matched?.label ?? id}
+            {id}
           </button>
         );
       })}

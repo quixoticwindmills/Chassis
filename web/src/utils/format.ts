@@ -110,6 +110,21 @@ export function roleColorToHex(color: string | null | undefined): string {
   return "#5b9bd5";
 }
 
+export function dedupeTags(rawTags: Iterable<string | null | undefined>): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of rawTags) {
+    const tag = String(raw ?? "").trim();
+    if (!tag) continue;
+    const key = tag.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push(tag);
+    }
+  }
+  return out;
+}
+
 export function findRoleByTag(roles: ApiRole[], tag: string): ApiRole | undefined {
   const norm = tag.trim().toLowerCase();
   if (!norm) return undefined;

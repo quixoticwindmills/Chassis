@@ -15,6 +15,7 @@ import type {
   RunConfig,
 } from "../types/chassis";
 import {
+  dedupeTags,
   estimateClientMemory,
   findRoleByTag,
   fmtGiB,
@@ -199,9 +200,9 @@ export function ConfigInspector({
   const pinnedRoles = apiRoles.filter((role) => role.config_id === draft.config_id);
   const roleTagIds = apiRoles.map((role) => role.id);
   const roleTagSet = new Set(roleTagIds.map((tag) => tag.toLowerCase()));
-  const customTags = [...new Set(allConfigs.flatMap((item) => item.tags ?? []))]
+  const customTags = dedupeTags(allConfigs.flatMap((item) => item.tags ?? []))
     .filter((tag) => !roleTagSet.has(tag.toLowerCase()))
-    .sort();
+    .sort((a, b) => a.localeCompare(b));
   const suggestedTags = [...roleTagIds, ...customTags];
   const memorySim =
     sim ?? estimateClientMemory(artifact, draft, poolVramMib, targetRamMib, selectedEngine);
@@ -264,12 +265,12 @@ export function ConfigInspector({
   const handleSave = async () => {
     setSaving(true);
     try {
-      const pendingTag = tagInput.trim();
-      const finalTags =
-        pendingTag && !(draft.tags ?? []).includes(pendingTag)
-          ? [...(draft.tags ?? []), pendingTag]
-          : [...(draft.tags ?? [])];
-      if (pendingTag) setTagInput("");
+      const pendingParts = tagInput
+        .split(/[,\s]+/)
+        .map((part) => part.trim())
+        .filter(Boolean);
+      const finalTags = dedupeTags([...(draft.tags ?? []), ...pendingParts]);
+      if (pendingParts.length > 0) setTagInput("");
       const parsedContext = parseContextInput(nCtxInput);
       const finalContext = parsedContext !== null ? Math.max(256, parsedContext) : draft.runtime.n_ctx;
       setNCtxInput(String(finalContext));

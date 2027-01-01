@@ -12,7 +12,7 @@ import type {
   RunConfig,
   SettingsConfig,
 } from "../types/chassis";
-import { ROLE_PALETTE } from "../utils/format";
+import { dedupeTags, ROLE_PALETTE } from "../utils/format";
 import { ConfigCard } from "../components/ConfigCard";
 import { ConfigPickerModal } from "../components/launchpad/ConfigPickerModal";
 import { RoleBayModule } from "../components/launchpad/RoleBayModule";
@@ -176,9 +176,9 @@ export function LaunchpadPage(props: LaunchpadPageProps) {
   const { roleTags, customTags } = useMemo(() => {
     const rTags = apiRoles.map((r) => r.id);
     const rTagSet = new Set(rTags.map((t) => t.toLowerCase()));
-    const cTags = [...new Set(configs.flatMap((c) => c.tags ?? []))]
+    const cTags = dedupeTags(configs.flatMap((c) => c.tags ?? []))
       .filter((t) => !rTagSet.has(t.toLowerCase()))
-      .sort();
+      .sort((a, b) => a.localeCompare(b));
     return { roleTags: rTags, customTags: cTags };
   }, [apiRoles, configs]);
 
