@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -18,6 +19,20 @@ _ROLE_ID_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$')
 def utc_now_iso() -> str:
     """Return an ISO-8601 UTC timestamp string."""
     return datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
+
+def normalize_tags(raw_tags: Iterable[Any] | None) -> list[str]:
+    """Strip whitespace and deduplicate tags case-insensitively while preserving first-seen casing."""
+    if raw_tags is None:
+        return []
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in raw_tags:
+        tag = str(item).strip()
+        if tag and tag.lower() not in seen:
+            seen.add(tag.lower())
+            result.append(tag)
+    return result
 
 
 def normalize_pci_bus_id(value: str | bytes) -> str:
@@ -305,16 +320,7 @@ class RunConfig(BaseModel):
     @field_validator("tags", mode="before")
     @classmethod
     def _normalize_tags(cls, v: Any) -> list[str]:
-        if v is None:
-            return []
-        seen: set[str] = set()
-        result: list[str] = []
-        for item in v:
-            tag = str(item).strip()
-            if tag and tag not in seen:
-                seen.add(tag)
-                result.append(tag)
-        return result
+        return normalize_tags(v)
 
     @field_validator("power_limits_w", mode="before")
     @classmethod
@@ -497,16 +503,7 @@ class ModelFamilyRecord(BaseModel):
     @field_validator("default_tags", mode="before")
     @classmethod
     def _normalize_default_tags(cls, v: Any) -> list[str]:
-        if v is None:
-            return []
-        seen: set[str] = set()
-        result: list[str] = []
-        for item in v:
-            tag = str(item).strip()
-            if tag and tag.lower() not in seen:
-                seen.add(tag.lower())
-                result.append(tag)
-        return result
+        return normalize_tags(v)
 
 
 class ModelFamiliesConfig(BaseModel):
@@ -564,7 +561,7 @@ class SettingsConfig(BaseModel):
     vram_drift_threshold_pct: float = Field(default=10.0, gt=0.0)
     allow_engine_python_hooks: bool = False
     require_local_auth: bool = False
-    require_remote_auth: bool = True
+    require_remote_auth: bool = False
     router_auth_enabled: bool | None = None
 
     @property

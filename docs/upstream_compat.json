@@ -17,7 +17,7 @@
       "repo": "JakeATX/llamAmpere",
       "last_verified_tag": "v0.9.6.3",
       "verified_at": "2026-12-30",
-      "notes": "Verified v0.9.4 (prebuilt CUDA 12 .tar/.zip + .sha256 sidecars, --ple, --kv-tier, --attn-sparse, --lsa-map, --spec-tree, --moe-cache, --cpu-moe, --loop-effort-map)."
+      "notes": "Verified v0.9.6.3 (prebuilt CUDA 12 .tar/.zip + .sha256 sidecars, --ple, --kv-tier, --attn-sparse, --lsa-map, --spec-tree, --moe-cache, --cpu-moe, --loop-effort-map, --decensor, --decensor-strength, --cvec-mode, --load-mode)."
     }
   }
 }

@@ -17,6 +17,7 @@ from typing import Any
 from chassis.core.config_store import atomic_write_json
 from chassis.core.models import utc_now_iso
 from chassis.core.proc import get_process_start_time, is_pid_alive
+from chassis.core.secrets import SecretsStore
 from chassis.core.workspace import Workspace
 
 
@@ -76,11 +77,19 @@ def is_record_alive(record: DaemonPidRecord | None) -> bool:
     return is_pid_alive(record.pid, expected_start_time=record.process_start_time)
 
 
-def health_check(host: str, port: int, *, timeout: float = 2.0, path: str = "/api/v1/system/health") -> bool:
+def health_check(
+    host: str,
+    port: int,
+    *,
+    timeout: float = 2.0,
+    path: str = "/api/v1/system/health",
+    token: str | None = None,
+) -> bool:
     connect_host = "127.0.0.1" if host in {"0.0.0.0", "::", "[::]", ""} else host
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
     for p in (path, "/api/v1/health"):
         try:
-            req = urllib.request.Request(f"http://{connect_host}:{port}{p}", method="GET")
+            req = urllib.request.Request(f"http://{connect_host}:{port}{p}", headers=headers, method="GET")
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return 200 <= resp.status < 300
         except Exception:
@@ -88,13 +97,13 @@ def health_check(host: str, port: int, *, timeout: float = 2.0, path: str = "/ap
     return False
 
 
-def wait_for_health(host: str, port: int, *, timeout_s: float = 10.0) -> bool:
+def wait_for_health(host: str, port: int, *, timeout_s: float = 10.0, token: str | None = None) -> bool:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
-        if health_check(host, port, timeout=1.0):
+        if health_check(host, port, timeout=1.0, token=token):
             return True
         time.sleep(0.1)
-    return health_check(host, port, timeout=1.0)
+    return health_check(host, port, timeout=1.0, token=token)
 
 
 def daemon_log_path(workspace: Workspace) -> Path:
@@ -104,7 +113,8 @@ def daemon_log_path(workspace: Workspace) -> Path:
 def status_dict(workspace: Workspace) -> dict[str, Any]:
     record = read_pidfile(workspace)
     alive = is_record_alive(record)
-    healthy = health_check(record.host, record.port, timeout=0.75) if alive and record else False
+    token = SecretsStore(workspace).get_admin_token() if alive else None
+    healthy = health_check(record.host, record.port, timeout=0.75, token=token) if alive and record else False
     return {
         "running": bool(alive),
         "healthy": bool(healthy),
@@ -137,7 +147,8 @@ def stop_record(workspace: Workspace, *, grace_s: float = 10.0) -> dict[str, Any
     record = read_pidfile(workspace)
     if record is None:
         return {"running": False, "stopped": False, "pid": None}
-    healthy = health_check(record.host, record.port, timeout=0.75) if is_record_alive(record) else False
+    token = SecretsStore(workspace).get_admin_token() if is_record_alive(record) else None
+    healthy = health_check(record.host, record.port, timeout=0.75, token=token) if is_record_alive(record) else False
     if not is_record_alive(record):
         clear_pidfile(workspace)
         return {"running": False, "stopped": False, "pid": record.pid, "healthy": healthy, "stale": True}

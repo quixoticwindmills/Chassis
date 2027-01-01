@@ -94,9 +94,8 @@ def _try_daemon_request(
     Returns `(reached_daemon, status_code, parsed_payload)`. If no local Chassis daemon is
     listening on the configured host/port, returns `(False, 0, None)` for offline fallback.
 
-    Auth must mirror `chassis.daemon.security`: an admin token always wins; the daemon
-    token is only accepted when `require_local_auth` is set or the daemon is bound
-    non-localhost, so open localhost setups send no Authorization header at all.
+    Always attaches `CHASSIS_ADMIN_TOKEN` as Bearer auth when present; the daemon accepts
+    a valid admin token in every bind/auth mode.
     """
     import httpx
 
@@ -104,12 +103,8 @@ def _try_daemon_request(
     base = format_http_url(connect_host_for_bind(settings.daemon_host), settings.daemon_port)
     secrets = SecretsStore(ws)
     headers: dict[str, str] = {}
-    if admin_token := secrets.get_secret("CHASSIS_ADMIN_TOKEN"):
+    if admin_token := secrets.get_admin_token():
         headers["Authorization"] = f"Bearer {admin_token}"
-    elif (settings.require_local_auth or settings.bind_mode != "localhost") and (
-        daemon_token := secrets.get_daemon_token()
-    ):
-        headers["Authorization"] = f"Bearer {daemon_token}"
 
     try:
         with httpx.Client(trust_env=False) as client:
@@ -133,6 +128,46 @@ def _try_daemon_request(
             return True, resp.status_code, payload
     except Exception:
         return False, 0, None
+
+
+def _check_daemon_workspace(ws: Workspace) -> tuple[bool, bool | None, int, Any]:
+    """Check whether a live daemon is reachable and bound to `ws`.
+
+    Returns `(reached, workspace_matches, status_code, payload)` where
+    `workspace_matches` is `True`/`False` when `/api/v1/system/status` reports
+    `chassis_home`, or `None` if the daemon did not report `chassis_home`.
+    """
+    import chassis.cli.main as _cli_main
+
+    reached, status_code, status_body = _cli_main._try_daemon_request(
+        ws, "GET", "/api/v1/system/status"
+    )
+    if not reached:
+        return False, None, 0, None
+    if 200 <= status_code < 300 and isinstance(status_body, dict):
+        reported_home = status_body.get("chassis_home")
+        if isinstance(reported_home, str) and reported_home.strip():
+            matches = Path(reported_home).expanduser().resolve() == ws.root.resolve()
+            return True, matches, status_code, status_body
+        return True, None, status_code, status_body
+    return True, None, status_code, status_body
+
+
+def _resolve_daemon_target(
+    ws: Workspace,
+    *,
+    as_json: bool,
+    error_context: dict[str, Any] | None = None,
+) -> tuple[bool, bool | None]:
+    """Check daemon workspace identity and exit immediately on unexpected daemon status errors."""
+    reached, ws_matches, status_sc, status_body = _check_daemon_workspace(ws)
+    if reached and ws_matches is None and not (200 <= status_sc < 300 or status_sc == 404):
+        detail = status_body.get("detail", status_body) if isinstance(status_body, dict) else status_body
+        msg = f"Daemon status check failed ({status_sc}): {detail}"
+        err_payload: dict[str, Any] = {**(error_context or {}), "error": msg}
+        _emit(err_payload, as_json, msg)
+        raise typer.Exit(code=1)
+    return reached, ws_matches
 
 
 def _compile_and_promote_router(ws: Workspace, store: ConfigStore, settings: Any, *, allow_system_llama_swap: bool = False) -> tuple[bool, str | None, list[str]]:

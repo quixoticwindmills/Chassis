@@ -22,9 +22,15 @@ from chassis.core.models import (
     ModelFamilyRecord,
     SettingsConfig,
 )
-from chassis.daemon.security import require_admin, require_scope_dep
+from chassis.daemon.security import (
+    _client_is_loopback,
+    allow_authenticated,
+    require_admin,
+    require_scope_dep,
+)
 from chassis.hardware.power import PowerControlError
 from chassis.library.artifacts import infer_family_name, slugify_family_name
+from chassis.library.families import resolve_families_with_artifacts, update_family_tags_in_store
 
 router = APIRouter(prefix="/api/v1", tags=["system"])
 
@@ -36,110 +42,6 @@ def _slugify_family_name(name: str) -> str:
 def _infer_family_name(artifact: ModelArtifact) -> str:
     """Derive a clean human-readable ModelFamily name using the shared canonical normalizer."""
     return infer_family_name(artifact)
-
-
-def resolve_families_with_artifacts(
-    saved: ModelFamiliesConfig,
-    artifacts: list[ModelArtifact],
-) -> list[dict[str, Any]]:
-    """Merge persisted ModelFamily mappings with auto-inferred families for unmapped artifacts."""
-    artifact_map = {a.artifact_id: a for a in artifacts}
-    assigned: set[str] = set()
-    families: list[ModelFamilyRecord] = []
-
-    for rec in saved.families:
-        valid_ids = [aid for aid in rec.artifact_ids if aid in artifact_map]
-        assigned.update(valid_ids)
-        families.append(rec.model_copy(update={"artifact_ids": valid_ids}))
-
-    inferred_groups: dict[str, ModelFamilyRecord] = {}
-    for art in artifacts:
-        if art.artifact_id in assigned:
-            continue
-        fam_name = _infer_family_name(art)
-        fam_id = _slugify_family_name(fam_name)
-        existing = next((f for f in families if f.family_id == fam_id), None)
-        if existing is not None:
-            existing.artifact_ids.append(art.artifact_id)
-            continue
-        if fam_id not in inferred_groups:
-            hf_repo = art.metadata.get("hf_repo") if isinstance(art.metadata.get("hf_repo"), str) else None
-            inferred_groups[fam_id] = ModelFamilyRecord(
-                family_id=fam_id,
-                name=fam_name,
-                origin=f"{hf_repo} (auto-inferred)" if hf_repo else "Local artifact (auto-inferred)",
-                hf_repo=hf_repo,
-                arch=art.arch,
-                artifact_ids=[],
-            )
-        inferred_groups[fam_id].artifact_ids.append(art.artifact_id)
-
-    all_families = [*families, *inferred_groups.values()]
-    output: list[dict[str, Any]] = []
-    for fam in all_families:
-        variants_objs = [artifact_map[aid] for aid in fam.artifact_ids if aid in artifact_map]
-        variants = [v.model_dump(mode="json") for v in variants_objs]
-
-        # Merge persisted family companions with auto-discovered variant companions
-        merged_companions: list[dict[str, Any]] = [c.model_dump(mode="json") for c in fam.companions]
-        seen_paths: set[str] = {str(c.path) for c in fam.companions}
-
-        for v in variants_objs:
-            raw_list = v.metadata.get("media_companions")
-            candidates: list[dict[str, Any]] = list(raw_list) if isinstance(raw_list, list) else []
-            if v.mmproj_path and not any(c.get("path") == v.mmproj_path for c in candidates):
-                candidates.append(
-                    {"kind": "mmproj", "name": Path(v.mmproj_path).name, "path": v.mmproj_path, "size_bytes": 0}
-                )
-            if v.drafter_path and not any(c.get("path") == v.drafter_path for c in candidates):
-                candidates.append(
-                    {"kind": "drafter", "name": Path(v.drafter_path).name, "path": v.drafter_path, "size_bytes": 0}
-                )
-            for item in candidates:
-                cpath = str(item.get("path") or "")
-                if not cpath or cpath in seen_paths:
-                    continue
-                seen_paths.add(cpath)
-                cid = "auto-" + hashlib.sha256(cpath.encode("utf-8")).hexdigest()[:10]
-                merged_companions.append(
-                    {
-                        "asset_id": cid,
-                        "kind": item.get("kind", "mmproj"),
-                        "name": item.get("name") or Path(cpath).name,
-                        "path": cpath,
-                        "size_bytes": int(item.get("size_bytes") or 0),
-                        "sha256": None,
-                        "hf_repo": fam.hf_repo,
-                        "variant_ids": [],
-                        "auto_discovered": True,
-                    }
-                )
-
-        default_mmproj = fam.default_mmproj_path
-        if not default_mmproj:
-            for c in merged_companions:
-                if c.get("kind") in {"mmproj", "vision"}:
-                    default_mmproj = str(c["path"])
-                    break
-
-        has_vision = bool(default_mmproj) or any(
-            bool(v.metadata.get("has_embedded_vision")) for v in variants_objs
-        )
-        has_audio = any(c.get("kind") == "audio" for c in merged_companions) or any(
-            bool(v.metadata.get("has_embedded_audio")) for v in variants_objs
-        )
-
-        output.append(
-            {
-                **fam.model_dump(mode="json"),
-                "default_mmproj_path": default_mmproj,
-                "companions": merged_companions,
-                "has_vision": has_vision,
-                "has_audio": has_audio,
-                "variants": variants,
-            }
-        )
-    return output
 
 
 class FamilyAssignRequest(BaseModel):
@@ -167,18 +69,50 @@ class AuthSessionRequest(BaseModel):
     token: str | None = None
 
 
-@router.post("/auth/session")
+def _is_https_request(request: Request) -> bool:
+    if request.url.scheme == "https":
+        return True
+    if _client_is_loopback(request.scope):
+        forwarded = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+        return forwarded == "https"
+    return False
+
+
+@router.post("/auth/session", dependencies=[Depends(allow_authenticated)])
 async def create_auth_session(request: Request, body: AuthSessionRequest | None = None) -> JSONResponse:
+    from chassis.core.secrets import derive_session_cookie
+
     state = request.app.state.chassis
-    expected = state.secrets.get_daemon_token()
+    expected = state.secrets.get_admin_token()
     candidate = (body.token if body else None) or ""
     if not candidate:
         auth = request.headers.get("authorization", "")
         candidate = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
     if not expected or not _hmac.compare_digest(candidate, expected):
-        raise HTTPException(status_code=401, detail="Invalid CHASSIS_DAEMON_TOKEN")
+        raise HTTPException(status_code=401, detail="Invalid CHASSIS_ADMIN_TOKEN")
+    cookie_val = derive_session_cookie(expected)
     resp = JSONResponse({"authenticated": True})
-    resp.set_cookie("chassis_session", expected, httponly=True, samesite="strict", path="/")
+    resp.set_cookie(
+        "chassis_session",
+        cookie_val,
+        httponly=True,
+        samesite="strict",
+        secure=_is_https_request(request),
+        path="/",
+    )
+    return resp
+
+
+@router.post("/auth/logout", dependencies=[Depends(allow_authenticated)])
+async def logout_auth_session(request: Request) -> JSONResponse:
+    resp = JSONResponse({"authenticated": False})
+    resp.delete_cookie(
+        "chassis_session",
+        httponly=True,
+        samesite="strict",
+        secure=_is_https_request(request),
+        path="/",
+    )
     return resp
 
 
@@ -189,7 +123,7 @@ async def get_settings(request: Request) -> dict[str, Any]:
 
 
 @router.put("/settings", dependencies=[Depends(require_admin)])
-async def update_settings(body: SettingsConfig, request: Request) -> dict[str, Any]:
+async def update_settings(body: SettingsConfig, request: Request) -> Any:
     if request.scope.get("chassis_auth_scopes") is not None:
         raise HTTPException(status_code=403, detail="Plugins cannot modify global settings")
     state = request.app.state.chassis
@@ -226,7 +160,30 @@ async def update_settings(body: SettingsConfig, request: Request) -> dict[str, A
             "router_auth_enabled": body.router_auth_enabled,
         },
     )
-    return body.model_dump(mode="json")
+    return_payload = body.model_dump(mode="json")
+    actor = request.scope.get("chassis_auth_actor")
+    enabling_auth_from_open_browser = (
+        request.scope.get("chassis_auth_scopes") is None
+        and (
+            (actor == "user" and not existing.require_local_auth and body.require_local_auth)
+            or (actor == "lan_open" and not existing.require_remote_auth and body.require_remote_auth)
+        )
+    )
+    if enabling_auth_from_open_browser:
+        from chassis.core.secrets import derive_session_cookie
+
+        admin_tok = state.secrets.ensure_admin_token()
+        resp = JSONResponse(return_payload)
+        resp.set_cookie(
+            "chassis_session",
+            derive_session_cookie(admin_tok),
+            httponly=True,
+            samesite="strict",
+            secure=_is_https_request(request),
+            path="/",
+        )
+        return resp
+    return return_payload
 
 
 def _detect_local_ipv4s() -> list[str]:
@@ -267,7 +224,7 @@ async def get_network_auth_status(request: Request) -> dict[str, Any]:
 
     state = request.app.state.chassis
     settings = state.config_store.load_settings()
-    admin_token = state.secrets.get_secret("CHASSIS_ADMIN_TOKEN")
+    admin_token = state.secrets.get_admin_token()
     router_admin = state.secrets.get_router_admin_token()
     router_admin_hash = hash_api_key(router_admin) if router_admin else None
     hashes = state.secrets.load_auth_keys()
@@ -287,7 +244,7 @@ async def get_network_auth_status(request: Request) -> dict[str, Any]:
     )
     return {
         "admin_token_configured": bool(admin_token),
-        "daemon_token_configured": bool(state.secrets.get_daemon_token()),
+        "authenticated_via": request.scope.get("chassis_auth_actor", "user"),
         "require_remote_auth": settings.require_remote_auth,
         "require_local_auth": settings.require_local_auth,
         "router_auth_enabled": effective_router_auth,
@@ -298,23 +255,51 @@ async def get_network_auth_status(request: Request) -> dict[str, Any]:
     }
 
 
+@router.get("/network/admin-token", dependencies=[Depends(require_admin)])
+async def get_network_admin_token(request: Request) -> dict[str, Any]:
+    if request.scope.get("chassis_auth_scopes") is not None:
+        raise HTTPException(status_code=403, detail="Plugins cannot read admin tokens")
+    if request.scope.get("chassis_auth_actor") == "lan_open":
+        raise HTTPException(
+            status_code=403,
+            detail="Cannot reveal CHASSIS_ADMIN_TOKEN over unauthenticated open LAN; view it from localhost or enable remote auth and sign in",
+        )
+    state = request.app.state.chassis
+    token = state.secrets.ensure_admin_token()
+    return {"admin_token_configured": True, "token": token}
+
+
 @router.put("/network/admin-token", dependencies=[Depends(require_admin)])
-async def update_network_admin_token(body: AdminTokenUpdateRequest, request: Request) -> dict[str, Any]:
-    from chassis.core.secrets import generate_api_key
+async def update_network_admin_token(body: AdminTokenUpdateRequest, request: Request) -> JSONResponse:
+    from chassis.core.secrets import derive_session_cookie
 
     if request.scope.get("chassis_auth_scopes") is not None:
         raise HTTPException(status_code=403, detail="Plugins cannot modify admin tokens")
-    state = request.app.state.chassis
     if body.clear:
-        env_map = state.secrets.load_env()
-        env_map.pop("CHASSIS_ADMIN_TOKEN", None)
-        state.secrets.save_env(env_map)
-        return {"admin_token_configured": False, "token": None}
-    raw = generate_api_key("chs_admin") if body.generate else (body.token or "").strip()
-    if not raw:
-        raise HTTPException(status_code=400, detail="Provide a token, set generate=true, or clear=true")
-    state.secrets.set_secret("CHASSIS_ADMIN_TOKEN", raw)
-    return {"admin_token_configured": True, "token": raw if body.generate else None}
+        raise HTTPException(
+            status_code=400,
+            detail="CHASSIS_ADMIN_TOKEN is always active; use require_local_auth / require_remote_auth to control auth enforcement",
+        )
+    state = request.app.state.chassis
+    if body.generate:
+        raw = state.secrets.rotate_admin_token()
+    else:
+        custom = (body.token or "").strip()
+        if not custom:
+            raise HTTPException(status_code=400, detail="Provide a token or set generate=true")
+        raw = state.secrets.rotate_admin_token(custom)
+    resp = JSONResponse({"admin_token_configured": True, "token": raw if body.generate else None})
+    if request.scope.get("chassis_auth_actor") == "session_cookie":
+        # Keep the caller's own browser session alive across rotation so they can copy the new token
+        resp.set_cookie(
+            "chassis_session",
+            derive_session_cookie(raw),
+            httponly=True,
+            samesite="strict",
+            secure=_is_https_request(request),
+            path="/",
+        )
+    return resp
 
 
 @router.post("/network/router-keys", dependencies=[Depends(require_admin)])
@@ -372,6 +357,7 @@ async def get_system_status(request: Request) -> dict[str, Any]:
     state = request.app.state.chassis
     settings = state.config_store.load_settings()
     return {
+        "chassis_home": str(state.workspace.root.resolve()),
         "power_enabled": settings.power_enabled and state.power_controller.enabled,
         "power_setting_enabled": settings.power_enabled,
         "active_power_profile": settings.active_power_profile,
@@ -576,65 +562,23 @@ async def update_family_tags(
 ) -> dict[str, Any]:
     """Update default tags for a Model Family and optionally sync additions/removals to its configs."""
     state = request.app.state.chassis
-    saved = state.config_store.load_model_families()
     artifacts = state.artifact_registry.list_artifacts()
-    resolved = resolve_families_with_artifacts(saved, artifacts)
-    resolved_fam = next((f for f in resolved if f["family_id"] == family_id), None)
-    target = next((f for f in saved.families if f.family_id == family_id), None)
-
-    if target is None:
-        if resolved_fam is None:
-            raise HTTPException(status_code=404, detail=f"Model family {family_id!r} not found")
-        target = ModelFamilyRecord(
-            family_id=family_id,
-            name=resolved_fam["name"],
-            origin=resolved_fam.get("origin", ""),
-            hf_repo=resolved_fam.get("hf_repo"),
-            arch=resolved_fam.get("arch"),
-            artifact_ids=list(resolved_fam.get("artifact_ids", [])),
+    try:
+        saved, _normalized, updated_config_ids = update_family_tags_in_store(
+            state.config_store,
+            artifacts,
+            family_id,
+            body.tags,
+            sync_existing=body.sync_existing,
         )
-        saved.families.append(target)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=f"Model family {family_id!r} not found") from exc
 
-    old_tags = list(target.default_tags)
-    old_lower = {t.lower() for t in old_tags}
-
-    normalized: list[str] = []
-    seen_new: set[str] = set()
-    for raw in body.tags:
-        tag = str(raw).strip()
-        if tag and tag.lower() not in seen_new:
-            seen_new.add(tag.lower())
-            normalized.append(tag)
-
-    added = [t for t in normalized if t.lower() not in old_lower]
-    removed_lower = {t.lower() for t in old_tags if t.lower() not in seen_new}
-
-    target.default_tags = normalized
-    state.config_store.save_model_families(saved)
-
-    updated_config_ids: list[str] = []
-    if body.sync_existing and (added or removed_lower):
-        family_artifact_ids = set(target.artifact_ids)
-        if resolved_fam:
-            family_artifact_ids.update(resolved_fam.get("artifact_ids", []))
-        for cfg in state.config_store.list_configs():
-            if cfg.artifact_id not in family_artifact_ids:
-                continue
-            next_tags = [t for t in cfg.tags if t.lower() not in removed_lower]
-            existing_lower = {t.lower() for t in next_tags}
-            for tag in added:
-                if tag.lower() not in existing_lower:
-                    next_tags.append(tag)
-                    existing_lower.add(tag.lower())
-            if next_tags != cfg.tags:
-                cfg.tags = next_tags
-                state.config_store.save_config(cfg)
-                updated_config_ids.append(cfg.config_id)
-        if updated_config_ids:
-            if hasattr(state.telemetry, "invalidate_configs_cache"):
-                state.telemetry.invalidate_configs_cache()
-            with contextlib.suppress(Exception):
-                await state.apply_router_config(force=False)
+    if updated_config_ids:
+        if hasattr(state.telemetry, "invalidate_configs_cache"):
+            state.telemetry.invalidate_configs_cache()
+        with contextlib.suppress(Exception):
+            await state.apply_router_config(force=False)
 
     return {
         "families": resolve_families_with_artifacts(saved, artifacts),

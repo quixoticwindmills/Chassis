@@ -10,7 +10,7 @@ import {
   Terminal,
   Zap,
 } from "lucide-react";
-import { authHeaders, notifyAuthRequired } from "../api/client";
+import { notifyAuthRequired } from "../api/client";
 import type { TelemetrySnapshot } from "../api/useTelemetryStream";
 import type {
   HardwareProfile,
@@ -431,7 +431,7 @@ export function RigPage({
 
     fetch("/api/v1/router/logs/stream", {
       signal: controller.signal,
-      headers: authHeaders(),
+      credentials: "same-origin",
     })
       .then(async (res) => {
         if (res.status === 401) {
@@ -495,18 +495,20 @@ export function RigPage({
   if (hardware) {
     const readiness = hardware.runtime_readiness;
     if (gpus.length >= 2) {
-      hardwareChecks.push({
-        label: "Kernel P2P unlock",
-        status:
-          readiness?.kernel_p2p_unlocked === true
-            ? "ok"
-            : readiness?.kernel_p2p_unlocked === false
-              ? "failing"
-              : "unknown",
-        detail: readiness?.kernel_module_type
-          ? `${readiness.kernel_module_type} kernel modules`
-          : "kernel_p2p_unlocked unknown",
-      });
+      if (hardware.os_name === "Linux") {
+        hardwareChecks.push({
+          label: "Kernel P2P unlock",
+          status:
+            readiness?.kernel_p2p_unlocked === true
+              ? "ok"
+              : readiness?.kernel_p2p_unlocked === false
+                ? "failing"
+                : "unknown",
+          detail: readiness?.kernel_module_type
+            ? `${readiness.kernel_module_type} kernel modules`
+            : "kernel_p2p_unlocked unknown",
+        });
+      }
       const okLinks = hardware.p2p_links.filter((l) => l.status === "ok").length;
       hardwareChecks.push({
         label: "P2P links",

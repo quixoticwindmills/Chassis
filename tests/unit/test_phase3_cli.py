@@ -16,8 +16,11 @@ def test_init_workspace_only_idempotent(tmp_path: Path) -> None:
     for _ in range(2):
         res = runner.invoke(app, ["init", "--workspace-only", "--home", str(home), "--json"])
         assert res.exit_code == 0, res.output
-        assert json.loads(res.output)["has_daemon_token"]
-    assert (home / "config" / "secrets.env").read_text().count("CHASSIS_ROUTER_ADMIN_TOKEN") == 1
+        assert json.loads(res.output)["has_admin_token"]
+    secrets_text = (home / "config" / "secrets.env").read_text()
+    assert secrets_text.count("CHASSIS_ROUTER_ADMIN_TOKEN") == 1
+    assert secrets_text.count("CHASSIS_ADMIN_TOKEN") == 1
+    assert "CHASSIS_DAEMON_TOKEN" not in secrets_text
     assert (home / "config" / "auth.yaml").exists()
 
 

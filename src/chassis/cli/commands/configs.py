@@ -55,6 +55,7 @@ def config_create(
     sandbox: Annotated[str | None, typer.Option("--sandbox")] = None,
     gpu: Annotated[list[str] | None, typer.Option("--gpu")] = None,
     tag: Annotated[list[str] | None, typer.Option("--tag", help="Repeatable user-defined tag.")] = None,
+    no_default_tags: Annotated[bool, typer.Option("--no-default-tags", help="Do not inherit default tags from the model family.")] = False,
     expose_in_api: Annotated[bool, typer.Option("--expose-in-api/--no-expose-in-api")] = False,
     power_profile: Annotated[str | None, typer.Option("--power-profile")] = None,
     role: Annotated[str | None, typer.Option("--role", help="Also pin this API role to the new config.")] = None,
@@ -93,35 +94,34 @@ def config_create(
     placement_kwargs: dict[str, Any] = {"gpus": gpu_bindings}
     if offload_strategy:
         placement_kwargs['offload_strategy'] = offload_strategy
-    family_default_tags: list[str] = []
-    if artifact:
-        families_cfg = store.load_model_families()
-        matched_fam = next((f for f in families_cfg.families if artifact in f.artifact_ids), None)
-        if matched_fam:
-            family_default_tags = list(matched_fam.default_tags)
-    merged_tags: list[str] = []
-    seen_tags: set[str] = set()
-    for raw_tag in [*family_default_tags, *(tag or [])]:
-        t = raw_tag.strip()
-        if t and t.lower() not in seen_tags:
-            seen_tags.add(t.lower())
-            merged_tags.append(t)
-    cfg_kwargs: dict[str, Any] = {
-        "config_id": config_id, "display_name": display_name or config_id,
-        "artifact_id": artifact or "unknown", "engine_component": engine or "llama.cpp:baseline",
-        "sandbox_profile": sandbox or settings.sandbox_default,
-        "tags": merged_tags, "expose_in_api": expose_in_api, "power_profile": power_profile,
-        "placement": ConfigPlacement(**placement_kwargs),
-        "runtime": ConfigRuntime(n_ctx=n_ctx, parallel=parallel, kv_quant=_KV(k=k_val, v=v_val),
-            chat_template_id=chat_template,
-            enable_drafter=bool(drafter_str), drafter_path=drafter_str, mmproj_path=mmproj_str,
-            enable_abliteration=bool(abliteration_str), abliteration_path=abliteration_str,
-            abliteration_mode=abliteration_mode, abliteration_scale=abliteration_scale,
-            extra_args=list(extra_arg or []), engine_config_overrides=overrides, extra_env=env_map),
-    }
-    if reasoning_mode:
-        cfg_kwargs['reasoning_mode'] = reasoning_mode
+    from chassis.core.models import normalize_tags
+
+    if tag:
+        initial_tags = normalize_tags(tag)
+    elif no_default_tags or not artifact:
+        initial_tags = []
+    else:
+        from chassis.library.families import resolve_default_tags_for_artifact
+
+        initial_tags = resolve_default_tags_for_artifact(
+            store, ArtifactRegistry(ws, store).list_artifacts(), artifact
+        )
     try:
+        cfg_kwargs: dict[str, Any] = {
+            "config_id": config_id, "display_name": display_name or config_id,
+            "artifact_id": artifact or "unknown", "engine_component": engine or "llama.cpp:baseline",
+            "sandbox_profile": sandbox or settings.sandbox_default,
+            "tags": initial_tags, "expose_in_api": expose_in_api, "power_profile": power_profile,
+            "placement": ConfigPlacement(**placement_kwargs),
+            "runtime": ConfigRuntime(n_ctx=n_ctx, parallel=parallel, kv_quant=_KV(k=k_val, v=v_val),
+                chat_template_id=chat_template,
+                enable_drafter=bool(drafter_str), drafter_path=drafter_str, mmproj_path=mmproj_str,
+                enable_abliteration=bool(abliteration_str), abliteration_path=abliteration_str,
+                abliteration_mode=abliteration_mode, abliteration_scale=abliteration_scale,
+                extra_args=list(extra_arg or []), engine_config_overrides=overrides, extra_env=env_map),
+        }
+        if reasoning_mode:
+            cfg_kwargs['reasoning_mode'] = reasoning_mode
         cfg = RunConfig(**cfg_kwargs)
     except Exception as exc:
         _emit({"config_id": config_id, "error": str(exc)}, as_json, str(exc))
@@ -248,18 +248,21 @@ def config_configure(
             cfg.runtime.extra_args = list(extra_arg)
         if extra_env is not None:
             cfg.runtime.extra_env.update(_parse_key_value_items(extra_env, flag_name='--extra-env', coerce=False))
+        from chassis.core.models import normalize_tags
+
         if tag is not None:
-            cfg.tags = list(tag)
+            cfg.tags = normalize_tags(tag)
         if add_tag:
-            for tg in add_tag:
-                if tg not in cfg.tags:
-                    cfg.tags.append(tg)
+            cfg.tags = normalize_tags([*cfg.tags, *add_tag])
         if remove_tag:
-            cfg.tags = [tg for tg in cfg.tags if tg not in set(remove_tag)]
+            remove_lower = {tg.strip().lower() for tg in remove_tag if tg.strip()}
+            cfg.tags = [tg for tg in cfg.tags if tg.lower() not in remove_lower]
         if expose_in_api is not None:
             cfg.expose_in_api = expose_in_api
         if power_profile is not None:
             cfg.power_profile = power_profile
+        # Re-validate mutated fields (models do not enable validate_assignment)
+        cfg = RunConfig.model_validate(cfg.model_dump())
     except ValueError as exc:
         _emit({"config_id": config_id, "error": str(exc)}, as_json, str(exc))
         raise typer.Exit(code=1) from exc
@@ -301,7 +304,8 @@ def config_list(tag: Annotated[str | None, typer.Option("--tag", help="Filter by
     store = ConfigStore(ws)
     configs = store.list_configs()
     if tag is not None:
-        configs = [c for c in configs if tag in c.tags]
+        tag_lower = tag.strip().lower()
+        configs = [c for c in configs if any(t.lower() == tag_lower for t in c.tags)]
     if as_json:
         typer.echo(json.dumps([c.model_dump(mode="json") for c in configs], indent=2))
         return

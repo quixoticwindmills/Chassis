@@ -345,7 +345,7 @@ def test_gui_maps_wildcard_bind_host_for_browser_url(tmp_path: Path, monkeypatch
     monkeypatch.setattr("chassis.cli.main.create_app", lambda workspace: object())
     monkeypatch.setattr("chassis.cli.main.uvicorn.run", lambda *args, **kwargs: None)
 
-    res = runner.invoke(app, ["gui", "--host", "0.0.0.0", "--port", "9420", "--chassis-home", str(tmp_path)])
+    res = runner.invoke(app, ["gui", "--foreground", "--host", "0.0.0.0", "--port", "9420", "--chassis-home", str(tmp_path)])
     assert res.exit_code == 0, res.output
     assert "http://127.0.0.1:9420" in res.output
     assert "0.0.0.0" not in opened_urls[0]

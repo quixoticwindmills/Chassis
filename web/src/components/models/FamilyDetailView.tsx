@@ -27,7 +27,7 @@ export interface FamilyDetailViewProps {
   bestPerfForArtifact: (art: ModelArtifact) => MatrixRow | null;
   onSelectFamily: (familyId: string | null) => void;
   onSelectVariant: (variantId: string | null) => void;
-  onOpenBenchmarksForFamily: (familyName: string) => void;
+  onOpenBenchmarksForFamily: (familyId: string) => void;
   onAddQuant: (familyId: string) => void;
   onOpenCompanionModal: (family: ModelFamily, preselectVariant?: string, preselectKind?: CompanionKind) => void;
   onDetachCompanion: (familyId: string, assetId: string) => void;
@@ -298,7 +298,7 @@ export function FamilyDetailView({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => onOpenBenchmarksForFamily(activeFamily.name)}
+              onClick={() => onOpenBenchmarksForFamily(activeFamily.family_id)}
               className="px-3 py-1.5 rounded-lg text-xs ch-btn"
             >
               View in Benchmarks

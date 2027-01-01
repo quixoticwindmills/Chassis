@@ -6,7 +6,7 @@ import type {
   RouterStatus,
   VramDriftAlert,
 } from "../types/chassis";
-import { getAdminToken, notifyAuthRequired } from "./client";
+import { notifyAuthRequired } from "./client";
 
 export interface TelemetrySnapshot {
   ts: number;
@@ -54,9 +54,8 @@ export function useTelemetryStream(authRevision = 0): TelemetryStreamState {
       if (closed || unmountedRef.current) return;
       const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
       const url = `${proto}//${window.location.host}/api/v1/stream`;
-      const token = getAdminToken();
       try {
-        ws = token ? new WebSocket(url, [`chassis-auth.${token}`]) : new WebSocket(url);
+        ws = new WebSocket(url);
       } catch {
         if (!closed && !unmountedRef.current) {
           retryTimer = window.setTimeout(connect, 2500);

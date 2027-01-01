@@ -47,7 +47,7 @@ def _count_base_models_in_dir(directory: Path) -> int:
         low = p.name.lower()
         if low.startswith(".") or low.endswith(".part"):
             continue
-        if low.endswith(".gguf") and not _is_companion_gguf_filename(low):
+        if low.endswith(".gguf") and not _is_companion_gguf_file(p):
             shard_m = _SHARD_RE.match(p.name)
             if shard_m:
                 seen_prefixes.add(shard_m.group(1).lower())
@@ -109,7 +109,6 @@ def _find_all_companion_files(
         ("media", ("*media*.gguf", "*projector*.gguf")),
         ("drafter", ("*draft*.gguf", "*dflash*.gguf", "*dflash*.basalt", "*mtp*.gguf")),
     )
-    abliteration_tokens = ("decensor", "abliterat", "control-vector", "control_vector", "cvec")
     discovered: list[dict[str, Any]] = []
     seen: set[str] = set()
     for search_dir in _companion_search_dirs(directory):
@@ -121,9 +120,7 @@ def _find_all_companion_files(
             for pat in globs:
                 candidates.extend((kind, match) for match in search_dir.glob(pat))
         for match in search_dir.iterdir():
-            if match.suffix.lower() == ".gguf" and any(
-                token in match.name.lower() for token in abliteration_tokens
-            ):
+            if match.is_file() and _is_abliteration_companion_gguf(match):
                 candidates.append(("abliteration", match))
         for kind, match in sorted(candidates, key=lambda item: item[1].name.lower()):
             if not match.is_file():
@@ -145,6 +142,33 @@ def _find_all_companion_files(
     return discovered
 
 
+_ABLITERATION_STRICT_TOKENS: tuple[str, ...] = (
+    "control-vector",
+    "control_vector",
+    "cvec",
+)
+_ABLITERATION_AMBIGUOUS_TOKENS: tuple[str, ...] = (
+    "decensor",
+    "abliterat",
+)
+_ABLITERATION_GGUF_ARCHES: frozenset[str] = frozenset(
+    {"abliteration", "decensor", "control_vector", "controlvector"}
+)
+_COMPANION_GGUF_ARCHES: frozenset[str] = frozenset(
+    {
+        "clip",
+        "projector",
+        "whisper",
+        "audio",
+        "draft",
+        "abliteration",
+        "decensor",
+        "control_vector",
+        "controlvector",
+    }
+)
+
+
 def _is_companion_gguf_filename(name_lower: str) -> bool:
     return any(
         tok in name_lower
@@ -160,17 +184,66 @@ def _is_companion_gguf_filename(name_lower: str) -> bool:
             "audio_encoder",
             "whisper",
             "dflash",
-            "decensor",
-            "abliterat",
-            "control-vector",
-            "control_vector",
-            "cvec",
+            *_ABLITERATION_STRICT_TOKENS,
             "-draft",
             "_draft",
             "-mtp",
             "_mtp",
         )
     )
+
+
+def _is_abliteration_companion_gguf(
+    path: Path,
+    *,
+    header: GgufHeaderInfo | None = None,
+) -> bool:
+    """Distinguish abliteration/decensor/control-vector companions from full abliterated base LLMs."""
+    low = path.name.lower()
+    if not low.endswith(".gguf"):
+        return False
+    if any(tok in low for tok in _ABLITERATION_STRICT_TOKENS):
+        return True
+    has_ambiguous_name = any(tok in low for tok in _ABLITERATION_AMBIGUOUS_TOKENS)
+    if header is None:
+        if not has_ambiguous_name:
+            return False
+        try:
+            header = parse_gguf_header(path)
+        except (GgufParseError, OSError):
+            return True
+
+    arch = (header.arch or "").lower()
+    gtype = (header.general_type or "").lower()
+    if arch in _ABLITERATION_GGUF_ARCHES or gtype in {"control_vector", "controlvector"}:
+        return True
+    if any(k.startswith(("controlvector.", "decensor.", "cvec.")) for k in header.raw_kv):
+        return True
+    if has_ambiguous_name:
+        looks_like_base_llm = (
+            bool(arch)
+            and arch not in _COMPANION_GGUF_ARCHES
+            and (
+                header.n_layer is not None
+                or header.n_head is not None
+                or header.n_ctx_train is not None
+                or "general.file_type" in header.raw_kv
+                or gtype == "model"
+            )
+        )
+        return not looks_like_base_llm
+    return False
+
+
+def _is_companion_gguf_file(
+    path: Path,
+    *,
+    header: GgufHeaderInfo | None = None,
+) -> bool:
+    low = path.name.lower()
+    if _is_companion_gguf_filename(low):
+        return True
+    return _is_abliteration_companion_gguf(path, header=header)
 
 
 def _parse_hf_config_json(config_path: Path) -> dict[str, Any]:

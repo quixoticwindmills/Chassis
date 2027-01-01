@@ -16,6 +16,7 @@ from chassis.core.config_store import atomic_write_text, atomic_write_yaml, read
 from chassis.core.workspace import Workspace
 
 _ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]*$")
+_SESSION_HMAC_CONTEXT = b"chassis-session-v1"
 
 
 def _validate_env_entry(key: str, value: str) -> None:
@@ -29,6 +30,16 @@ def hash_api_key(plaintext_key: str) -> str:
     """Return a llama-swap compatible `sha256:<hex>` hash of a Bearer key."""
     digest = hashlib.sha256(plaintext_key.encode("utf-8")).hexdigest()
     return f"sha256:{digest}"
+
+
+def derive_session_cookie(admin_token: str) -> str:
+    """Derive a stateless HMAC-SHA256 browser session cookie value from CHASSIS_ADMIN_TOKEN."""
+    digest = hmac.new(
+        admin_token.encode("utf-8"),
+        _SESSION_HMAC_CONTEXT,
+        hashlib.sha256,
+    ).hexdigest()
+    return f"chs_sess_{digest}"
 
 
 def generate_api_key(prefix: str = "chs_") -> str:
@@ -60,16 +71,40 @@ class SecretsStore:
     def get_router_admin_token(self) -> str | None:
         return self.get_secret("CHASSIS_ROUTER_ADMIN_TOKEN")
 
-    def ensure_daemon_token(self, plaintext: str | None = None) -> str:
-        existing = self.get_secret("CHASSIS_DAEMON_TOKEN")
+    def ensure_admin_token(self, plaintext: str | None = None) -> str:
+        """Ensure canonical `CHASSIS_ADMIN_TOKEN` exists, migrating legacy `CHASSIS_DAEMON_TOKEN` if present."""
+        env = self.load_env()
+        existing = env.get("CHASSIS_ADMIN_TOKEN")
         if existing:
             return existing
-        token = plaintext or f"chs_daemon_{py_secrets.token_urlsafe(32)}"
-        self.set_secret("CHASSIS_DAEMON_TOKEN", token)
+        legacy = env.get("CHASSIS_DAEMON_TOKEN")
+        token = plaintext or legacy or generate_api_key("chs_admin_")
+        env["CHASSIS_ADMIN_TOKEN"] = token
+        env.pop("CHASSIS_DAEMON_TOKEN", None)
+        self.save_env(env)
         return token
 
+    def rotate_admin_token(self, plaintext: str | None = None) -> str:
+        """Replace `CHASSIS_ADMIN_TOKEN` with a new or custom value and remove any legacy daemon token."""
+        token = plaintext or generate_api_key("chs_admin_")
+        env = self.load_env()
+        env["CHASSIS_ADMIN_TOKEN"] = token
+        env.pop("CHASSIS_DAEMON_TOKEN", None)
+        self.save_env(env)
+        return token
+
+    def get_admin_token(self) -> str | None:
+        """Return canonical `CHASSIS_ADMIN_TOKEN`, falling back to legacy `CHASSIS_DAEMON_TOKEN`."""
+        env = self.load_env()
+        return env.get("CHASSIS_ADMIN_TOKEN") or env.get("CHASSIS_DAEMON_TOKEN")
+
+    def ensure_daemon_token(self, plaintext: str | None = None) -> str:
+        """Deprecated alias for `ensure_admin_token()`."""
+        return self.ensure_admin_token(plaintext)
+
     def get_daemon_token(self) -> str | None:
-        return self.get_secret("CHASSIS_DAEMON_TOKEN")
+        """Deprecated alias for `get_admin_token()`."""
+        return self.get_admin_token()
 
     # ------------------------------------------------------------------
     # Control-plane secrets.env (HF_TOKEN, admin tokens, etc.)

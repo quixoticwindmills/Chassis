@@ -155,6 +155,11 @@ export function CompanionFilesSection({
       ? "No abliteration file found"
       : undefined;
   const abliterationMode = draft.runtime.abliteration_mode ?? "auto";
+  const allowAutoDecensor = decensorSupported && abliterationMode !== "control_vector";
+  const abliterationFileMissing =
+    draft.runtime.enable_abliteration === true &&
+    abliterationMode === "control_vector" &&
+    (!abliterationPath || abliterationPath === "auto");
   const modeOptions = [
     { value: "auto", label: "Auto", supported: abliterationSupported },
     { value: "decensor", label: "Decensor", supported: decensorSupported },
@@ -248,8 +253,8 @@ export function CompanionFilesSection({
               ...draft.runtime,
               enable_abliteration: enabled,
               abliteration_path:
-                enabled && !draft.runtime.abliteration_path
-                  ? decensorSupported
+                enabled && (!draft.runtime.abliteration_path || (!allowAutoDecensor && draft.runtime.abliteration_path === "auto"))
+                  ? allowAutoDecensor
                     ? "auto"
                     : (abliterationFiles[0]?.path ?? null)
                   : draft.runtime.abliteration_path,
@@ -263,7 +268,11 @@ export function CompanionFilesSection({
         <div className="space-y-2">
           <select
             aria-label="Abliteration file"
-            value={abliterationPath || (decensorSupported ? "auto" : "")}
+            value={
+              abliterationPath === "auto" && !allowAutoDecensor
+                ? ""
+                : abliterationPath || (allowAutoDecensor ? "auto" : "")
+            }
             disabled={!abliterationAvailable || !draft.runtime.enable_abliteration}
             onChange={(event) =>
               setDraft({
@@ -273,7 +282,7 @@ export function CompanionFilesSection({
             }
             className={inputClass}
           >
-            {decensorSupported ? (
+            {allowAutoDecensor ? (
               <option value="auto">Auto (extract &amp; cache)</option>
             ) : (
               <option value="">Select abliteration file</option>
@@ -289,20 +298,33 @@ export function CompanionFilesSection({
                 <option value={abliterationPath}>{fileName(abliterationPath)}</option>
               )}
           </select>
+          {abliterationFileMissing && (
+            <p className="text-[11px] text-amber-400">
+              Select a control-vector <code>.gguf</code> file — Auto mode only applies to Decensor.
+            </p>
+          )}
           {draft.runtime.enable_abliteration && abliterationAvailable && (
             <div className="grid grid-cols-2 gap-2">
               <select
                 aria-label="Abliteration mode"
                 value={abliterationMode}
-                onChange={(event) =>
+                onChange={(event) => {
+                  const nextMode = event.target.value as "auto" | "decensor" | "control_vector";
+                  let nextPath = draft.runtime.abliteration_path ?? null;
+                  if (nextMode === "control_vector" && (!nextPath || nextPath === "auto")) {
+                    nextPath = abliterationFiles[0]?.path ?? null;
+                  } else if (nextMode !== "control_vector" && !nextPath && decensorSupported) {
+                    nextPath = "auto";
+                  }
                   setDraft({
                     ...draft,
                     runtime: {
                       ...draft.runtime,
-                      abliteration_mode: event.target.value as "auto" | "decensor" | "control_vector",
+                      abliteration_mode: nextMode,
+                      abliteration_path: nextPath,
                     },
-                  })
-                }
+                  });
+                }}
                 className={inputClass}
               >
                 {modeOptions.map((mode) => (

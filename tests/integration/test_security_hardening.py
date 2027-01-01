@@ -29,7 +29,11 @@ async def test_spoofed_localhost_host_from_non_loopback_peer_rejected(tmp_path: 
     """Non-loopback peer sending Host: localhost:8420 MUST be rejected with 403 (never granted admin)."""
     ws = Workspace(tmp_path / "ws")
     ws.ensure_layout()
-    settings = SettingsConfig(lan_enabled=True, allowed_lan_hosts=["192.168.1.50"])
+    settings = SettingsConfig(
+        lan_enabled=True,
+        require_remote_auth=True,
+        allowed_lan_hosts=["192.168.1.50"],
+    )
     secrets = SecretsStore(ws)
 
     called = False
@@ -270,21 +274,36 @@ def test_all_registered_routes_have_explicit_auth_classification(tmp_path: Path)
         start_router_sse=False,
     )
 
+    def _walk_routes(routes, inherited_deps=()):
+        for r in routes:
+            if isinstance(r, (APIRoute, APIWebSocketRoute)):
+                yield r, inherited_deps
+            elif hasattr(r, "original_router"):
+                rdeps = tuple(getattr(r.original_router, "dependencies", ()))
+                yield from _walk_routes(r.original_router.routes, inherited_deps + rdeps)
+            elif hasattr(r, "routes"):
+                yield from _walk_routes(r.routes, inherited_deps)
+
     unclassified: list[str] = []
-    for route in app.routes:
+    audited_count = 0
+    for route, inherited_deps in _walk_routes(app.routes):
         if isinstance(route, APIRoute):
             if route.path in {"/{full_path:path}", "/openapi.json", "/docs", "/docs/oauth2-redirect", "/redoc"}:
                 continue
+            audited_count += 1
+            all_deps = [dep.call for dep in route.dependant.dependencies] + [
+                dep.dependency for dep in inherited_deps
+            ]
             has_cls = any(
-                getattr(dep.call, "_chassis_auth_classification", None) is not None
-                for dep in route.dependant.dependencies
+                getattr(call, "_chassis_auth_classification", None) is not None
+                for call in all_deps
             )
             if not has_cls:
                 unclassified.append(f"HTTP {sorted(route.methods)} {route.path}")
-        elif (
-            isinstance(route, APIWebSocketRoute)
-            and getattr(route.endpoint, "_chassis_auth_classification", None) is None
-        ):
-            unclassified.append(f"WS {route.path}")
+        elif isinstance(route, APIWebSocketRoute):
+            audited_count += 1
+            if getattr(route.endpoint, "_chassis_auth_classification", None) is None:
+                unclassified.append(f"WS {route.path}")
 
+    assert audited_count >= 90, f"Expected to audit all registered API routes, got {audited_count}"
     assert unclassified == [], f"Found unclassified routes lacking auth dependencies: {unclassified}"

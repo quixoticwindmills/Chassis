@@ -27,35 +27,8 @@ import type {
   UpdatesPayload,
 } from "../types/chassis";
 
-const ADMIN_TOKEN_STORAGE_KEY = "chassis_admin_token";
-
 type AuthRequiredListener = () => void;
 const authRequiredListeners = new Set<AuthRequiredListener>();
-
-export function getAdminToken(): string | null {
-  try {
-    return window.sessionStorage.getItem(ADMIN_TOKEN_STORAGE_KEY);
-  } catch {
-    return null;
-  }
-}
-
-export function setAdminToken(token: string): void {
-  const trimmed = token.trim();
-  try {
-    if (trimmed) {
-      window.sessionStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, trimmed);
-    } else {
-      window.sessionStorage.removeItem(ADMIN_TOKEN_STORAGE_KEY);
-    }
-  } catch {
-    // ignore storage errors
-  }
-}
-
-export function clearAdminToken(): void {
-  setAdminToken("");
-}
 
 export function onAuthRequired(listener: AuthRequiredListener): () => void {
   authRequiredListeners.add(listener);
@@ -68,30 +41,16 @@ export function notifyAuthRequired(): void {
   authRequiredListeners.forEach((fn) => fn());
 }
 
-export function authHeaders(extra?: HeadersInit): Record<string, string> {
-  const headers: Record<string, string> = {};
-  const token = getAdminToken();
-  if (token) {
-    headers["Authorization"] = `Bearer ${token}`;
-  }
-  if (extra) {
-    const incoming = new Headers(extra);
-    incoming.forEach((v, k) => {
-      headers[k] = v;
-    });
-  }
-  return headers;
-}
-
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
+    credentials: "same-origin",
     ...init,
     headers: {
       "Content-Type": "application/json",
-      ...authHeaders(init?.headers),
+      ...(init?.headers ?? {}),
     },
   });
-  if (res.status === 401) {
+  if (res.status === 401 && url !== "/api/v1/auth/session") {
     authRequiredListeners.forEach((fn) => fn());
   }
   if (!res.ok) {
@@ -130,7 +89,7 @@ export const api = {
   exportConfigYaml: async (configId: string): Promise<string> => {
     const res = await fetch(
       `/api/v1/configs/${encodeURIComponent(configId)}/export`,
-      { headers: authHeaders() },
+      { credentials: "same-origin" },
     );
     if (res.status === 401) authRequiredListeners.forEach((fn) => fn());
     if (!res.ok) throw new Error(`Failed to export config: ${res.status} ${res.statusText}`);
@@ -210,8 +169,19 @@ export const api = {
       { method: "POST" },
     ),
 
+  createAuthSession: (token: string) =>
+    req<{ authenticated: boolean }>("/api/v1/auth/session", {
+      method: "POST",
+      body: JSON.stringify({ token }),
+    }),
+  logoutAuthSession: () =>
+    req<{ authenticated: boolean }>("/api/v1/auth/logout", {
+      method: "POST",
+    }),
   getNetworkAuth: () => req<NetworkAuthStatus>("/api/v1/network/auth"),
-  updateAdminToken: (payload: { token?: string | null; generate?: boolean; clear?: boolean }) =>
+  getAdminTokenValue: () =>
+    req<{ admin_token_configured: boolean; token: string }>("/api/v1/network/admin-token"),
+  updateAdminToken: (payload: { token?: string | null; generate?: boolean }) =>
     req<{ admin_token_configured: boolean; token: string | null }>("/api/v1/network/admin-token", {
       method: "PUT",
       body: JSON.stringify(payload),
@@ -504,13 +474,13 @@ export const api = {
 
   getMatrix: () => req<{ rows: MatrixRow[]; count: number }>("/api/v1/matrix?format=json"),
   getMatrixTsv: async () => {
-    const res = await fetch("/api/v1/matrix?format=tsv", { headers: authHeaders() });
+    const res = await fetch("/api/v1/matrix?format=tsv", { credentials: "same-origin" });
     if (res.status === 401) authRequiredListeners.forEach((fn) => fn());
     if (!res.ok) throw new Error("Failed to export TSV");
     return res.text();
   },
   getMatrixCsv: async () => {
-    const res = await fetch("/api/v1/matrix?format=csv", { headers: authHeaders() });
+    const res = await fetch("/api/v1/matrix?format=csv", { credentials: "same-origin" });
     if (res.status === 401) authRequiredListeners.forEach((fn) => fn());
     if (!res.ok) throw new Error("Failed to export CSV");
     return res.text();

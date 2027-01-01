@@ -28,9 +28,20 @@ export function IdentityAndRoutingSection({
 }: IdentityAndRoutingSectionProps) {
   const tags = draft.tags ?? [];
   const commitTag = (raw: string) => {
-    const tag = raw.trim();
-    if (tag && !tags.some((existing) => existing.toLowerCase() === tag.toLowerCase())) {
-      setDraft({ ...draft, tags: [...tags, tag] });
+    const incoming = raw
+      .split(/[,\s]+/)
+      .map((part) => part.trim())
+      .filter(Boolean);
+    if (incoming.length > 0) {
+      const nextTags = [...tags];
+      for (const tag of incoming) {
+        if (!nextTags.some((existing) => existing.toLowerCase() === tag.toLowerCase())) {
+          nextTags.push(tag);
+        }
+      }
+      if (nextTags.length !== tags.length) {
+        setDraft({ ...draft, tags: nextTags });
+      }
     }
     setTagInput("");
   };

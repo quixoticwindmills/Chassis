@@ -27,7 +27,7 @@ SETUP_MD = (ROOT / "setup.md").read_text(encoding="utf-8")
 
 def _invoke(args: list[str], *, recorded: list[str], home: Path, models_dir: Path) -> object:
     res = runner.invoke(app, args)
-    rendered = "chassis " + " ".join(args)
+    rendered = "./chassis " + " ".join(args)
     rendered = (
         rendered.replace(str(home), "<path>")
         .replace(str(models_dir), "<models_dir>")
@@ -143,7 +143,7 @@ def test_setup_md_flow_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert bench_out["analytical_fallback"] is True
 
     # No daemon is running in CI: status must report running=false with exit 1.
-    recorded.append("chassis daemon status --chassis-home <path> --json")
+    recorded.append("./chassis daemon status --chassis-home <path> --json")
     res = runner.invoke(app, ["daemon", "status", "--chassis-home", str(home), "--json"])
     assert res.exit_code == 1
     assert json.loads(res.output)["running"] is False
@@ -172,14 +172,97 @@ def test_setup_md_required_sections() -> None:
     ):
         assert heading in SETUP_MD, heading
     for needle in ("command -v", "--version", "install", "defer", "winget install astral-sh.uv",
-                   "hard stop", "hardware probe --save", "power enable"):
+                   "hard stop", "hardware probe --save", "power enable", "patchelf", "nvidia-smi",
+                   "--display-headroom-mib", "--tailscale-hostname", "--allowed-lan-host"):
         assert needle in SETUP_MD, needle
     for needle in ("llama.cpp:baseline", "strata:baseline", "llama.cpp:llamAmpere",
-                   "strata:basalt-ampere", "strata:basalt", "ninfer", "exllamav3",
+                   "llama.cpp:glimmer-turbo", "strata:basalt-ampere", "strata:basalt",
+                   "ninfer:official", "ninfer:community", "exllamav3:tabbyapi",
                    "vllm:baseline", "CHASSIS_HOME", "UV_PYTHON_INSTALL_DIR",
                    "UV_CACHE_DIR", "llama-swap -validate", "recovery_journal.json",
                    "bwrap --unshare-net", "./setup.sh --no-wizard --chassis-home <path>",
                    r".\setup.ps1 -NoWizard -ChassisHome <path>"):
         assert needle in SETUP_MD, needle
+    # Chassis targets Linux + NVIDIA and Windows + NVIDIA only (no macOS brew paths).
+    assert "brew install" not in SETUP_MD
     # Keep the hashlib import honest for future sha256 assertions.
     assert hashlib.sha256(b"").hexdigest()
+
+
+def test_hardware_probe_headroom_and_security_configure_network_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from chassis.core.config_store import ConfigStore
+    from chassis.core.workspace import Workspace
+
+    home = tmp_path / "chassis-home"
+    monkeypatch.setattr(
+        "chassis.cli.main.probe_hardware",
+        lambda settings=None, **kw: probe_hardware(settings, nvml_backend=make_single_3090_nvml()),
+    )
+
+    res_hw = runner.invoke(
+        app,
+        [
+            "hardware",
+            "probe",
+            "--save",
+            "--display-headroom-mib",
+            "1536",
+            "--headless-headroom-mib",
+            "512",
+            "--host-ram-reserve-mib",
+            "6144",
+            "--chassis-home",
+            str(home),
+            "--json",
+        ],
+    )
+    assert res_hw.exit_code == 0, res_hw.output
+    saved_settings = ConfigStore(Workspace(home)).load_settings()
+    assert saved_settings.display_gpu_headroom_mib == 1536
+    assert saved_settings.headless_gpu_headroom_mib == 512
+    assert saved_settings.host_ram_reserve_mib == 6144
+
+    res_lan = runner.invoke(
+        app,
+        [
+            "security",
+            "configure",
+            "--bind",
+            "lan",
+            "--require-remote-auth",
+            "--allowed-lan-host",
+            "192.168.1.50",
+            "--allowed-lan-host",
+            "rig.local",
+            "--chassis-home",
+            str(home),
+            "--json",
+        ],
+    )
+    assert res_lan.exit_code == 0, res_lan.output
+    lan_payload = json.loads(res_lan.output)
+    assert lan_payload["lan_enabled"] is True
+    assert lan_payload["require_remote_auth"] is True
+    assert lan_payload["allowed_lan_hosts"] == ["192.168.1.50", "rig.local"]
+
+    res_ts = runner.invoke(
+        app,
+        [
+            "security",
+            "configure",
+            "--bind",
+            "tailscale",
+            "--tailscale-hostname",
+            "my-rig.tail1234.ts.net",
+            "--chassis-home",
+            str(home),
+            "--json",
+        ],
+    )
+    assert res_ts.exit_code == 0, res_ts.output
+    ts_payload = json.loads(res_ts.output)
+    assert ts_payload["tailscale_enabled"] is True
+    assert ts_payload["tailscale_hostname"] == "my-rig.tail1234.ts.net"
+    assert len(ts_payload["tailscale_serve_commands"]) == 2

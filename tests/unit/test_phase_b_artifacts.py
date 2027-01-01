@@ -282,6 +282,70 @@ def test_mixed_case_abliteration_companions_discovered_and_excluded_from_base_ar
     assert [artifact.path for artifact in artifacts] == [str(model.resolve())]
 
 
+def test_abliterated_and_decensored_base_llms_are_indexed_not_companions(tmp_path: Path) -> None:
+    ws = Workspace(tmp_path / "chassis_home")
+    ws.ensure_layout()
+    registry = ArtifactRegistry(ws, ConfigStore(ws), engine_registry=build_registry(ws))
+
+    abliterated_llm = write_synthetic_gguf(
+        ws.models_dir / "Qwen3-32B-Abliterated-Q4_K_M.gguf",
+        {
+            "general.architecture": "qwen3",
+            "general.name": "Qwen3-32B-Abliterated",
+            "general.file_type": 15,
+            "qwen3.block_count": 64,
+            "qwen3.attention.head_count": 64,
+            "qwen3.attention.head_count_kv": 8,
+            "qwen3.context_length": 32768,
+        },
+    )
+    decensored_llm = write_synthetic_gguf(
+        ws.models_dir / "Llama-3.3-70B-Decensored-IQ4_XS.gguf",
+        {
+            "general.architecture": "llama",
+            "general.name": "Llama-3.3-70B-Decensored",
+            "general.file_type": 23,
+            "llama.block_count": 80,
+        },
+    )
+    true_companion = write_synthetic_gguf(
+        ws.models_dir / "Qwen3-32B-Decensor-Map.gguf",
+        {"general.architecture": "controlvector", "controlvector.model_hint": "qwen3"},
+    )
+
+    companions = _find_all_companion_files(ws.models_dir)
+    assert [item["path"] for item in companions if item["kind"] == "abliteration"] == [
+        str(true_companion.resolve())
+    ]
+    artifacts = registry.scan(compute_sha256=False)
+    assert {artifact.path for artifact in artifacts} == {
+        str(abliterated_llm.resolve()),
+        str(decensored_llm.resolve()),
+    }
+
+
+def test_find_companions_skips_gguf_header_parse_on_normal_base_models(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    normal_model = write_synthetic_gguf(
+        tmp_path / "Mistral-5-Nano-Q4_K_M.gguf",
+        {"general.architecture": "llama", "general.file_type": 15},
+    )
+    parsed: list[Path] = []
+    from chassis.library import inspectors as _inspectors
+
+    orig_parse = _inspectors.parse_gguf_header
+
+    def spy_parse(path: Path):
+        parsed.append(path)
+        return orig_parse(path)
+
+    monkeypatch.setattr(_inspectors, "parse_gguf_header", spy_parse)
+    companions = _find_all_companion_files(normal_model.parent)
+    assert companions == []
+    assert parsed == []
+
+
 def test_directory_artifact_id_stable_when_companion_added(tmp_path: Path) -> None:
     model_dir = tmp_path / "my-hf-model"
     model_dir.mkdir()

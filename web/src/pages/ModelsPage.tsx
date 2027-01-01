@@ -46,7 +46,7 @@ interface ModelsPageProps {
   onRenameConfig?: (config: RunConfig, nextDisplayName: string | null) => Promise<void>;
   onDuplicateConfig: (config: RunConfig) => void;
   onToggleLaunch: (config: RunConfig, currentlyLoaded: boolean) => void;
-  onOpenBenchmarksForFamily: (familyName: string) => void;
+  onOpenBenchmarksForFamily: (familyId: string) => void;
   onToast: (msg: string) => void;
 }
 

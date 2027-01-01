@@ -6,7 +6,6 @@ import asyncio
 import fnmatch
 import json
 import os
-import secrets as py_secrets
 import shutil
 import socket
 import subprocess
@@ -495,11 +494,12 @@ async def apply_wizard_config(
         secrets.set_secret("CHASSIS_ROUTER_API_KEY", generated_key)
     custom_adm = (cfg.custom_admin_token or "").strip()
     if custom_adm:
-        generated_admin = custom_adm
-        secrets.set_secret("CHASSIS_ADMIN_TOKEN", generated_admin)
-    elif cfg.enable_admin_token and not secrets.get_secret("CHASSIS_ADMIN_TOKEN"):
-        generated_admin = f"chs_admin_{py_secrets.token_urlsafe(24)}"
-        secrets.set_secret("CHASSIS_ADMIN_TOKEN", generated_admin)
+        generated_admin = secrets.rotate_admin_token(custom_adm)
+    else:
+        had_admin = bool(secrets.get_admin_token())
+        ensured = secrets.ensure_admin_token()
+        if not had_admin and (lan_on or ts_on or cfg.enable_admin_token):
+            generated_admin = ensured
 
     ts_cmds: list[str] = []
     if ts_on:

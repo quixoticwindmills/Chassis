@@ -137,7 +137,13 @@ def test_cross_port_localhost_csrf_blocked_and_lan_hosts_from_settings(tmp_path:
     ws = Workspace(tmp_path / "ws")
     ws.ensure_layout()
     store = ConfigStore(ws)
-    store.save_settings(SettingsConfig(lan_enabled=True, allowed_lan_hosts=["192.168.1.50"]))
+    store.save_settings(
+        SettingsConfig(
+            lan_enabled=True,
+            require_remote_auth=True,
+            allowed_lan_hosts=["192.168.1.50"],
+        )
+    )
     secrets = SecretsStore(ws)
     secrets.set_secret("CHASSIS_ADMIN_TOKEN", "chs_admin_secret_123")
 

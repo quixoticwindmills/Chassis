@@ -49,7 +49,7 @@ def verify_priv_helper(
         bundled = _bundled_helper_path()
         remediation = [
             f"sudo mkdir -p {path.parent} && sudo install -m 0755 {bundled} {path} && sudo chown root:root {path}",
-            f"chassis power sudoers --helper-path {path} > /tmp/chassis-sudoers && sudo install -m 0440 /tmp/chassis-sudoers /etc/sudoers.d/chassis && rm -f /tmp/chassis-sudoers",
+            f'tmp=$(mktemp) && chassis power sudoers --helper-path {path} > "$tmp" && sudo visudo -cf "$tmp" && sudo install -m 0440 "$tmp" /etc/sudoers.d/chassis; rm -f "$tmp"',
             "chassis power verify",
         ]
     return {

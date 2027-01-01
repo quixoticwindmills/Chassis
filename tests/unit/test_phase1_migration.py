@@ -97,3 +97,9 @@ async def test_provenance_and_heterogeneous_power_caps_roundtrip_and_export(tmp_
         assert rows[0]["CUDA"] == "13.0" and rows[0]["WDDM Mode"] == 0
         assert "baseline" in export_matrix_csv(rows)
         assert json.loads(export_matrix_jsonl(rows).strip())["Load Mode"] == "mmap"
+        from chassis.bench.matrix import normalize_matrix_row_for_ui
+
+        ui_row = normalize_matrix_row_for_ui(rows[0])
+        assert ui_row["power_cap_w"] == 200.0
+        assert json.loads(ui_row["power_caps_json"]) == caps
+        assert ui_row["artifact_sha256"] == "b" * 64

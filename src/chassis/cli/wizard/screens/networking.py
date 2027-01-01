@@ -86,7 +86,7 @@ class NetworkingScreen(Screen[None]):
                 )
 
             yield Checkbox(
-                "Enable optional Control-Plane Admin Token (CHASSIS_ADMIN_TOKEN) [Space]",
+                "Set custom Control-Plane Admin Token (CHASSIS_ADMIN_TOKEN; blank = auto-generate) [Space]",
                 value=bool(cfg.enable_admin_token or cfg.custom_admin_token),
                 id="chk-enable-admin-token",
             )

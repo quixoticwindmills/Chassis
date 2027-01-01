@@ -88,7 +88,7 @@ Chassis offers **two first-class setup paths** — pick whichever fits your work
 Clone the repo and run the bootstrap script. It creates `.venv`, confines all caches inside `CHASSIS_HOME` (default `~/.local/share/chassis`), persists a `.chassis-home` pointer, generates a confined `./chassis` (`.\chassis.ps1`) launcher, and launches the animated `chassis init` wizard:
 
 ```sh
-# Linux / macOS
+# Linux
 git clone <repo-url> Chassis && cd Chassis
 ./setup.sh
 ```
@@ -123,7 +123,7 @@ Prefer to have an AI coding agent (Claude Code, Codex, Cursor, Gemini CLI, Pi, e
 ### Launch the Web UI (+ PWA)
 
 ```sh
-# Linux / macOS
+# Linux
 ./start.sh
 
 # Windows
@@ -192,8 +192,8 @@ After running `setup.sh` / `setup.ps1`, use the generated confined launcher `./c
 ### Connecting Clients (Quick Connect)
 
 Chassis separates its two HTTP surfaces:
-- **Control-plane daemon (`http://127.0.0.1:8420`):** Tokenless on localhost by default (protected by strict `Host`/`Origin` middleware); requires `CHASSIS_DAEMON_TOKEN` when `--require-local-auth` or LAN bind is enabled.
-- **Inference router (`http://127.0.0.1:8080`):** Always authenticated via `config/auth.yaml` (`sha256:` hashed Bearer keys). Use `CHASSIS_ROUTER_ADMIN_TOKEN` (in `config/secrets.env`) or mint a dedicated client key with `./chassis secrets mint-router-key --json`.
+- **Control-plane daemon (`http://127.0.0.1:8420`):** Tokenless by default on localhost and opt-in LAN (protected by strict `Host`/`Origin` middleware); optionally require `CHASSIS_ADMIN_TOKEN` (Bearer header or `HttpOnly` HMAC browser session via `POST /api/v1/auth/session`) for localhost (`--require-local-auth`) or remote LAN (`--require-remote-auth`).
+- **Inference router (`http://127.0.0.1:8080`):** Authenticated by default via `config/auth.yaml` (`sha256:` hashed Bearer keys; toggleable in the Network tab). Use `CHASSIS_ROUTER_ADMIN_TOKEN` (in `config/secrets.env`) or mint a dedicated client key with `./chassis secrets mint-router-key --json`.
 
 ```sh
 curl -sS http://127.0.0.1:8080/v1/chat/completions \

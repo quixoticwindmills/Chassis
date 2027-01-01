@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-CHASSIS_HOME=${CHASSIS_HOME:-$HOME/.local/share/chassis}
+CHASSIS_HOME_ARG=""
 NO_WIZARD=0
 NO_HF=0
 _argc=$#
@@ -16,19 +16,42 @@ while [ "$_i" -lt "$_argc" ]; do
         echo "[chassis] --chassis-home requires a path argument" >&2
         exit 2
       fi
-      CHASSIS_HOME=$1
+      CHASSIS_HOME_ARG=$1
       shift
       _i=$((_i + 1))
       ;;
-    --chassis-home=*) CHASSIS_HOME=${_arg#--chassis-home=} ;;
+    --chassis-home=*) CHASSIS_HOME_ARG=${_arg#--chassis-home=} ;;
     --no-wizard) NO_WIZARD=1 ;;
     --no-hf) NO_HF=1 ;;
     *) set -- "$@" "$_arg" ;;
   esac
 done
+# Resolve CHASSIS_HOME: --chassis-home > CHASSIS_HOME env > .chassis-home > legacy ~/.chassis > default.
+_HOME_FROM_POINTER=0
+if [ -n "$CHASSIS_HOME_ARG" ]; then
+  CHASSIS_HOME=$CHASSIS_HOME_ARG
+elif [ -n "${CHASSIS_HOME:-}" ]; then
+  :
+elif [ -f "$ROOT_DIR/.chassis-home" ]; then
+  _HOME_FROM_POINTER=1
+  CHASSIS_HOME=$(awk '!/^[[:space:]]*#/ && NF {print $1; exit}' "$ROOT_DIR/.chassis-home" 2>/dev/null || true)
+  if [ -z "${CHASSIS_HOME:-}" ]; then
+    CHASSIS_HOME="$HOME/.local/share/chassis"
+  fi
+elif [ -e "$HOME/.chassis" ]; then
+  CHASSIS_HOME="$HOME/.chassis"
+else
+  CHASSIS_HOME="$HOME/.local/share/chassis"
+fi
 case "$CHASSIS_HOME" in
   "~"*) CHASSIS_HOME="$HOME${CHASSIS_HOME#~}" ;;
 esac
+if [ "$_HOME_FROM_POINTER" -eq 1 ]; then
+  case "$CHASSIS_HOME" in
+    /*) ;;
+    *) CHASSIS_HOME="$ROOT_DIR/$CHASSIS_HOME" ;;
+  esac
+fi
 mkdir -p "$CHASSIS_HOME"
 CHASSIS_HOME=$(CDPATH= cd -- "$CHASSIS_HOME" && pwd -P 2>/dev/null || pwd)
 export CHASSIS_HOME

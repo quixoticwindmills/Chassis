@@ -220,14 +220,21 @@ async def query_local_matrix_rows(
             else (trial.get("config_id") or "model", "unknown")
         )
         rows.append(
-            build_matrix_row(
-                hw=hw,
-                artifact_label=art_label,
-                artifact_sha256=sha,
-                quant=quant,
-                trial=trial,
-                gpu_metrics=g_metrics,
-            )
+            {
+                **build_matrix_row(
+                    hw=hw,
+                    artifact_label=art_label,
+                    artifact_sha256=sha,
+                    quant=quant,
+                    trial=trial,
+                    gpu_metrics=g_metrics,
+                ),
+                # Full identifiers for UI filtering; build_matrix_row only embeds
+                # a truncated SHA in the display label, and exports ignore these
+                # extra keys (DictWriter extrasaction="ignore").
+                "artifact_sha256": sha,
+                "config_id": str(trial.get("config_id") or ""),
+            }
         )
     return rows
 
@@ -369,6 +376,9 @@ def normalize_matrix_row_for_ui(
         "power_cap_w": _to_float_or_none(
             row.get("power_cap_w") if "power_cap_w" in row else row.get("Power Cap (W)")
         ),
+        "power_caps_json": str(row.get("power_caps_json") or row.get("Power Caps (JSON)") or ""),
+        "power_profile": str(row.get("power_profile") or ""),
+        "config_id": str(row.get("config_id") or ""),
         "cold_ttft_ms": _to_float_or_none(
             row.get("cold_ttft_ms") if "cold_ttft_ms" in row else row.get("Cold TTFT (ms)")
         ),

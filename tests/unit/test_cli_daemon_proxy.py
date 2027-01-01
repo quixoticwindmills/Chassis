@@ -72,14 +72,23 @@ def _patch_httpx(monkeypatch: pytest.MonkeyPatch) -> _FakeClient:
     return fake  # type: ignore[return-value]
 
 
-def test_open_localhost_no_admin_token_sends_no_authorization(tmp_path: Path, _patch_httpx: _FakeClient) -> None:
+def test_open_localhost_without_tokens_sends_no_authorization(tmp_path: Path, _patch_httpx: _FakeClient) -> None:
+    ws = _workspace(tmp_path)
+
+    reached, status, payload = _try_daemon_request(ws, "POST", "/api/v1/updates/x/promote", json_body={"version": "1"})
+
+    assert (reached, status, payload) == (True, 200, {"ok": True})
+    assert all("Authorization" not in headers for _, _, headers, _ in _patch_httpx.requests)
+
+
+def test_open_localhost_with_legacy_daemon_token_sends_bearer(tmp_path: Path, _patch_httpx: _FakeClient) -> None:
     ws = _workspace(tmp_path)
     SecretsStore(ws).set_secret("CHASSIS_DAEMON_TOKEN", "daemon-secret")
 
     reached, status, payload = _try_daemon_request(ws, "POST", "/api/v1/updates/x/promote", json_body={"version": "1"})
 
     assert (reached, status, payload) == (True, 200, {"ok": True})
-    assert all("Authorization" not in headers for _, _, headers, _ in _patch_httpx.requests)
+    assert all(headers.get("Authorization") == "Bearer daemon-secret" for _, _, headers, _ in _patch_httpx.requests)
 
 
 def test_admin_token_takes_precedence(tmp_path: Path, _patch_httpx: _FakeClient) -> None:
@@ -152,25 +161,43 @@ def test_commands_proxy_via_daemon_without_nameerror(tmp_path: Path, _patch_http
     assert _patch_httpx.requests[1][1].startswith("http://127.0.0.1:8420/api/v1/")
 
 
-def test_security_configure_admin_token_opt_in(tmp_path: Path) -> None:
+def test_security_configure_ensures_and_rotates_admin_token(tmp_path: Path) -> None:
     home = str(tmp_path)
     base = ["security", "configure", "--json", "--chassis-home", home]
 
     res = runner.invoke(app, base)
     assert res.exit_code == 0, res.output
-    assert json.loads(res.output)["admin_token_configured"] is False
-    assert SecretsStore(Workspace(tmp_path)).get_secret("CHASSIS_ADMIN_TOKEN") is None
-
-    res = runner.invoke(app, [*base, "--admin-token"])
-    assert res.exit_code == 0, res.output
-    assert json.loads(res.output)["admin_token_configured"] is True
+    body = json.loads(res.output)
+    assert body["admin_token_configured"] is True
+    assert body["admin_token_rotated"] is False
     token = SecretsStore(Workspace(tmp_path)).get_secret("CHASSIS_ADMIN_TOKEN")
-    assert token is not None and token.startswith("chs_admin")
+    assert token is not None and token.startswith("chs_admin_")
 
-    res = runner.invoke(app, [*base, "--admin-token"])
-    assert SecretsStore(Workspace(tmp_path)).get_secret("CHASSIS_ADMIN_TOKEN") == token  # not regenerated
+    # Re-running without --rotate-admin-token preserves existing token
+    res2 = runner.invoke(app, base)
+    assert res2.exit_code == 0, res2.output
+    assert SecretsStore(Workspace(tmp_path)).get_secret("CHASSIS_ADMIN_TOKEN") == token
 
-    res = runner.invoke(app, [*base, "--no-admin-token"])
-    assert res.exit_code == 0, res.output
-    assert json.loads(res.output)["admin_token_configured"] is False
-    assert SecretsStore(Workspace(tmp_path)).get_secret("CHASSIS_ADMIN_TOKEN") is None
+    # --rotate-admin-token replaces CHASSIS_ADMIN_TOKEN without resetting other security settings
+    res_setup = runner.invoke(app, [*base, "--sandbox", "on", "--bind", "lan", "--require-local-auth"])
+    assert res_setup.exit_code == 0, res_setup.output
+
+    res3 = runner.invoke(app, [*base, "--rotate-admin-token"])
+    assert res3.exit_code == 0, res3.output
+    body3 = json.loads(res3.output)
+    assert body3["admin_token_rotated"] is True
+    assert body3["sandbox"] == "linux_bwrap_offline"
+    assert body3["bind"] == "lan"
+    assert body3["lan_enabled"] is True
+    assert body3["require_local_auth"] is True
+    rotated = SecretsStore(Workspace(tmp_path)).get_secret("CHASSIS_ADMIN_TOKEN")
+    assert rotated is not None and rotated.startswith("chs_admin_") and rotated != token
+
+    # `chassis secrets rotate-admin-token` also rotates without echoing raw value
+    res4 = runner.invoke(app, ["secrets", "rotate-admin-token", "--json", "--chassis-home", home])
+    assert res4.exit_code == 0, res4.output
+    rot_payload = json.loads(res4.output)
+    assert rot_payload["rotated"] is True
+    rotated2 = SecretsStore(Workspace(tmp_path)).get_secret("CHASSIS_ADMIN_TOKEN")
+    assert rotated2 is not None and rotated2 != rotated
+    assert rotated2 not in res4.output

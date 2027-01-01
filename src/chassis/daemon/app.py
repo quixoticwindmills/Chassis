@@ -56,7 +56,6 @@ from chassis.ecosystem.plugins import PluginManager
 from chassis.engines.registry import EngineRegistry, build_registry
 from chassis.hardware.drift import HardwareDriftReport, reconcile_hardware_drift
 from chassis.hardware.power import (
-    DEFAULT_LINUX_HELPER_PATH,
     LinuxSudoersPowerController,
     NoopPowerController,
     PowerController,
@@ -168,7 +167,7 @@ class DaemonState:
         self.config_store = ConfigStore(workspace)
         self.secrets = SecretsStore(workspace)
         self.secrets.ensure_router_admin_token()
-        self.secrets.ensure_daemon_token()
+        self.secrets.ensure_admin_token()
         self.recovery = RecoveryJournalManager(workspace)
         self.db = Database(workspace.db_path)
         self.telemetry_repo = TelemetryRepository(self.db)
@@ -338,7 +337,7 @@ class DaemonState:
             old_settings.power_enabled != new_settings.power_enabled
             or old_settings.power_psu_cap_w != new_settings.power_psu_cap_w
         ):
-            if new_settings.power_enabled and DEFAULT_LINUX_HELPER_PATH.is_file():
+            if new_settings.power_enabled and resolve_default_helper_path().is_file():
                 self.power_controller = LinuxSudoersPowerController(
                     expected_sha256=bundled_priv_helper_sha256(),
                     recovery_journal=self.recovery,

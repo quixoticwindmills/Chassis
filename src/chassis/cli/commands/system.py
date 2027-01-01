@@ -7,7 +7,7 @@ import json
 import sys
 from dataclasses import asdict
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 
@@ -17,6 +17,7 @@ from chassis.cli.common import (
     _compile_quiet,
     _emit,
     _resolve_bind,
+    _resolve_daemon_target,
     _run_daemon_foreground,
 )
 from chassis.cli.wizard.app import (
@@ -143,13 +144,13 @@ def init(
             store.save_roles(RolesConfig(roles=default_api_roles()))
         secrets = SecretsStore(ws)
         secrets.ensure_router_admin_token()
-        secrets.ensure_daemon_token()
+        secrets.ensure_admin_token()
         secrets.write_auth_keys([])
         async def _migrate():
             async with Database(ws.db_path) as db:
                 return await db.migrate()
         applied = asyncio.run(_migrate())
-        payload = {"chassis_home": str(ws.root), "workspace_only": True, "migrations_applied": applied, "secrets_env": str(ws.secrets_env), "auth_yaml": str(ws.auth_yaml), "has_router_admin_token": bool(secrets.get_secret("CHASSIS_ROUTER_ADMIN_TOKEN")), "has_daemon_token": bool(secrets.get_secret("CHASSIS_DAEMON_TOKEN")), "warnings": check_git_confinement_warnings(ws.root)}
+        payload = {"chassis_home": str(ws.root), "workspace_only": True, "migrations_applied": applied, "secrets_env": str(ws.secrets_env), "auth_yaml": str(ws.auth_yaml), "has_router_admin_token": bool(secrets.get_secret("CHASSIS_ROUTER_ADMIN_TOKEN")), "has_admin_token": bool(secrets.get_admin_token()), "warnings": check_git_confinement_warnings(ws.root)}
         if as_json:
             typer.echo(json.dumps(payload, indent=2))
         else:
@@ -214,8 +215,9 @@ def daemon_start(host: Annotated[str | None, typer.Option("--host")] = None, por
         return
     if st["running"]:
         pf.stop_record(ws)
+    admin_token = SecretsStore(ws).ensure_admin_token()
     pid = pf.spawn_daemon(ws, bh, bp)
-    healthy = pf.wait_for_health(bh, bp, timeout_s=10.0)
+    healthy = pf.wait_for_health(bh, bp, timeout_s=10.0, token=admin_token)
     rec = pf.read_pidfile(ws)
     payload = {"running": True, "healthy": healthy, "pid": rec.pid if rec else pid, "host": bh, "port": bp, "started_at": rec.started_at if rec else None, "process_start_time": rec.process_start_time if rec else None, "pid_file": str(pf.pid_file_path(ws)), "log_file": str(pf.daemon_log_path(ws))}
     _emit(payload, as_json, f"Daemon started (pid {payload['pid']}) at http://{bh}:{bp}")
@@ -244,8 +246,9 @@ def daemon_restart(host: Annotated[str | None, typer.Option("--host")] = None, p
     bh, bp = _resolve_bind(ws, host, port)
     if pf.read_pidfile(ws) is not None:
         pf.stop_record(ws)
+    admin_token = SecretsStore(ws).ensure_admin_token()
     pid = pf.spawn_daemon(ws, bh, bp)
-    healthy = pf.wait_for_health(bh, bp, timeout_s=10.0)
+    healthy = pf.wait_for_health(bh, bp, timeout_s=10.0, token=admin_token)
     rec = pf.read_pidfile(ws)
     payload = {"running": True, "healthy": healthy, "pid": rec.pid if rec else pid, "host": bh, "port": bp, "started_at": rec.started_at if rec else None, "process_start_time": rec.process_start_time if rec else None, "pid_file": str(pf.pid_file_path(ws)), "log_file": str(pf.daemon_log_path(ws))}
     _emit(payload, as_json, f"Daemon restarted (pid {payload['pid']})")
@@ -275,8 +278,9 @@ def gui(host: Annotated[str | None, typer.Option("--host")] = None, port: Annota
         if st["running"]:
             pf.stop_record(ws)
         try:
+            admin_token = SecretsStore(ws).ensure_admin_token()
             pf.spawn_daemon(ws, bh, bp)
-            healthy = pf.wait_for_health(bh, bp, timeout_s=10.0)
+            healthy = pf.wait_for_health(bh, bp, timeout_s=10.0, token=admin_token)
             if not healthy:
                 error_msg = f"Daemon failed health check at {url}"
         except Exception as exc:
@@ -323,12 +327,35 @@ def power_sudoers(
     typer.echo(render_sudoers_snippet(user=user, helper_path=helper_path), nl=False)
 
 
+def _has_configured_power_profiles(profiles: Any) -> bool:
+    """Return True if at least one power profile already has per-GPU wattage limits."""
+    if not isinstance(profiles, list):
+        return False
+    for profile in profiles:
+        limits = profile.get("limits_w") if isinstance(profile, dict) else getattr(profile, "limits_w", None)
+        if isinstance(limits, dict) and len(limits) > 0:
+            return True
+    return False
+
+
+def _seed_default_power_profiles(ws: Workspace, store: ConfigStore, settings: Any) -> list[Any]:
+    hw = store.load_hardware()
+    if hw is None:
+        import chassis.cli.main as _cli_main
+
+        hw = _cli_main.probe_hardware(settings)
+    if hw.gpus:
+        return build_default_power_profiles(hw)
+    return list(settings.power_profiles)
+
+
 def _apply_power_setting(
     ws: Workspace,
     *,
     enabled: bool,
     psu_cap_w: int | None,
     seed_profiles: bool,
+    reset_profiles: bool = False,
     as_json: bool = False,
 ) -> dict:
     store = ConfigStore(ws)
@@ -338,14 +365,10 @@ def _apply_power_setting(
         settings.power_psu_cap_w = psu_cap_w
     elif not enabled:
         settings.power_psu_cap_w = None
-    if seed_profiles:
-        hw = store.load_hardware()
-        if hw is None:
-            import chassis.cli.main as _cli_main
-
-            hw = _cli_main.probe_hardware(settings)
-        if hw.gpus:
-            settings.power_profiles = build_default_power_profiles(hw)
+    if not enabled:
+        settings.active_power_profile = None
+    if seed_profiles and (reset_profiles or not _has_configured_power_profiles(settings.power_profiles)):
+        settings.power_profiles = _seed_default_power_profiles(ws, store, settings)
     payload = {
         "power_enabled": settings.power_enabled,
         "power_psu_cap_w": settings.power_psu_cap_w,
@@ -356,22 +379,55 @@ def _apply_power_setting(
 
     power_fields = {"power_enabled", "power_psu_cap_w", "power_profiles", "active_power_profile"}
     local_dump = settings.model_dump(mode="json")
-    reached, status_code, daemon_settings = _cli_main._try_daemon_request(
-        ws, "GET", "/api/v1/settings"
+
+    reached_status, ws_matches = _resolve_daemon_target(
+        ws, as_json=as_json, error_context={**payload, "source": "daemon"}
     )
-    if reached:
+    if reached_status:
+        if ws_matches is False:
+            store.save_settings(settings)
+            return {**payload, "source": "local", "daemon_skipped": "daemon is bound to a different workspace"}
+
+        reached, status_code, daemon_settings = _cli_main._try_daemon_request(
+            ws, "GET", "/api/v1/settings"
+        )
+        if not reached:
+            store.save_settings(settings)
+            return {**payload, "source": "local"}
         if not (200 <= status_code < 300 and isinstance(daemon_settings, dict)):
             detail = daemon_settings.get("detail", daemon_settings) if isinstance(daemon_settings, dict) else daemon_settings
             _emit({**payload, "source": "daemon", "error": f"Daemon settings read failed ({status_code}): {detail}"}, as_json, f"Daemon settings read failed ({status_code}): {detail}")
             raise typer.Exit(code=1)
-        # Guard against a daemon bound to a different workspace: only mutate it
-        # when every non-power field already matches this home's settings, and
-        # then write back the daemon's own payload with only power fields changed.
-        if any(daemon_settings.get(k) != local_dump.get(k) for k in set(local_dump) - power_fields):
+        # Defense-in-depth fallback for daemons that do not report chassis_home:
+        # only mutate when every non-power field already matches this workspace.
+        if ws_matches is None and any(
+            daemon_settings.get(k) != local_dump.get(k) for k in set(local_dump) - power_fields
+        ):
             store.save_settings(settings)
             return {**payload, "source": "local", "daemon_skipped": "daemon settings do not match this workspace"}
         body = dict(daemon_settings)
-        body.update({k: local_dump[k] for k in power_fields})
+        daemon_profiles = daemon_settings.get("power_profiles")
+        if (not seed_profiles and isinstance(daemon_profiles, list)) or (
+            seed_profiles and not reset_profiles and _has_configured_power_profiles(daemon_profiles)
+        ):
+            effective_profiles = daemon_profiles
+        elif seed_profiles and not _has_configured_power_profiles(settings.power_profiles):
+            seeded = _seed_default_power_profiles(ws, store, settings)
+            effective_profiles = [p.model_dump(mode="json") for p in seeded]
+        else:
+            effective_profiles = local_dump["power_profiles"]
+        body.update(
+            {
+                "power_enabled": local_dump["power_enabled"],
+                "power_psu_cap_w": local_dump["power_psu_cap_w"],
+                "power_profiles": effective_profiles,
+                "active_power_profile": (
+                    None
+                    if not enabled
+                    else daemon_settings.get("active_power_profile", local_dump["active_power_profile"])
+                ),
+            }
+        )
         reached_put, status_put, daemon_payload = _cli_main._try_daemon_request(
             ws, "PUT", "/api/v1/settings", json_body=body
         )
@@ -379,7 +435,7 @@ def _apply_power_setting(
             store.save_settings(settings)
             return {**payload, "source": "local"}
         if 200 <= status_put < 300 and isinstance(daemon_payload, dict):
-            return {**payload, "source": "daemon"}
+            return {**payload, "power_profiles": effective_profiles, "source": "daemon"}
         detail = daemon_payload.get("detail", daemon_payload) if isinstance(daemon_payload, dict) else daemon_payload
         _emit({**payload, "source": "daemon", "error": f"Daemon settings update failed ({status_put}): {detail}"}, as_json, f"Daemon settings update failed ({status_put}): {detail}")
         raise typer.Exit(code=1)
@@ -400,15 +456,23 @@ def _power_unavailable(ws: Workspace, as_json: bool) -> None:
 @power_app.command("enable")
 def power_enable(
     psu_cap: Annotated[int | None, typer.Option("--psu-cap", help="Optional rig-wide PSU power cap in watts")] = None,
+    reset_profiles: Annotated[bool, typer.Option("--reset-profiles", help="Re-seed Silent/Balanced/Max Perf profiles from probed GPU bounds, replacing any existing profiles")] = False,
     chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
     as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
-    """Enable power limiting, seeding Silent/Balanced/Max Perf profiles from probed GPU bounds."""
-    if sys.platform.startswith("win"):
+    """Enable power limiting, preserving existing profiles (or seeding defaults if none exist)."""
+    if not sys.platform.startswith("linux"):
         _power_unavailable(Workspace(chassis_home), as_json)
     ws = Workspace(chassis_home)
     ws.ensure_layout()
-    payload = _apply_power_setting(ws, enabled=True, psu_cap_w=psu_cap, seed_profiles=True, as_json=as_json)
+    payload = _apply_power_setting(
+        ws,
+        enabled=True,
+        psu_cap_w=psu_cap,
+        seed_profiles=True,
+        reset_profiles=reset_profiles,
+        as_json=as_json,
+    )
     _emit(payload, as_json, "Power limiting enabled")
 
 
@@ -418,7 +482,7 @@ def power_disable(
     as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
     """Disable power limiting (telemetry-only; profiles are kept for a later re-enable)."""
-    if sys.platform.startswith("win"):
+    if not sys.platform.startswith("linux"):
         _power_unavailable(Workspace(chassis_home), as_json)
     ws = Workspace(chassis_home)
     ws.ensure_layout()
@@ -490,6 +554,27 @@ def secrets_unset(
     _emit({"key": key, "removed": removed}, as_json, f"Removed secret {key}" if removed else f"Secret {key} not present")
 
 
+@secrets_app.command("rotate-admin-token")
+def secrets_rotate_admin_token(
+    chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
+    """Rotate CHASSIS_ADMIN_TOKEN (invalidates all existing tokens & browser sessions; raw value never echoed)."""
+    ws = Workspace(chassis_home)
+    ws.ensure_layout()
+    raw = SecretsStore(ws).rotate_admin_token()
+    _emit(
+        {
+            "key": "CHASSIS_ADMIN_TOKEN",
+            "rotated": True,
+            "length": len(raw),
+            "secrets_env": str(ws.secrets_env),
+        },
+        as_json,
+        "Rotated CHASSIS_ADMIN_TOKEN (all previous tokens and browser sessions invalidated)",
+    )
+
+
 @secrets_app.command("mint-router-key")
 def secrets_mint_router_key(
     save_as_env: Annotated[bool, typer.Option("--save-as-env/--no-save-as-env")] = True,
@@ -515,13 +600,34 @@ def secrets_mint_router_key(
 
 
 @hardware_app.command("probe")
-def hardware_probe(save: Annotated[bool, typer.Option("--save")] = False, chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+def hardware_probe(
+    save: Annotated[bool, typer.Option("--save")] = False,
+    display_headroom_mib: Annotated[int | None, typer.Option("--display-headroom-mib", min=0, help="Reserved VRAM headroom (MiB) for display-attached GPUs")] = None,
+    headless_headroom_mib: Annotated[int | None, typer.Option("--headless-headroom-mib", min=0, help="Reserved VRAM headroom (MiB) for headless GPUs")] = None,
+    host_ram_reserve_mib: Annotated[int | None, typer.Option("--host-ram-reserve-mib", min=0, help="Host RAM reserve (MiB) kept free for the OS")] = None,
+    chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
     import chassis.cli.main as _cli_main
     ws = Workspace(chassis_home)
     ws.ensure_layout()
-    hw = _cli_main.probe_hardware(ConfigStore(ws).load_settings())
+    store = ConfigStore(ws)
+    settings = store.load_settings()
+    settings_changed = False
+    if display_headroom_mib is not None:
+        settings.display_gpu_headroom_mib = display_headroom_mib
+        settings_changed = True
+    if headless_headroom_mib is not None:
+        settings.headless_gpu_headroom_mib = headless_headroom_mib
+        settings_changed = True
+    if host_ram_reserve_mib is not None:
+        settings.host_ram_reserve_mib = host_ram_reserve_mib
+        settings_changed = True
+    hw = _cli_main.probe_hardware(settings)
     if save:
-        ConfigStore(ws).save_hardware(hw)
+        if settings_changed:
+            store.save_settings(settings)
+        store.save_hardware(hw)
     _emit(hw.model_dump(mode="json"), as_json, f"Probed {len(hw.gpus)} GPU(s)")
 
 
@@ -545,37 +651,74 @@ def migrate(reconcile_role: Annotated[list[str] | None, typer.Option("--reconcil
 
 
 @security_app.command("configure")
-def security_configure(sandbox: Annotated[str, typer.Option("--sandbox")] = "off", bind: Annotated[str, typer.Option("--bind")] = "localhost", require_local_auth: Annotated[bool, typer.Option("--require-local-auth/--no-require-local-auth")] = False, admin_token: Annotated[bool | None, typer.Option("--admin-token/--no-admin-token", help="Enable/generate or disable/clear optional CHASSIS_ADMIN_TOKEN")] = None, chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+def security_configure(
+    sandbox: Annotated[str | None, typer.Option("--sandbox", help="Worker sandbox profile: on/off (omit to keep current)")] = None,
+    bind: Annotated[str | None, typer.Option("--bind", help="Daemon bind mode: localhost, lan, tailscale, or IP (omit to keep current)")] = None,
+    allowed_lan_host: Annotated[list[str] | None, typer.Option("--allowed-lan-host", help="Repeatable allowed LAN Host header (replaces list when provided)")] = None,
+    tailscale_hostname: Annotated[str | None, typer.Option("--tailscale-hostname", help="Tailscale MagicDNS hostname (e.g. my-rig.tail1234.ts.net)")] = None,
+    require_local_auth: Annotated[bool | None, typer.Option("--require-local-auth/--no-require-local-auth", help="Require CHASSIS_ADMIN_TOKEN on localhost (omit to keep current)")] = None,
+    require_remote_auth: Annotated[bool | None, typer.Option("--require-remote-auth/--no-require-remote-auth", help="Require CHASSIS_ADMIN_TOKEN on remote/LAN requests (omit to keep current)")] = None,
+    rotate_admin_token: Annotated[bool, typer.Option("--rotate-admin-token", help="Rotate CHASSIS_ADMIN_TOKEN, invalidating existing sessions")] = False,
+    chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None,
+    as_json: Annotated[bool, typer.Option("--json")] = False,
+) -> None:
     ws = Workspace(chassis_home)
     ws.ensure_layout()
     store = ConfigStore(ws)
     s = store.load_settings()
-    s.sandbox_default = "linux_bwrap_offline" if sandbox.lower() in {"on", "true", "bwrap", "linux_bwrap_offline"} else "direct"
-    b = bind.lower()
-    if b in {"localhost", "127.0.0.1", "::1"}:
-        s.daemon_host = "127.0.0.1"
-        s.lan_enabled = False
-        s.tailscale_enabled = False
-    elif b in {"lan", "0.0.0.0", "non-localhost", "non_localhost"}:
-        s.daemon_host = "0.0.0.0"
-        s.lan_enabled = True
-        s.tailscale_enabled = False
-    elif b in {"tailscale", "tailscale-serve"}:
-        s.daemon_host = "127.0.0.1"
-        s.lan_enabled = False
-        s.tailscale_enabled = True
+    if sandbox is not None:
+        s.sandbox_default = "linux_bwrap_offline" if sandbox.lower() in {"on", "true", "bwrap", "linux_bwrap_offline"} else "direct"
+    if bind is not None:
+        b = bind.lower()
+        if b in {"localhost", "127.0.0.1", "::1"}:
+            s.daemon_host = "127.0.0.1"
+            s.lan_enabled = False
+            s.tailscale_enabled = False
+        elif b in {"lan", "0.0.0.0", "non-localhost", "non_localhost"}:
+            s.daemon_host = "0.0.0.0"
+            s.lan_enabled = True
+            s.tailscale_enabled = False
+        elif b in {"tailscale", "tailscale-serve"}:
+            s.daemon_host = "127.0.0.1"
+            s.lan_enabled = False
+            s.tailscale_enabled = True
+        else:
+            s.daemon_host = bind
     else:
-        s.daemon_host = bind
-    s.require_local_auth = require_local_auth
+        b = "tailscale" if s.tailscale_enabled else ("lan" if s.lan_enabled else "localhost")
+    if allowed_lan_host is not None:
+        s.allowed_lan_hosts = list(dict.fromkeys(h.strip() for h in allowed_lan_host if h.strip()))
+    if tailscale_hostname is not None:
+        s.tailscale_hostname = tailscale_hostname.strip() or None
+    if require_local_auth is not None:
+        s.require_local_auth = require_local_auth
+    if require_remote_auth is not None:
+        s.require_remote_auth = require_remote_auth
     store.save_settings(s)
     secrets = SecretsStore(ws)
-    if admin_token is True and not secrets.get_secret("CHASSIS_ADMIN_TOKEN"):
-        from chassis.core.secrets import generate_api_key
-
-        secrets.set_secret("CHASSIS_ADMIN_TOKEN", generate_api_key("chs_admin"))
-    elif admin_token is False:
-        secrets.delete_secret("CHASSIS_ADMIN_TOKEN")
-    _emit({"sandbox": s.sandbox_default, "bind": b, "daemon_host": s.daemon_host, "require_local_auth": s.require_local_auth, "lan_enabled": s.lan_enabled, "tailscale_enabled": s.tailscale_enabled, "admin_token_configured": bool(SecretsStore(ws).get_secret("CHASSIS_ADMIN_TOKEN"))}, as_json, "Security configured")
+    if rotate_admin_token:
+        secrets.rotate_admin_token()
+    else:
+        secrets.ensure_admin_token()
+    payload: dict[str, Any] = {
+        "sandbox": s.sandbox_default,
+        "bind": b,
+        "daemon_host": s.daemon_host,
+        "allowed_lan_hosts": s.allowed_lan_hosts,
+        "require_local_auth": s.require_local_auth,
+        "require_remote_auth": s.require_remote_auth,
+        "lan_enabled": s.lan_enabled,
+        "tailscale_enabled": s.tailscale_enabled,
+        "tailscale_hostname": s.tailscale_hostname,
+        "admin_token_configured": bool(secrets.get_admin_token()),
+        "admin_token_rotated": rotate_admin_token,
+    }
+    if s.tailscale_enabled:
+        payload["tailscale_serve_commands"] = [
+            f"tailscale serve --bg --https=443 http://127.0.0.1:{s.daemon_port}",
+            f"tailscale serve --bg --https=8443 http://127.0.0.1:{s.router_port}",
+        ]
+    _emit(payload, as_json, "Security configured")
 
 
 def register_top_level_commands(app: typer.Typer) -> None:

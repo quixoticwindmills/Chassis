@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 from contextlib import asynccontextmanager
 from pathlib import Path
 from pathlib import Path as _Path
 from types import SimpleNamespace
 
+import pytest
 import yaml
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner as _CliRunner
@@ -368,3 +370,143 @@ def test_family_default_tags_sync_and_seed(tmp_path: Path) -> None:
     )
     assert r_set.exit_code == 0, r_set.output
     assert store.load_config("cfg-b").tags == ["fast"]
+
+    # CLI config create seeds family default_tags when --tag is omitted, and respects explicit --tag
+    r_c1 = runner.invoke(
+        _cli_app,
+        ["config", "create", "cfg-cli-default", "--artifact", "sha256:abc", "--gpu", "gpu0", "--json", "--chassis-home", str(ws.root)],
+    )
+    assert r_c1.exit_code == 0, r_c1.output
+    assert store.load_config("cfg-cli-default").tags == ["coding"]
+
+    r_c2 = runner.invoke(
+        _cli_app,
+        ["config", "create", "cfg-cli-explicit", "--artifact", "sha256:abc", "--gpu", "gpu0", "--tag", "solo", "--json", "--chassis-home", str(ws.root)],
+    )
+    assert r_c2.exit_code == 0, r_c2.output
+    assert store.load_config("cfg-cli-explicit").tags == ["solo"]
+
+    r_c3 = runner.invoke(
+        _cli_app,
+        ["config", "create", "cfg-cli-notags", "--artifact", "sha256:abc", "--gpu", "gpu0", "--no-default-tags", "--json", "--chassis-home", str(ws.root)],
+    )
+    assert r_c3.exit_code == 0, r_c3.output
+    assert store.load_config("cfg-cli-notags").tags == []
+
+    # config configure normalizes & case-insensitively adds/removes tags; config list --tag is case-insensitive
+    r_cfg_tag = runner.invoke(
+        _cli_app,
+        ["config", "configure", "cfg-cli-notags", "--add-tag", " Coding ", "--add-tag", "coding", "--json", "--chassis-home", str(ws.root)],
+    )
+    assert r_cfg_tag.exit_code == 0, r_cfg_tag.output
+    assert store.load_config("cfg-cli-notags").tags == ["Coding"]
+    r_list_ci = runner.invoke(
+        _cli_app,
+        ["config", "list", "--tag", "CODING", "--json", "--chassis-home", str(ws.root)],
+    )
+    assert r_list_ci.exit_code == 0, r_list_ci.output
+    assert any(item["config_id"] == "cfg-cli-notags" for item in json.loads(r_list_ci.output))
+    r_cfg_rm = runner.invoke(
+        _cli_app,
+        ["config", "configure", "cfg-cli-notags", "--remove-tag", "coding", "--json", "--chassis-home", str(ws.root)],
+    )
+    assert r_cfg_rm.exit_code == 0, r_cfg_rm.output
+    assert store.load_config("cfg-cli-notags").tags == []
+
+    # CLI config configure rejects invalid abliteration mode or out-of-range scale without corrupting YAML
+    r_bad_mode = runner.invoke(
+        _cli_app,
+        ["config", "configure", "cfg-b", "--abliteration-mode", "bogus", "--json", "--chassis-home", str(ws.root)],
+    )
+    assert r_bad_mode.exit_code != 0
+    assert store.load_config("cfg-b").runtime.abliteration_mode == "auto"
+
+    r_bad_scale = runner.invoke(
+        _cli_app,
+        ["config", "configure", "cfg-b", "--abliteration-scale", "99.0", "--json", "--chassis-home", str(ws.root)],
+    )
+    assert r_bad_scale.exit_code != 0
+    assert store.load_config("cfg-b").runtime.abliteration_scale is None
+
+
+def test_tag_cli_proxies_matching_daemon_and_skips_foreign_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json as _json
+
+    ws = Workspace(tmp_path / "ws")
+    ws.ensure_layout()
+    store = ConfigStore(ws)
+    store.save_config(_config("cfg-1", tags=["coding"]))
+    runner = _CliRunner()
+
+    calls: list[tuple] = []
+
+    def fake_matching_daemon(ws_arg, method, path, **kw):
+        calls.append((method, path, kw.get("json_body")))
+        if method == "GET" and path == "/api/v1/system/status":
+            return True, 200, {"chassis_home": str(ws.root.resolve())}
+        if method == "GET" and path == "/api/v1/configs/cfg-1":
+            return True, 200, store.load_config("cfg-1").model_dump(mode="json")
+        if method == "PUT" and path == "/api/v1/configs/cfg-1":
+            return True, 200, kw["json_body"]
+        return True, 404, {"detail": "not found"}
+
+    monkeypatch.setattr("chassis.cli.main._try_daemon_request", fake_matching_daemon)
+    res = runner.invoke(_cli_app, ["tag", "add", "fast", "--config", "cfg-1", "--json", "--chassis-home", str(ws.root)])
+    assert res.exit_code == 0, res.output
+    body = _json.loads(res.output)
+    assert body["source"] == "daemon"
+    assert body["tags"] == ["coding", "fast"]
+    assert [(c[0], c[1]) for c in calls] == [
+        ("GET", "/api/v1/system/status"),
+        ("GET", "/api/v1/configs/cfg-1"),
+        ("PUT", "/api/v1/configs/cfg-1"),
+    ]
+
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    foreign_calls: list[tuple] = []
+
+    def fake_foreign_daemon(ws_arg, method, path, **kw):
+        foreign_calls.append((method, path))
+        return True, 200, {"chassis_home": str(foreign.resolve())}
+
+    monkeypatch.setattr("chassis.cli.main._try_daemon_request", fake_foreign_daemon)
+    res2 = runner.invoke(_cli_app, ["tag", "add", "localonly", "--config", "cfg-1", "--json", "--chassis-home", str(ws.root)])
+    assert res2.exit_code == 0, res2.output
+    body2 = _json.loads(res2.output)
+    assert body2["source"] == "local" and body2["daemon_skipped"]
+    assert foreign_calls == [("GET", "/api/v1/system/status")]
+    assert "localonly" in store.load_config("cfg-1").tags
+
+    # Daemon-first tag add reads authoritative daemon tags (not stale local disk tags)
+    fam_calls: list[tuple] = []
+
+    def fake_authoritative_daemon(ws_arg, method, path, **kw):
+        fam_calls.append((method, path, kw.get("json_body")))
+        if method == "GET" and path == "/api/v1/system/status":
+            return True, 200, {"chassis_home": str(ws.root.resolve())}
+        if method == "GET" and path == "/api/v1/configs/cfg-1":
+            d = store.load_config("cfg-1").model_dump(mode="json")
+            d["tags"] = ["from-daemon"]
+            return True, 200, d
+        if method == "PUT" and path == "/api/v1/configs/cfg-1":
+            return True, 200, kw["json_body"]
+        if method == "GET" and path == "/api/v1/families":
+            return True, 200, {"families": [{"family_id": "fam-x", "default_tags": ["daemon-fam-tag"]}]}
+        if method == "PUT" and path == "/api/v1/families/fam-x/tags":
+            return True, 200, {"updated_config_ids": ["cfg-1"]}
+        return True, 404, {"detail": "not found"}
+
+    monkeypatch.setattr("chassis.cli.main._try_daemon_request", fake_authoritative_daemon)
+    res3 = runner.invoke(_cli_app, ["tag", "add", "extra", "--config", "cfg-1", "--json", "--chassis-home", str(ws.root)])
+    assert res3.exit_code == 0, res3.output
+    assert _json.loads(res3.output)["tags"] == ["from-daemon", "extra"]
+
+    res4 = runner.invoke(_cli_app, ["tag", "add", "reasoning", "--family", "fam-x", "--json", "--chassis-home", str(ws.root)])
+    assert res4.exit_code == 0, res4.output
+    body4 = _json.loads(res4.output)
+    assert body4["source"] == "daemon"
+    assert body4["tags"] == ["daemon-fam-tag", "reasoning"]
+    assert body4["updated_config_ids"] == ["cfg-1"]

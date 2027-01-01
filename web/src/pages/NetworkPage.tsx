@@ -2,8 +2,11 @@ import {
   AlertTriangle,
   Check,
   Copy,
+  Eye,
+  EyeOff,
   Globe,
   KeyRound,
+  LogOut,
   Plus,
   RefreshCw,
   Save,
@@ -18,6 +21,7 @@ import type { NetworkAuthStatus, SettingsConfig } from "../types/chassis";
 interface NetworkPageProps {
   settings: SettingsConfig;
   onSaveSettings: (next: SettingsConfig) => Promise<void>;
+  onSignedOut?: () => void;
   onToast: (msg: string) => void;
 }
 
@@ -28,7 +32,7 @@ function parseLines(raw: string): string[] {
     .filter(Boolean);
 }
 
-export function NetworkPage({ settings, onSaveSettings, onToast }: NetworkPageProps) {
+export function NetworkPage({ settings, onSaveSettings, onSignedOut, onToast }: NetworkPageProps) {
   const [draft, setDraft] = useState<SettingsConfig>(settings);
   const [allowedHostsText, setAllowedHostsText] = useState(
     (settings.allowed_lan_hosts ?? []).join("\n"),
@@ -38,6 +42,7 @@ export function NetworkPage({ settings, onSaveSettings, onToast }: NetworkPagePr
   const [authStatus, setAuthStatus] = useState<NetworkAuthStatus | null>(null);
   const [customAdminToken, setCustomAdminToken] = useState("");
   const [revealedAdminToken, setRevealedAdminToken] = useState<string | null>(null);
+  const [loadingAdminToken, setLoadingAdminToken] = useState(false);
 
   const [customRouterKey, setCustomRouterKey] = useState("");
   const [revealedRouterKey, setRevealedRouterKey] = useState<string | null>(null);
@@ -75,9 +80,6 @@ export function NetworkPage({ settings, onSaveSettings, onToast }: NetworkPagePr
     setDraft((prev) => ({
       ...prev,
       lan_enabled: enabled,
-      require_remote_auth: enabled
-        ? (authStatus?.admin_token_configured ? prev.require_remote_auth : false)
-        : prev.require_remote_auth,
       daemon_host: enabled
         ? prev.daemon_host === "127.0.0.1" || prev.daemon_host === "localhost"
           ? "0.0.0.0"
@@ -109,17 +111,60 @@ export function NetworkPage({ settings, onSaveSettings, onToast }: NetworkPagePr
     }
   };
 
-  const handleSaveAdminToken = async (opts: { token?: string; generate?: boolean; clear?: boolean }) => {
+  const handleSaveAdminToken = async (opts: { token?: string; generate?: boolean }) => {
     try {
       const res = await api.updateAdminToken(opts);
+      const nextCustom = opts.token?.trim() || null;
       setCustomAdminToken("");
-      setRevealedAdminToken(res.token ?? null);
+      if (opts.generate && res.token) {
+        setRevealedAdminToken(res.token);
+      } else if (nextCustom && revealedAdminToken !== null) {
+        setRevealedAdminToken(nextCustom);
+      } else {
+        setRevealedAdminToken(null);
+      }
       await loadAuth();
-      if (opts.clear) onToast("Cleared CHASSIS_ADMIN_TOKEN");
-      else if (opts.generate) onToast("Generated new CHASSIS_ADMIN_TOKEN");
-      else onToast("Saved CHASSIS_ADMIN_TOKEN");
+      if (opts.generate) onToast("Rotated CHASSIS_ADMIN_TOKEN (other sessions invalidated)");
+      else onToast("Updated CHASSIS_ADMIN_TOKEN");
     } catch (err) {
       onToast(`Admin token update failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleToggleRevealAdminToken = async () => {
+    if (revealedAdminToken !== null) {
+      setRevealedAdminToken(null);
+      return;
+    }
+    setLoadingAdminToken(true);
+    try {
+      const res = await api.getAdminTokenValue();
+      setRevealedAdminToken(res.token);
+    } catch (err) {
+      onToast(`Could not load admin token: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setLoadingAdminToken(false);
+    }
+  };
+
+  const handleCopyAdminToken = async () => {
+    try {
+      const token = revealedAdminToken ?? (await api.getAdminTokenValue()).token;
+      await copyText("admin-tok", token);
+      onToast("Copied CHASSIS_ADMIN_TOKEN");
+    } catch (err) {
+      onToast(`Could not copy admin token: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleSignOut = async () => {
+    try {
+      await api.logoutAuthSession();
+      setAuthStatus((prev) => (prev ? { ...prev, authenticated_via: undefined } : prev));
+      onToast("Signed out of browser session");
+      onSignedOut?.();
+    } catch (err) {
+      onToast(`Sign out failed: ${err instanceof Error ? err.message : String(err)}`);
     }
   };
 
@@ -150,7 +195,7 @@ export function NetworkPage({ settings, onSaveSettings, onToast }: NetworkPagePr
     draft.router_auth_enabled !== undefined && draft.router_auth_enabled !== null
       ? draft.router_auth_enabled
       : (authStatus?.router_auth_enabled ?? false);
-  const requireRemoteAuth = draft.require_remote_auth ?? true;
+  const requireRemoteAuth = draft.require_remote_auth ?? false;
   const requireLocalAuth = draft.require_local_auth ?? false;
   const clientRouterKeys = (authStatus?.router_keys ?? []).filter((k) => !k.is_internal_admin);
 
@@ -350,16 +395,17 @@ export function NetworkPage({ settings, onSaveSettings, onToast }: NetworkPagePr
         </label>
       </section>
 
-      {/* 3. Optional Authentication & API Keys */}
+      {/* 3. Authentication & API Keys */}
       <section className="ch-card rounded-xl p-5 space-y-4 text-xs">
         <div>
           <h2 className="font-semibold text-sm flex items-center gap-1.5">
             <KeyRound className="w-4 h-4" style={{ color: "var(--ch-accent)" }} />
-            Authentication &amp; API Keys (Optional)
+            Authentication &amp; API Keys
           </h2>
           <p className="text-[var(--ch-muted)] mt-0.5">
-            All authentication keys are optional. Turn toggles off for open trusted-LAN access, or
-            configure custom / generated Bearer keys below.
+            Control-plane auth uses <code>CHASSIS_ADMIN_TOKEN</code> (always active; toggle
+            enforcement below). Inference router keys are stored as SHA-256 hashes in{" "}
+            <code>config/auth.yaml</code>.
           </p>
         </div>
 
@@ -370,14 +416,37 @@ export function NetworkPage({ settings, onSaveSettings, onToast }: NetworkPagePr
               <Shield className="w-3.5 h-3.5" style={{ color: "var(--ch-accent)" }} />
               Control-Plane / Web UI Auth (: {draft.daemon_port})
             </div>
-            <span
-              className={`px-2 py-0.5 rounded-full ${
-                authStatus?.admin_token_configured ? "ch-pill-ok" : "ch-surface"
-              }`}
-            >
-              {authStatus?.admin_token_configured ? "Admin Token Set" : "No Custom Admin Token"}
+            <span className="flex items-center gap-2">
+              <span
+                className={`px-2 py-0.5 rounded-full ${
+                  authStatus?.admin_token_configured ? "ch-pill-ok" : "ch-surface"
+                }`}
+              >
+                {authStatus?.admin_token_configured ? "Admin Token Active" : "Initializing"}
+              </span>
+              {authStatus?.authenticated_via === "session_cookie" && (
+                <button
+                  type="button"
+                  onClick={() => void handleSignOut()}
+                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md ch-btn text-[11px]"
+                >
+                  <LogOut className="w-3 h-3" />
+                  Sign Out
+                </button>
+              )}
             </span>
           </div>
+
+          {draft.lan_enabled && !requireRemoteAuth && (
+            <div className="flex items-center gap-2 p-2.5 rounded-lg border ch-divider ch-pill-warn text-[11px]">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                Open LAN mode — anyone on your local network can control Chassis. Enable{" "}
+                <strong>Require Auth for Remote / LAN</strong> below to require{" "}
+                <code>CHASSIS_ADMIN_TOKEN</code>.
+              </span>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
             <label className="flex items-start gap-2.5 p-2.5 rounded-lg border ch-divider cursor-pointer">
@@ -393,7 +462,7 @@ export function NetworkPage({ settings, onSaveSettings, onToast }: NetworkPagePr
               <div>
                 <div className="font-medium">Require Auth for Remote / LAN</div>
                 <div className="text-[11px] text-[var(--ch-muted)]">
-                  Disable to allow unauthenticated Web UI &amp; API access on your LAN.
+                  Off by default. Enable to require <code>CHASSIS_ADMIN_TOKEN</code> (or browser session) for remote LAN access.
                 </div>
               </div>
             </label>
@@ -411,10 +480,79 @@ export function NetworkPage({ settings, onSaveSettings, onToast }: NetworkPagePr
               <div>
                 <div className="font-medium">Require Auth on Localhost</div>
                 <div className="text-[11px] text-[var(--ch-muted)]">
-                  Require a Bearer token even for <code>127.0.0.1</code> requests.
+                  Off by default. Enable to require <code>CHASSIS_ADMIN_TOKEN</code> (or browser session) even for <code>127.0.0.1</code> requests.
                 </div>
               </div>
             </label>
+          </div>
+
+          <div className="p-2.5 rounded-lg border ch-divider space-y-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <div className="text-[11px] text-[var(--ch-muted)]">
+                  Current <code>CHASSIS_ADMIN_TOKEN</code>
+                </div>
+                <code className="font-mono break-all text-xs">
+                  {revealedAdminToken ?? "••••••••••••••••••••••••••••••••"}
+                </code>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  disabled={loadingAdminToken || authStatus?.authenticated_via === "lan_open"}
+                  onClick={() => void handleToggleRevealAdminToken()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg ch-btn text-[11px] disabled:opacity-50"
+                  title={
+                    authStatus?.authenticated_via === "lan_open"
+                      ? "Disabled over unauthenticated open LAN — view from localhost or enable remote auth and sign in"
+                      : revealedAdminToken !== null
+                        ? "Hide admin token"
+                        : "Reveal admin token"
+                  }
+                >
+                  {revealedAdminToken !== null ? (
+                    <>
+                      <EyeOff className="w-3 h-3" />
+                      Hide
+                    </>
+                  ) : (
+                    <>
+                      <Eye className="w-3 h-3" />
+                      Reveal
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  disabled={authStatus?.authenticated_via === "lan_open"}
+                  onClick={() => void handleCopyAdminToken()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg ch-btn text-[11px] disabled:opacity-50"
+                  title={
+                    authStatus?.authenticated_via === "lan_open"
+                      ? "Disabled over unauthenticated open LAN — view from localhost or enable remote auth and sign in"
+                      : "Copy CHASSIS_ADMIN_TOKEN to clipboard"
+                  }
+                >
+                  {copiedKey === "admin-tok" ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                  Copy
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSaveAdminToken({ generate: true })}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg ch-btn text-[11px]"
+                  title="Generate a new CHASSIS_ADMIN_TOKEN and invalidate other sessions"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  Rotate
+                </button>
+              </div>
+            </div>
+            {authStatus?.authenticated_via === "lan_open" && (
+              <p className="text-[11px] text-[var(--ch-muted)]">
+                Reveal/Copy is disabled over unauthenticated open LAN. View the token from localhost or enable{" "}
+                <strong>Require Auth for Remote / LAN</strong> and sign in.
+              </p>
+            )}
           </div>
 
           <div className="flex flex-wrap gap-2">
@@ -422,52 +560,18 @@ export function NetworkPage({ settings, onSaveSettings, onToast }: NetworkPagePr
               type="password"
               value={customAdminToken}
               onChange={(e) => setCustomAdminToken(e.target.value)}
-              placeholder="Optional custom CHASSIS_ADMIN_TOKEN..."
+              placeholder="Set a specific CHASSIS_ADMIN_TOKEN..."
               className="flex-1 min-w-[200px] px-2.5 py-1.5 rounded-lg ch-btn font-mono"
             />
             <button
               type="button"
               disabled={!customAdminToken.trim()}
-              onClick={() => handleSaveAdminToken({ token: customAdminToken.trim() })}
+              onClick={() => void handleSaveAdminToken({ token: customAdminToken.trim() })}
               className="px-3 py-1.5 rounded-lg ch-btn font-medium"
             >
-              Set Token
+              Set Custom
             </button>
-            <button
-              type="button"
-              onClick={() => handleSaveAdminToken({ generate: true })}
-              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg ch-btn font-medium"
-            >
-              <RefreshCw className="w-3 h-3" />
-              Generate
-            </button>
-            {authStatus?.admin_token_configured && (
-              <button
-                type="button"
-                onClick={() => handleSaveAdminToken({ clear: true })}
-                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg ch-btn text-[var(--ch-danger)]"
-              >
-                <Trash2 className="w-3 h-3" />
-                Clear
-              </button>
-            )}
           </div>
-
-          {revealedAdminToken && (
-            <div className="p-2.5 rounded-lg border ch-divider flex items-center justify-between gap-2 ch-pill-ok">
-              <div className="min-w-0">
-                <div className="text-[11px] font-semibold">New Admin Token (copy now — shown once):</div>
-                <code className="font-mono break-all">{revealedAdminToken}</code>
-              </div>
-              <button
-                type="button"
-                onClick={() => copyText("admin-tok", revealedAdminToken)}
-                className="p-1.5 rounded-lg ch-btn shrink-0"
-              >
-                {copiedKey === "admin-tok" ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-              </button>
-            </div>
-          )}
         </div>
 
         {/* Router Inference API Keys */}

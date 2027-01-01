@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from chassis.core.models import SettingsConfig
-from chassis.core.secrets import SecretsStore
+from chassis.core.secrets import SecretsStore, derive_session_cookie
 
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
 _LOOPBACK_CLIENT_IPS = {"127.0.0.1", "::1", "::ffff:127.0.0.1"}
@@ -125,6 +125,16 @@ def _header_value(scope: Scope, target_name: bytes) -> str:
     return ""
 
 
+def _cookie_header_value(scope: Scope) -> str:
+    """Join all `Cookie` headers (RFC 9113 allows HTTP/2 clients/proxies to split them)."""
+    parts = [
+        val.decode("latin-1").strip()
+        for key, val in scope.get("headers", ())
+        if key.lower() == b"cookie" and val
+    ]
+    return "; ".join(p for p in parts if p)
+
+
 def _client_is_loopback(scope: Scope) -> bool:
     client = scope.get("client")
     if not client or not isinstance(client, (tuple, list)):
@@ -233,18 +243,20 @@ class ControlPlaneSecurityMiddleware:
                 await self._reject(scope, receive, send, 403, f"Forbidden cross-origin request: {origin!r}")
                 return
 
-        # 3. Authentication (Bearer token, WS subprotocol token, or loopback-verified Tailscale Serve identity)
+        # 3. Unified authentication (Bearer CHASSIS_ADMIN_TOKEN, scoped plugin Bearer,
+        # stateless HMAC chassis_session cookie, or loopback-verified Tailscale Serve identity)
         auth_header = _header_value(scope, b"authorization")
         ts_user = _header_value(scope, b"tailscale-user-login")
         scope["chassis_auth_actor"] = "user"
-        scope["chassis_auth_scopes"] = None  # None => full local admin access
+        scope["chassis_auth_scopes"] = None  # None => full admin access
         scope.setdefault("state", {})["chassis_auth_scopes"] = None
 
         bearer_token: str | None = None
         if auth_header.lower().startswith("bearer "):
             bearer_token = auth_header[7:].strip()
         elif scope["type"] == "websocket":
-            # Browsers cannot set custom Authorization headers on WebSocket; accept `chassis-auth.<token>` subprotocol
+            # Headless/non-browser WS clients may pass `chassis-auth.<token>` subprotocol;
+            # browser sessions authenticate automatically via the HttpOnly `chassis_session` cookie.
             ws_protos = _header_value(scope, b"sec-websocket-protocol")
             for raw_proto in ws_protos.split(","):
                 proto = raw_proto.strip()
@@ -254,18 +266,36 @@ class ControlPlaneSecurityMiddleware:
                     break
 
         path = str(scope.get("path", ""))
-        daemon_token = self.secrets_store.get_secret("CHASSIS_DAEMON_TOKEN")
+        admin_token = self.secrets_store.get_admin_token()
         cookie_token = ""
-        for part in _header_value(scope, b"cookie").split(";"):
+        for part in _cookie_header_value(scope).split(";"):
             if "=" in part and part.strip().startswith("chassis_session="):
                 cookie_token = part.strip().split("=", 1)[1].strip()
                 break
+        expected_cookie = derive_session_cookie(admin_token) if admin_token else ""
         has_valid_session_cookie = bool(
-            daemon_token and cookie_token and hmac.compare_digest(cookie_token, daemon_token)
+            expected_cookie and cookie_token and hmac.compare_digest(cookie_token, expected_cookie)
+        )
+
+        is_local_request = is_loopback_peer and hostname in _LOCAL_HOSTS
+        is_tailscale_identity = (
+            self._is_tailscale_host(hostname, settings)
+            and bool(ts_user)
+            and is_loopback_peer
+        )
+        allow_open_lan = (
+            not is_local_request
+            and settings.lan_enabled
+            and not settings.require_remote_auth
+            and not self._is_tailscale_host(hostname, settings)
+        )
+        auth_required = (
+            settings.require_local_auth
+            if is_local_request
+            else not (is_tailscale_identity or allow_open_lan)
         )
 
         if bearer_token is not None:
-            admin_token = self.secrets_store.get_secret("CHASSIS_ADMIN_TOKEN")
             if admin_token and hmac.compare_digest(bearer_token, admin_token):
                 scope["chassis_auth_actor"] = "admin_token"
                 scope["chassis_auth_scopes"] = None
@@ -280,84 +310,49 @@ class ControlPlaneSecurityMiddleware:
                 scope["chassis_auth_actor"] = plugin_actor
                 scope["chassis_auth_scopes"] = plugin_scopes
                 scope["state"]["chassis_auth_scopes"] = plugin_scopes
-            elif (
-                daemon_token
-                and (settings.bind_mode != "localhost" or settings.require_local_auth)
-                and hmac.compare_digest(bearer_token, daemon_token)
-            ):
-                scope["chassis_auth_actor"] = "daemon_token"
-                scope["chassis_auth_scopes"] = None
-                scope["state"]["chassis_auth_scopes"] = None
             else:
                 await self._reject(scope, receive, send, 401, "Invalid Bearer token")
                 return
-        elif not (is_loopback_peer and hostname in _LOCAL_HOSTS):
-            allow_open_lan = (
-                settings.lan_enabled
-                and not settings.require_remote_auth
-                and not self._is_tailscale_host(hostname, settings)
-            )
-            allow_public_spa = (
-                settings.lan_enabled
-                and not self._is_tailscale_host(hostname, settings)
-                and scope["type"] == "http"
-                and method in {"GET", "HEAD"}
-                and is_lan_spa_asset(path)
-            )
-            allow_session_exchange = (
-                scope["type"] == "http"
-                and method == "POST"
-                and path == "/api/v1/auth/session"
-            )
-            # Tailscale-User-Login is ONLY trusted when delivered from a local loopback Tailscale Serve proxy
-            # matching the configured tailnet hostname!
-            if (
-                self._is_tailscale_host(hostname, settings)
-                and ts_user
-                and is_loopback_peer
-            ):
-                scope["chassis_auth_actor"] = f"tailscale:{ts_user}"
-            elif allow_open_lan:
-                scope["chassis_auth_actor"] = "lan_open"
-                scope["chassis_auth_scopes"] = None
-                scope["state"]["chassis_auth_scopes"] = None
-            elif has_valid_session_cookie:
-                scope["chassis_auth_actor"] = "daemon_token"
-                scope["chassis_auth_scopes"] = None
-                scope["state"]["chassis_auth_scopes"] = None
-            elif allow_session_exchange:
-                # /api/v1/auth/session validates CHASSIS_DAEMON_TOKEN itself
-                scope["chassis_auth_actor"] = "session_exchange"
-            elif allow_public_spa:
-                # Allow only strict static Web SPA bundle assets on allowed LAN hosts so the UI can prompt for Bearer auth
-                scope["chassis_auth_actor"] = "anonymous_spa"
-                scope["chassis_auth_scopes"] = frozenset()
-                scope["state"]["chassis_auth_scopes"] = frozenset()
-            else:
-                await self._reject(scope, receive, send, 401, "Authentication required for remote access")
-                return
-
-        # 4. Option B daemon auth (local requests only require auth when require_local_auth=True;
-        # remote/non-loopback requests only require auth when require_remote_auth=True)
-        is_local_request = is_loopback_peer and hostname in _LOCAL_HOSTS
-        needs_mutating_auth = (
-            (is_local_request and settings.require_local_auth)
-            or (not is_local_request and settings.require_remote_auth)
-        )
-        if (
-            method in _MUTATING_METHODS
-            and path.startswith("/api/v1/")
-            and path != "/api/v1/auth/session"
-            and needs_mutating_auth
+        elif has_valid_session_cookie:
+            scope["chassis_auth_actor"] = "session_cookie"
+            scope["chassis_auth_scopes"] = None
+            scope["state"]["chassis_auth_scopes"] = None
+        elif is_tailscale_identity:
+            # Tailscale-User-Login is ONLY trusted when delivered from a local loopback
+            # Tailscale Serve proxy matching the configured tailnet hostname.
+            scope["chassis_auth_actor"] = f"tailscale:{ts_user}"
+            scope["chassis_auth_scopes"] = None
+            scope["state"]["chassis_auth_scopes"] = None
+        elif not auth_required:
+            scope["chassis_auth_actor"] = "user" if is_local_request else "lan_open"
+            scope["chassis_auth_scopes"] = None
+            scope["state"]["chassis_auth_scopes"] = None
+        elif (
+            scope["type"] == "http"
+            and method == "POST"
+            and path in {"/api/v1/auth/session", "/api/v1/auth/logout"}
         ):
-            actor = str(scope.get("chassis_auth_actor", ""))
-            ok = (
-                actor in {"admin_token", "daemon_token"}
-                or actor.startswith(("plugin", "tailscale:"))
-                or has_valid_session_cookie
+            # /api/v1/auth/session validates CHASSIS_ADMIN_TOKEN itself; /logout clears the cookie.
+            scope["chassis_auth_actor"] = "session_exchange"
+            scope["chassis_auth_scopes"] = frozenset()
+            scope["state"]["chassis_auth_scopes"] = frozenset()
+        elif (
+            scope["type"] == "http"
+            and method in {"GET", "HEAD"}
+            and is_lan_spa_asset(path)
+            and (is_local_request or (settings.lan_enabled and not self._is_tailscale_host(hostname, settings)))
+        ):
+            # Allow only strict static Web SPA bundle assets so the browser can render the login prompt.
+            scope["chassis_auth_actor"] = "anonymous_spa"
+            scope["chassis_auth_scopes"] = frozenset()
+            scope["state"]["chassis_auth_scopes"] = frozenset()
+        else:
+            detail = (
+                "CHASSIS_ADMIN_TOKEN required"
+                if is_local_request
+                else "Authentication required for remote access"
             )
-            if not ok:
-                await self._reject(scope, receive, send, 401, "CHASSIS_DAEMON_TOKEN required")
-                return
+            await self._reject(scope, receive, send, 401, detail)
+            return
 
         await self.app(scope, receive, send)

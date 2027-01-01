@@ -14,6 +14,7 @@ import type {
   MatrixRow,
   ModelArtifact,
   ModelFamily,
+  PowerProfile,
   SettingsConfig,
   RunConfig,
 } from "../types/chassis";
@@ -38,11 +39,155 @@ interface BenchmarksPageProps {
 
 const colHelper = createColumnHelper<MatrixRow>();
 
+const UNMATCHED_FAMILY_ID = "__other__";
+
+const stripShaPrefix = (value: string) =>
+  value.startsWith("sha256:") ? value.slice("sha256:".length) : value;
+
+const unmatchedModelKey = (r: MatrixRow) =>
+  `${String(r.model ?? "").trim()}|${String(r.quant ?? "").trim()}`;
+
+function parsePowerCapsMap(raw: unknown): Record<string, number> {
+  if (!raw) return {};
+  let parsed: unknown = raw;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return {};
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return {};
+    }
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+  const out: Record<string, number> = {};
+  for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+    const watts = Number(v);
+    if (Number.isFinite(watts) && watts > 0) {
+      out[k.trim().toLowerCase()] = Math.round(watts);
+    }
+  }
+  return out;
+}
+
+function formatProfileLimits(limits: Record<string, number> | undefined): string {
+  if (!limits) return "";
+  const vals = Object.entries(limits)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([, v]) => Math.round(Number(v)))
+    .filter((v) => Number.isFinite(v) && v > 0);
+  if (vals.length === 0) return "";
+  const unique = Array.from(new Set(vals));
+  return unique.length === 1 ? `${unique[0]}W` : vals.map((w) => `${w}W`).join(" / ");
+}
+
+interface RowPowerInfo {
+  capKey: string;
+  capLabel: string;
+  sortWatts: number;
+  matchedProfileIds: Set<string>;
+  matchedProfileLabels: string[];
+  displayLabel: string;
+}
+
+function extractRowPower(
+  r: MatrixRow,
+  matchedConfig: RunConfig | undefined,
+  powerProfiles: PowerProfile[],
+): RowPowerInfo {
+  const capsMap = parsePowerCapsMap(r.power_caps_json || r["Power Caps (JSON)"]);
+  const capEntries = Object.entries(capsMap).sort(([a], [b]) => a.localeCompare(b));
+  const rawCap = r.power_cap_w != null ? Number(r.power_cap_w) : NaN;
+  const singleCapW = Number.isFinite(rawCap) && rawCap > 0 ? Math.round(rawCap) : null;
+
+  let capKey = "uncapped";
+  let capLabel = "Uncapped / Stock";
+  let sortWatts = Number.MAX_SAFE_INTEGER;
+
+  if (capEntries.length > 0) {
+    const vals = capEntries.map(([, w]) => w);
+    const uniqueVals = Array.from(new Set(vals));
+    if (uniqueVals.length === 1) {
+      capKey = `cap:${uniqueVals[0]}`;
+      capLabel = `${uniqueVals[0]} W`;
+      sortWatts = uniqueVals[0];
+    } else {
+      capKey = `caps:${capEntries.map(([pci, w]) => `${pci}=${w}`).join(",")}`;
+      capLabel = vals.map((w) => `${w}W`).join(" / ");
+      sortWatts = Math.max(...vals);
+    }
+  } else if (singleCapW !== null) {
+    capKey = `cap:${singleCapW}`;
+    capLabel = `${singleCapW} W`;
+    sortWatts = singleCapW;
+  }
+
+  const explicitProfile = String(r.power_profile ?? "").trim();
+  const matchedProfileIds = new Set<string>();
+  const matchedProfileLabels: string[] = [];
+
+  for (const profile of powerProfiles) {
+    const profLimits: Record<string, number> = {};
+    for (const [k, v] of Object.entries(profile.limits_w ?? {})) {
+      const watts = Number(v);
+      if (Number.isFinite(watts) && watts > 0) {
+        profLimits[k.trim().toLowerCase()] = Math.round(watts);
+      }
+    }
+    const profEntries = Object.entries(profLimits);
+    let matches = false;
+
+    if (explicitProfile && explicitProfile === profile.id) {
+      matches = true;
+    } else if (capEntries.length > 0 && profEntries.length > 0) {
+      const exactPciMatch = capEntries.every(([pci, w]) => profLimits[pci] === w);
+      if (exactPciMatch) {
+        matches = true;
+      } else if (capEntries.length === profEntries.length) {
+        const rowSorted = capEntries.map(([, w]) => w).sort((a, b) => a - b);
+        const profSorted = profEntries.map(([, w]) => w).sort((a, b) => a - b);
+        matches = rowSorted.every((w, idx) => w === profSorted[idx]);
+      }
+    } else if (capEntries.length === 0 && singleCapW !== null && profEntries.length > 0) {
+      const uniqueProfVals = Array.from(new Set(profEntries.map(([, w]) => w)));
+      if (uniqueProfVals.length === 1 && uniqueProfVals[0] === singleCapW) {
+        matches = true;
+      }
+    } else if (capKey === "uncapped" && matchedConfig?.power_profile === profile.id) {
+      matches = true;
+    }
+
+    if (matches) {
+      matchedProfileIds.add(profile.id);
+      matchedProfileLabels.push(profile.label || profile.id);
+    }
+  }
+
+  const displayLabel =
+    matchedProfileLabels.length > 0
+      ? capKey === "uncapped"
+        ? matchedProfileLabels[0]
+        : `${matchedProfileLabels[0]} (${capLabel})`
+      : capKey === "uncapped"
+        ? "Stock"
+        : capLabel;
+
+  return {
+    capKey,
+    capLabel,
+    sortWatts,
+    matchedProfileIds,
+    matchedProfileLabels,
+    displayLabel,
+  };
+}
+
 export function BenchmarksPage({
   rows,
   communityRows,
   families,
   configs,
+  settings,
   engineFilter,
   familyFilter,
   onEngineFilterChange,
@@ -54,6 +199,8 @@ export function BenchmarksPage({
   onToast,
 }: BenchmarksPageProps) {
   const [viewMode, setViewMode] = useState<"focused" | "spreadsheet">("focused");
+  const [artifactFilter, setArtifactFilter] = useState<string>("all");
+  const [powerFilter, setPowerFilter] = useState<string>("all");
   const [tagFilter, setTagFilter] = useState<string>("all");
   const [showCommunity, setShowCommunity] = useState<boolean>(true);
   const [search, setSearch] = useState<string>("");
@@ -72,6 +219,10 @@ export function BenchmarksPage({
     { run_id: string; status: string; profile_name: string; config_id: string | null }[]
   >([]);
   const [pollTrigger, setPollTrigger] = useState(0);
+
+  useEffect(() => {
+    setArtifactFilter("all");
+  }, [familyFilter]);
 
   useEffect(() => {
     let cancelled = false;
@@ -109,45 +260,225 @@ export function BenchmarksPage({
     return [...localTagged, ...commTagged];
   }, [rows, communityRows, showCommunity]);
 
-  const configForRow = (r: MatrixRow) =>
-    configs.find((c) => r.artifact_sha256 && c.artifact_id === `sha256:${r.artifact_sha256}`) ??
-    configs.find((c) => c.engine_component === String(r.engine ?? "") && c.display_name === String(r.model ?? ""));
+  const configForRow = (r: MatrixRow) => {
+    const rowCfgId = String(r.config_id ?? "").trim();
+    if (rowCfgId) {
+      const byId = configs.find((c) => c.config_id === rowCfgId);
+      if (byId) return byId;
+    }
+    const rowSha = r.artifact_sha256 ? stripShaPrefix(String(r.artifact_sha256).trim()) : "";
+    const rowEngine = String(r.engine ?? "");
+    if (rowSha) {
+      const exactEngineMatch = configs.find(
+        (c) => stripShaPrefix(c.artifact_id) === rowSha && (!rowEngine || c.engine_component === rowEngine),
+      );
+      if (exactEngineMatch) return exactEngineMatch;
+      const shaMatch = configs.find((c) => stripShaPrefix(c.artifact_id) === rowSha);
+      if (shaMatch) return shaMatch;
+    }
+    return configs.find(
+      (c) => c.engine_component === rowEngine && c.display_name === String(r.model ?? ""),
+    );
+  };
   const allTags = [...new Set(configs.flatMap((c) => c.tags ?? []))].sort();
+  const powerProfiles = settings?.power_profiles ?? [];
 
   const uniqueEngines = useMemo(
     () => Array.from(new Set(combined.map((r) => String(r.engine ?? "")).filter(Boolean))).sort(),
     [combined],
   );
-  const uniqueModels = useMemo(
-    () =>
-      Array.from(
-        new Set([
-          ...families.map((f) => f.name),
-          ...combined.map((r) => String(r.model ?? "")).filter(Boolean),
-        ]),
-      ).sort(),
-    [combined, families],
-  );
+  const variantLookup = useMemo(() => {
+    const byKey = new Map<
+      string,
+      { variant: ModelArtifact; family_id: string; sha: string }
+    >();
+    const entries: { variant: ModelArtifact; family_id: string; sha: string }[] = [];
+    for (const fam of families) {
+      for (const variant of fam.variants) {
+        const sha = stripShaPrefix(String(variant.sha256 ?? "").trim());
+        const entry = { variant, family_id: fam.family_id, sha };
+        entries.push(entry);
+        if (sha && !byKey.has(sha)) byKey.set(sha, entry);
+        const artifactKey = stripShaPrefix(String(variant.artifact_id ?? "").trim());
+        if (artifactKey && !byKey.has(artifactKey)) byKey.set(artifactKey, entry);
+      }
+    }
+    return { byKey, entries };
+  }, [families]);
+
+  const resolveRowVariant = (r: MatrixRow) => {
+    const raw = r.artifact_sha256 ? stripShaPrefix(String(r.artifact_sha256).trim()) : "";
+    if (!raw) return undefined;
+    const exact = variantLookup.byKey.get(raw);
+    if (exact) return exact;
+    if (raw.length < 8) return undefined;
+    const unique = new Map<string, { variant: ModelArtifact; family_id: string; sha: string }>();
+    for (const entry of variantLookup.entries) {
+      if (entry.sha && entry.sha.startsWith(raw)) unique.set(entry.variant.artifact_id, entry);
+    }
+    return unique.size === 1 ? unique.values().next().value : undefined;
+  };
+
+  const familyOptions = useMemo(() => {
+    const nameById = new Map(families.map((f) => [f.family_id, f.name]));
+    const seen = new Map<string, string>();
+    let hasUnmatched = false;
+    for (const r of combined) {
+      const resolved = resolveRowVariant(r);
+      if (resolved && nameById.has(resolved.family_id)) {
+        if (!seen.has(resolved.family_id)) {
+          seen.set(resolved.family_id, nameById.get(resolved.family_id)!);
+        }
+      } else {
+        hasUnmatched = true;
+      }
+    }
+    if (
+      familyFilter !== "all" &&
+      familyFilter !== UNMATCHED_FAMILY_ID &&
+      nameById.has(familyFilter) &&
+      !seen.has(familyFilter)
+    ) {
+      seen.set(familyFilter, nameById.get(familyFilter)!);
+    }
+    const opts = Array.from(seen.entries())
+      .map(([family_id, name]) => ({ family_id, name }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    if (hasUnmatched || familyFilter === UNMATCHED_FAMILY_ID) {
+      opts.push({ family_id: UNMATCHED_FAMILY_ID, name: "Other / Community" });
+    }
+    return opts;
+  }, [combined, families, familyFilter, variantLookup]);
+
+  const specificOptions = useMemo(() => {
+    const opts = new Map<string, string>();
+    for (const r of combined) {
+      const resolved = resolveRowVariant(r);
+      if (resolved) {
+        if (familyFilter === UNMATCHED_FAMILY_ID) continue;
+        if (familyFilter !== "all" && resolved.family_id !== familyFilter) continue;
+        const key = `artifact:${resolved.variant.artifact_id}`;
+        if (!opts.has(key)) {
+          opts.set(
+            key,
+            `${resolved.variant.name}${resolved.variant.quant ? ` · ${resolved.variant.quant}` : ""}`,
+          );
+        }
+      } else {
+        if (familyFilter !== "all" && familyFilter !== UNMATCHED_FAMILY_ID) continue;
+        const mKey = unmatchedModelKey(r);
+        if (!mKey || mKey === "|") continue;
+        const key = `model:${mKey}`;
+        if (!opts.has(key)) {
+          const modelLabel = String(r.model ?? "").trim() || "Unknown Model";
+          const quantLabel = String(r.quant ?? "").trim();
+          opts.set(key, `${modelLabel}${quantLabel ? ` · ${quantLabel}` : ""}`);
+        }
+      }
+    }
+    return Array.from(opts.entries())
+      .map(([value, label]) => ({ value, label }))
+      .sort((a, b) => a.label.localeCompare(b.label));
+  }, [combined, familyFilter, variantLookup]);
+
+  const rowPowerByRow = useMemo(() => {
+    const map = new WeakMap<MatrixRow, RowPowerInfo>();
+    for (const r of combined) {
+      map.set(r, extractRowPower(r, configForRow(r), powerProfiles));
+    }
+    return map;
+  }, [combined, configs, powerProfiles]);
+
+  const getRowPower = (r: MatrixRow): RowPowerInfo =>
+    rowPowerByRow.get(r) ?? extractRowPower(r, configForRow(r), powerProfiles);
+
+  const powerOptions = useMemo(() => {
+    const matchedProfileCounts = new Map<string, number>();
+    const capsByKey = new Map<string, { value: string; label: string; sortWatts: number }>();
+
+    for (const r of combined) {
+      const info = getRowPower(r);
+      for (const pid of info.matchedProfileIds) {
+        matchedProfileCounts.set(pid, (matchedProfileCounts.get(pid) ?? 0) + 1);
+      }
+      if (!capsByKey.has(info.capKey)) {
+        capsByKey.set(info.capKey, {
+          value: info.capKey,
+          label: info.capLabel,
+          sortWatts: info.sortWatts,
+        });
+      }
+    }
+
+    const profiles = powerProfiles
+      .filter(
+        (p) =>
+          Object.keys(p.limits_w ?? {}).length > 0 ||
+          (matchedProfileCounts.get(p.id) ?? 0) > 0 ||
+          powerFilter === `profile:${p.id}`,
+      )
+      .map((p) => {
+        const limStr = formatProfileLimits(p.limits_w);
+        return {
+          value: `profile:${p.id}`,
+          label: limStr ? `${p.label || p.id} (${limStr})` : p.label || p.id,
+        };
+      });
+
+    const limits = Array.from(capsByKey.values()).sort(
+      (a, b) => a.sortWatts - b.sortWatts || a.label.localeCompare(b.label),
+    );
+
+    return { profiles, limits };
+  }, [combined, powerProfiles, powerFilter, rowPowerByRow]);
 
   const filtered = useMemo(() => {
     return combined.filter((r) => {
       if (engineFilter !== "all" && String(r.engine ?? "") !== engineFilter) return false;
-      if (
-        familyFilter !== "all" &&
-        !String(r.model ?? "")
-          .toLowerCase()
-          .includes(familyFilter.toLowerCase())
-      ) {
-        return false;
+      if (familyFilter !== "all" || artifactFilter !== "all") {
+        const resolved = resolveRowVariant(r);
+        if (familyFilter === UNMATCHED_FAMILY_ID) {
+          if (resolved) return false;
+        } else if (familyFilter !== "all") {
+          if (!resolved || resolved.family_id !== familyFilter) return false;
+        }
+        if (artifactFilter.startsWith("artifact:")) {
+          const targetId = artifactFilter.slice("artifact:".length);
+          if (!resolved || resolved.variant.artifact_id !== targetId) return false;
+        } else if (artifactFilter.startsWith("model:")) {
+          const targetKey = artifactFilter.slice("model:".length);
+          if (resolved || unmatchedModelKey(r) !== targetKey) return false;
+        }
+      }
+      if (powerFilter !== "all") {
+        const pInfo = getRowPower(r);
+        if (powerFilter.startsWith("profile:")) {
+          const pid = powerFilter.slice("profile:".length);
+          if (!pInfo.matchedProfileIds.has(pid)) return false;
+        } else if (pInfo.capKey !== powerFilter) {
+          return false;
+        }
       }
       if (tagFilter !== "all" && !(configForRow(r)?.tags ?? []).includes(tagFilter)) return false;
       if (search.trim()) {
-        const hay = `${r.model ?? ""} ${r.quant ?? ""} ${r.engine ?? ""} ${r.gpu ?? ""} ${r.kv_quant ?? ""}`.toLowerCase();
+        const pInfo = getRowPower(r);
+        const hay = `${r.model ?? ""} ${r.quant ?? ""} ${r.engine ?? ""} ${r.gpu ?? ""} ${r.kv_quant ?? ""} ${pInfo.displayLabel} ${pInfo.capLabel}`.toLowerCase();
         if (!hay.includes(search.trim().toLowerCase())) return false;
       }
       return true;
     });
-  }, [combined, engineFilter, familyFilter, tagFilter, search, configs]);
+  }, [
+    combined,
+    engineFilter,
+    familyFilter,
+    artifactFilter,
+    powerFilter,
+    tagFilter,
+    search,
+    configs,
+    variantLookup,
+    rowPowerByRow,
+  ]);
 
   const columns = useMemo(
     () => [
@@ -160,6 +491,10 @@ export function BenchmarksPage({
         cell: (info) => (info.getValue() ? fmtCtx(Number(info.getValue())) : "—"),
       }),
       colHelper.accessor("kv_quant", { header: "KV" }),
+      colHelper.accessor("power_cap_w", {
+        header: "Power",
+        cell: (info) => getRowPower(info.row.original).displayLabel,
+      }),
       colHelper.accessor("cold_ttft_ms", {
         header: "TTFT",
         cell: (info) => (info.getValue() != null ? `${Math.round(Number(info.getValue()))}ms` : "—"),
@@ -181,7 +516,7 @@ export function BenchmarksPage({
         cell: (info) => (info.getValue() != null ? Number(info.getValue()).toFixed(2) : "—"),
       }),
     ],
-    [],
+    [rowPowerByRow],
   );
 
   const table = useReactTable({
@@ -210,7 +545,12 @@ export function BenchmarksPage({
   );
 
   const hasActiveFilters =
-    engineFilter !== "all" || familyFilter !== "all" || tagFilter !== "all" || Boolean(search.trim());
+    engineFilter !== "all" ||
+    familyFilter !== "all" ||
+    artifactFilter !== "all" ||
+    powerFilter !== "all" ||
+    tagFilter !== "all" ||
+    Boolean(search.trim());
 
   const handleCopyTsv = async () => {
     try {
@@ -414,10 +754,24 @@ export function BenchmarksPage({
           onChange={(e) => onFamilyFilterChange(e.target.value)}
           className="px-2.5 py-1.5 rounded-lg ch-btn"
         >
+          <option value="all">All Families</option>
+          {familyOptions.map((f) => (
+            <option key={f.family_id} value={f.family_id}>
+              {f.name}
+            </option>
+          ))}
+        </select>
+
+        <select
+          aria-label="Filter by Specific Model"
+          value={artifactFilter}
+          onChange={(e) => setArtifactFilter(e.target.value)}
+          className="px-2.5 py-1.5 rounded-lg ch-btn"
+        >
           <option value="all">All Models</option>
-          {uniqueModels.map((m) => (
-            <option key={m} value={m}>
-              {m}
+          {specificOptions.map((opt) => (
+            <option key={opt.value} value={opt.value}>
+              {opt.label}
             </option>
           ))}
         </select>
@@ -434,6 +788,33 @@ export function BenchmarksPage({
               {eng}
             </option>
           ))}
+        </select>
+
+        <select
+          aria-label="Filter by Power Limit or Profile"
+          value={powerFilter}
+          onChange={(e) => setPowerFilter(e.target.value)}
+          className="px-2.5 py-1.5 rounded-lg ch-btn"
+        >
+          <option value="all">All Power</option>
+          {powerOptions.profiles.length > 0 && (
+            <optgroup label="Power Profiles">
+              {powerOptions.profiles.map((p) => (
+                <option key={p.value} value={p.value}>
+                  {p.label}
+                </option>
+              ))}
+            </optgroup>
+          )}
+          {powerOptions.limits.length > 0 && (
+            <optgroup label="Power Limits">
+              {powerOptions.limits.map((lim) => (
+                <option key={lim.value} value={lim.value}>
+                  {lim.label}
+                </option>
+              ))}
+            </optgroup>
+          )}
         </select>
 
         <select
@@ -454,7 +835,7 @@ export function BenchmarksPage({
           type="text"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search quant, GPU, KV..."
+          placeholder="Search quant, GPU, KV, power..."
           className="px-2.5 py-1.5 rounded-lg ch-btn flex-1 min-w-[150px]"
         />
 
@@ -476,6 +857,8 @@ export function BenchmarksPage({
             onClick={() => {
               onEngineFilterChange("all");
               onFamilyFilterChange("all");
+              setArtifactFilter("all");
+              setPowerFilter("all");
               setTagFilter("all");
               setSearch("");
             }}
@@ -516,6 +899,7 @@ export function BenchmarksPage({
               <tbody>
                 {sortedRows.map((r, idx) => {
                   const matchedConfig = configForRow(r);
+                  const powerInfo = getRowPower(r);
                   const role = { color: "#60a5fa", label: matchedConfig?.display_name || "Config" };
                   const dec = Number(r.decode_tps ?? 0);
                   const pre = Number(r.prefill_tps ?? 0);
@@ -543,6 +927,7 @@ export function BenchmarksPage({
                         <div className="tnum text-[var(--ch-muted)] mt-0.5">
                           {String(r.gpu ?? "—")} · {fmtCtx(Number(r.n_ctx ?? 0))} · KV{" "}
                           {String(r.kv_quant ?? "—")}
+                          {powerInfo.displayLabel !== "Stock" && ` · ${powerInfo.displayLabel}`}
                         </div>
                       </td>
                       <td className="px-2.5 py-3 tnum whitespace-nowrap">

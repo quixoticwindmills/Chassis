@@ -540,6 +540,9 @@ export interface MatrixRow {
   prompt_fill?: number;
   kv_quant?: string;
   power_cap_w?: number | null;
+  power_caps_json?: string;
+  power_profile?: string;
+  config_id?: string;
   cold_ttft_ms?: number | null;
   prefill_tps?: number | null;
   decode_tps?: number | null;
@@ -643,7 +646,7 @@ export interface NetworkAuthKeyInfo {
 
 export interface NetworkAuthStatus {
   admin_token_configured: boolean;
-  daemon_token_configured: boolean;
+  authenticated_via?: string;
   require_remote_auth: boolean;
   require_local_auth: boolean;
   router_auth_enabled: boolean;

@@ -32,7 +32,9 @@ from chassis.library.gguf_parser import (
     parse_gguf_header,
 )
 from chassis.library.inspectors import (
+    _COMPANION_GGUF_ARCHES,
     _find_all_companion_files,
+    _is_abliteration_companion_gguf,
     _is_companion_gguf_filename,
     inspect_directory_artifact,
     inspect_gguf_artifact,
@@ -265,16 +267,11 @@ class ArtifactRegistry:
                     continue
                 try:
                     header = parse_gguf_header(path)
-                    if header.general_type == "adapter" or (header.arch or "").lower() in {
-                        "clip",
-                        "projector",
-                        "whisper",
-                        "audio",
-                        "draft",
-                        "abliteration",
-                        "decensor",
-                        "control_vector",
-                    }:
+                    if (
+                        header.general_type in {"adapter", "control_vector", "controlvector"}
+                        or (header.arch or "").lower() in _COMPANION_GGUF_ARCHES
+                        or _is_abliteration_companion_gguf(path, header=header)
+                    ):
                         continue  # LoRA adapters & companion files are not base LLMs
                     art = inspect_gguf_artifact(
                         path,

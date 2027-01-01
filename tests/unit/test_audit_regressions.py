@@ -442,7 +442,11 @@ async def test_security_spa_asset_traversal_and_empty_scopes(tmp_path: Path) -> 
         await send({"type": "http.response.start", "status": 200, "headers": []})
         await send({"type": "http.response.body", "body": b"ok"})
 
-    settings = SettingsConfig(lan_enabled=True, allowed_lan_hosts=["192.168.1.50"])
+    settings = SettingsConfig(
+        lan_enabled=True,
+        require_remote_auth=True,
+        allowed_lan_hosts=["192.168.1.50"],
+    )
     mw = ControlPlaneSecurityMiddleware(
         _dummy_app,
         settings_provider=lambda: settings,

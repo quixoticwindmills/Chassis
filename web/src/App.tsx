@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { onAuthRequired, setAdminToken } from "./api/client";
+import { api, onAuthRequired } from "./api/client";
 import { useTelemetryStream } from "./api/useTelemetryStream";
 import { CommandPalette } from "./components/CommandPalette";
 import { Header } from "./components/Header";
@@ -23,6 +23,8 @@ export function App() {
   const [authRevision, setAuthRevision] = useState(0);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [authTokenInput, setAuthTokenInput] = useState("");
+  const [authSubmitting, setAuthSubmitting] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
   const stream = useTelemetryStream(authRevision);
 
   const data = useChassisData(stream);
@@ -87,13 +89,26 @@ export function App() {
 
   const handleSubmitAdminToken = async () => {
     const trimmed = authTokenInput.trim();
-    if (!trimmed) return;
-    setAdminToken(trimmed);
-    setAuthTokenInput("");
-    setAuthModalOpen(false);
-    setAuthRevision((r) => r + 1);
-    await loadAll();
+    if (!trimmed || authSubmitting) return;
+    setAuthSubmitting(true);
+    setAuthError(null);
+    try {
+      await api.createAuthSession(trimmed);
+      setAuthTokenInput("");
+      setAuthModalOpen(false);
+      setAuthRevision((r) => r + 1);
+      await loadAll();
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : "Authentication failed");
+    } finally {
+      setAuthSubmitting(false);
+    }
   };
+
+  const handleSignedOut = useCallback(() => {
+    setAuthRevision((r) => r + 1);
+    void loadAll();
+  }, [loadAll]);
 
   // Global keyboard shortcuts (Cmd/Ctrl+K, Escape)
   useEffect(() => {
@@ -273,8 +288,8 @@ export function App() {
               onRenameConfig={actions.handleRenameConfig}
               onDuplicateConfig={actions.handleDuplicateConfig}
               onToggleLaunch={actions.handleToggleLaunch}
-              onOpenBenchmarksForFamily={(famName) => {
-                setBenchFamilyFilter(famName);
+              onOpenBenchmarksForFamily={(familyId) => {
+                setBenchFamilyFilter(familyId);
                 setBenchEngineFilter("all");
                 setActiveTab("benchmarks");
               }}
@@ -356,6 +371,7 @@ export function App() {
             <NetworkPage
               settings={settings}
               onSaveSettings={actions.handleSaveSettings}
+              onSignedOut={handleSignedOut}
               onToast={showToast}
             />
           )}
@@ -465,38 +481,48 @@ export function App() {
             className="ch-card rounded-xl p-5 w-full max-w-md space-y-3 text-xs shadow-2xl border ch-divider"
             style={{ backgroundColor: "var(--ch-card)", color: "var(--ch-fg)" }}
           >
-            <div className="font-semibold text-sm">Remote Access Authentication Required</div>
+            <div className="font-semibold text-sm">Authentication Required</div>
             <p className="text-[var(--ch-muted)]">
               Enter your <code>CHASSIS_ADMIN_TOKEN</code> (from <code>config/secrets.env</code>) to
-              authenticate this browser session over LAN.
+              start an authenticated browser session.
             </p>
             <input
               type="password"
               value={authTokenInput}
-              onChange={(e) => setAuthTokenInput(e.target.value)}
+              onChange={(e) => {
+                setAuthTokenInput(e.target.value);
+                if (authError) setAuthError(null);
+              }}
               onKeyDown={(e) => {
                 if (e.key === "Enter") {
                   void handleSubmitAdminToken();
                 }
               }}
-              placeholder="chs_..."
+              placeholder="chs_admin_..."
               autoFocus
               className="w-full px-3 py-2 rounded-lg ch-btn font-mono text-xs"
             />
+            {authError && (
+              <p className="text-[11px] text-[var(--ch-danger)]">{authError}</p>
+            )}
             <div className="flex justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setAuthModalOpen(false)}
+                onClick={() => {
+                  setAuthError(null);
+                  setAuthModalOpen(false);
+                }}
                 className="px-3 py-1.5 rounded-lg ch-btn"
               >
                 Cancel
               </button>
               <button
                 type="button"
+                disabled={authSubmitting || !authTokenInput.trim()}
                 onClick={() => void handleSubmitAdminToken()}
-                className="px-3 py-1.5 rounded-lg font-semibold ch-btn-primary"
+                className="px-3 py-1.5 rounded-lg font-semibold ch-btn-primary disabled:opacity-50"
               >
-                Authenticate
+                {authSubmitting ? "Signing in..." : "Sign In"}
               </button>
             </div>
           </div>

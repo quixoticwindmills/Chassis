@@ -78,24 +78,11 @@ async def create_config(config: RunConfig, request: Request) -> dict:
         raise HTTPException(status_code=409, detail=f"Config {config.config_id!r} already exists")
     _check_role_collision(state, config.config_id)
     if not config.tags and config.artifact_id:
-        from chassis.daemon.routes.system import resolve_families_with_artifacts
+        from chassis.library.families import resolve_default_tags_for_artifact
 
-        families_cfg = state.config_store.load_model_families()
-        resolved_families = resolve_families_with_artifacts(
-            families_cfg, state.artifact_registry.list_artifacts()
+        default_tags = resolve_default_tags_for_artifact(
+            state.config_store, state.artifact_registry.list_artifacts(), config.artifact_id
         )
-        matched_family = next(
-            (f for f in resolved_families if config.artifact_id in f.get("artifact_ids", [])),
-            None,
-        )
-        if matched_family is None:
-            matched_saved = next(
-                (f for f in families_cfg.families if config.artifact_id in f.artifact_ids),
-                None,
-            )
-            default_tags = list(matched_saved.default_tags) if matched_saved else []
-        else:
-            default_tags = list(matched_family.get("default_tags") or [])
         if default_tags:
             config = config.model_copy(update={"tags": default_tags})
     state.config_store.save_config(config)
