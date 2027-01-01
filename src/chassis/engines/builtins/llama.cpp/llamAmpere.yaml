@@ -18,8 +18,10 @@ provisioning:
       asset_patterns:
         linux-cuda-amd64: "llamampere-*-linux-x86_64-cuda12-server.tar"
         linux-cuda: "llamampere-*-linux-x86_64-cuda12-server.tar"
-        windows-cuda-amd64: "llamampere-*-windows-x86_64-cuda12-server.zip"
-        windows-cuda: "llamampere-*-windows-x86_64-cuda12-server.zip"
+        windows-cuda13-amd64: "llamampere-*-windows-x86_64-cuda13-server.zip"
+        windows-cuda12-amd64: "llamampere-*-windows-x86_64-cuda*-server.zip"
+        windows-cuda-amd64: "llamampere-*-windows-x86_64-cuda*-server.zip"
+        windows-cuda: "llamampere-*-windows-x86_64-cuda*-server.zip"
     - method: "git_cmake"
       cmake_target: "llama-server"
       cuda_arch_override: "86"
