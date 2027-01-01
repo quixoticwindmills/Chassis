@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from pathlib import Path
 from typing import Any
@@ -81,6 +82,72 @@ def _emit(payload, as_json, text=""):
         typer.echo(text)
 
 
+class DaemonProxySession:
+    """Single-client proxy to a live daemon, probing `/api/v1/health` at most once."""
+
+    def __init__(self, ws: Workspace) -> None:
+        self.ws = ws
+        self._client: Any = None
+        self._probed = False
+        self._base = ""
+        self._headers: dict[str, str] = {}
+        self.reachable: bool = False
+        self.workspace_matches: bool | None = None
+
+    def __enter__(self) -> DaemonProxySession:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if self._client is not None:
+            with contextlib.suppress(Exception):
+                self._client.close()
+            self._client = None
+
+    def probe(self) -> bool:
+        if self._probed:
+            return self.reachable
+        self._probed = True
+        import httpx
+
+        try:
+            settings = ConfigStore(self.ws).load_settings()
+            self._base = format_http_url(connect_host_for_bind(settings.daemon_host), settings.daemon_port)
+            if admin_token := SecretsStore(self.ws).get_admin_token():
+                self._headers = {"Authorization": f"Bearer {admin_token}"}
+            self._client = httpx.Client(trust_env=False)
+            health = self._client.get(f"{self._base}/api/v1/health", headers=self._headers, timeout=0.75)
+            if health.status_code != 200:
+                return self.reachable
+            data = health.json()
+            if not isinstance(data, dict) or "router_connected" not in data:
+                return self.reachable
+            reported = data.get("chassis_home")
+            if isinstance(reported, str) and reported.strip():
+                self.workspace_matches = Path(reported).expanduser().resolve() == self.ws.root.resolve()
+                if not self.workspace_matches:
+                    return self.reachable
+            self.reachable = True
+        except Exception:
+            self.reachable = False
+        return self.reachable
+
+    def request(self, method: str, path: str, *, json_body: dict[str, Any] | None = None, timeout: float = 30.0) -> tuple[bool, int, Any]:
+        if not self.probe():
+            return False, 0, None
+        try:
+            resp = self._client.request(method, f"{self._base}{path}", headers=self._headers, json=json_body, timeout=timeout)
+        except Exception:
+            return False, 0, None
+        try:
+            payload = resp.json()
+        except Exception:
+            payload = {"detail": resp.text}
+        return True, resp.status_code, payload
+
+
 def _try_daemon_request(
     ws: Workspace,
     method: str,
@@ -97,44 +164,8 @@ def _try_daemon_request(
     Always attaches `CHASSIS_ADMIN_TOKEN` as Bearer auth when present; the daemon accepts
     a valid admin token in every bind/auth mode.
     """
-    import httpx
-
-    settings = ConfigStore(ws).load_settings()
-    base = format_http_url(connect_host_for_bind(settings.daemon_host), settings.daemon_port)
-    secrets = SecretsStore(ws)
-    headers: dict[str, str] = {}
-    if admin_token := secrets.get_admin_token():
-        headers["Authorization"] = f"Bearer {admin_token}"
-
-    try:
-        with httpx.Client(trust_env=False) as client:
-            health = client.get(f"{base}/api/v1/health", headers=headers, timeout=0.75)
-            if health.status_code != 200:
-                return False, 0, None
-            health_data = health.json()
-            if not isinstance(health_data, dict) or "router_connected" not in health_data:
-                return False, 0, None
-            reported_home = health_data.get("chassis_home")
-            if (
-                isinstance(reported_home, str)
-                and reported_home.strip()
-                and Path(reported_home).expanduser().resolve() != ws.root.resolve()
-            ):
-                return False, 0, None
-            resp = client.request(
-                method,
-                f"{base}{path}",
-                headers=headers,
-                json=json_body,
-                timeout=timeout,
-            )
-            try:
-                payload = resp.json()
-            except Exception:
-                payload = {"detail": resp.text}
-            return True, resp.status_code, payload
-    except Exception:
-        return False, 0, None
+    with DaemonProxySession(ws) as session:
+        return session.request(method, path, json_body=json_body, timeout=timeout)
 
 
 def _check_daemon_workspace(ws: Workspace) -> tuple[bool, bool | None, int, Any]:
@@ -146,6 +177,8 @@ def _check_daemon_workspace(ws: Workspace) -> tuple[bool, bool | None, int, Any]
     """
     import chassis.cli.main as _cli_main
 
+    # _try_daemon_request already health-probes (once, via DaemonProxySession)
+    # and rejects foreign chassis_home, so no redundant /api/v1/health call here.
     reached, status_code, status_body = _cli_main._try_daemon_request(
         ws, "GET", "/api/v1/system/status"
     )

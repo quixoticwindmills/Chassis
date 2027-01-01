@@ -33,7 +33,6 @@ from chassis.engines.manifest import (
     EngineManifest,
     FlagMapRule,
     OverrideRuleSpec,
-    parse_version_tuple,
 )
 from chassis.library.artifacts import find_gguf_shards
 
@@ -791,12 +790,12 @@ class DeclarativeEngineAdapter:
             )
         )
 
-        # Runtime prerequisites
+        # Runtime prerequisites (single source: engines.compatibility.check_runtime_prereqs)
+        prereq_warnings = check_runtime_prereqs(self.manifest, hw)
         prereqs = self.manifest.runtime_prereqs
         if prereqs.cuda_min is not None:
-            detected_cuda = parse_version_tuple(hw.cuda_version) if hw.cuda_version else None
-            cuda_ok = detected_cuda is not None and detected_cuda >= prereqs.cuda_min
             req_str = f"{prereqs.cuda_min[0]}.{prereqs.cuda_min[1]}"
+            cuda_ok = not any(w.startswith("Requires CUDA") for w in prereq_warnings)
             check_name = "cuda13_cublas" if prereqs.cuda_min == (13, 0) else "cuda_min_version"
             checks.append(
                 DoctorCheck(
@@ -810,10 +809,8 @@ class DeclarativeEngineAdapter:
                     remediation=None if cuda_ok else f"Upgrade NVIDIA driver / CUDA {req_str}+ runtime.",
                 )
             )
-
-        readiness = hw.runtime_readiness
         for lib in prereqs.required_libs:
-            if lib == "cublas_13" and readiness is not None and readiness.cublas_13_available is False:
+            if lib == "cublas_13" and any("CUDA 13 cuBLAS runtime" in w for w in prereq_warnings):
                 checks.append(
                     DoctorCheck(
                         name="cublas13_runtime_lib",
@@ -822,7 +819,7 @@ class DeclarativeEngineAdapter:
                         remediation="Install the CUDA 13 cuBLAS runtime package.",
                     )
                 )
-            elif lib == "cublas_12" and readiness is not None and readiness.cublas_12_available is False:
+            elif lib == "cublas_12" and any("CUDA 12 cuBLAS runtime" in w for w in prereq_warnings):
                 checks.append(
                     DoctorCheck(
                         name="cublas12_runtime_lib",
@@ -831,24 +828,16 @@ class DeclarativeEngineAdapter:
                         remediation="Install the CUDA 12 cuBLAS runtime package.",
                     )
                 )
-
-        if (
-            prereqs.required_cpu_simd
-            and hw.cpu is not None
-            and hw.cpu.arch in {"x86_64", "amd64"}
-            and hw.cpu.simd_flags
-        ):
-            host_simd = {f.lower() for f in hw.cpu.simd_flags}
-            for simd in prereqs.required_cpu_simd:
-                if simd.lower() not in host_simd:
-                    checks.append(
-                        DoctorCheck(
-                            name=f"cpu_{simd.lower()}",
-                            passed=False,
-                            message=f"{self.component_id} requires an x86_64 CPU with {simd.upper()} support",
-                            remediation=f"Run on a host CPU with {simd.upper()} support.",
-                        )
+        for simd in prereqs.required_cpu_simd:
+            if any(f"with {simd.upper()} support" in w for w in prereq_warnings):
+                checks.append(
+                    DoctorCheck(
+                        name=f"cpu_{simd.lower()}",
+                        passed=False,
+                        message=f"{self.component_id} requires an x86_64 CPU with {simd.upper()} support",
+                        remediation=f"Run on a host CPU with {simd.upper()} support.",
                     )
+                )
 
         # CLI help probe (when required_help_flags is declared)
         diag = self.manifest.diagnostics

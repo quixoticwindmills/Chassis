@@ -25,6 +25,7 @@ from chassis.core.models import (
     SettingsConfig,
     normalize_pci_bus_id,
 )
+from chassis.hardware.cuda_discovery import discover_cuda_lib_dirs, discover_nvcc_paths
 
 MIB = 1024 * 1024
 
@@ -219,14 +220,7 @@ def _check_cublas_major(major: int) -> bool:
         return False
 
     soname = f"libcublas.so.{major}"
-    search_dirs: list[Path] = [Path(f"/usr/local/cuda-{major}/lib64")]
-    for versioned in sorted(Path("/usr/local").glob(f"cuda-{major}*/lib64"), reverse=True):
-        if versioned not in search_dirs:
-            search_dirs.append(versioned)
-    search_dirs.append(Path("/usr/local/cuda/lib64"))
-    for versioned in sorted(Path("/usr/local").glob("cuda-*/lib64"), reverse=True):
-        if versioned not in search_dirs:
-            search_dirs.append(versioned)
+    search_dirs: list[Path] = list(discover_cuda_lib_dirs())
     for lib_dir in (
         Path("/usr/lib/x86_64-linux-gnu"),
         Path("/usr/lib/aarch64-linux-gnu"),
@@ -257,16 +251,7 @@ def _check_cublas_major(major: int) -> bool:
 
 def _detect_nvcc_version() -> str | None:
     """Detect installed CUDA Toolkit (`nvcc`) version if available on PATH or standard CUDA dirs."""
-    nvcc = shutil.which("nvcc")
-    if not nvcc:
-        for candidate in (
-            Path("/usr/local/cuda/bin/nvcc"),
-            Path("/usr/local/cuda-13/bin/nvcc"),
-            Path("/usr/local/cuda-12/bin/nvcc"),
-        ):
-            if candidate.is_file():
-                nvcc = str(candidate)
-                break
+    nvcc = next((str(p) for p in discover_nvcc_paths()), None)
     if not nvcc:
         return None
     try:
@@ -374,7 +359,7 @@ def build_readiness_warnings(
         if cuda_major and cuda_major[0] >= 13 and readiness.cublas_13_available is False:
             warnings.append(
                 f"Driver supports CUDA {cuda_version} but CUDA 13 cuBLAS runtime (libcublas.so.13) was not found; "
-                "Basalt / Basalt-Ampere require CUDA 13 cuBLAS at runtime."
+                "Basalt (Blackwell) requires CUDA 13 cuBLAS at runtime."
             )
 
     if len(gpus) >= 2 and readiness.kernel_p2p_unlocked is False:
@@ -538,7 +523,10 @@ def probe_hardware(
             clock_mem = getattr(nvml, "NVML_CLOCK_MEM", NVML_CLOCK_MEM)
 
             for idx in range(count):
-                handle = nvml.nvmlDeviceGetHandleByIndex(idx)
+                try:
+                    handle = nvml.nvmlDeviceGetHandleByIndex(idx)
+                except Exception:
+                    continue
                 handles.append(handle)
 
                 name = _decode_str(_safe_nvml_call(nvml.nvmlDeviceGetName, handle, default=f"GPU {idx}"))

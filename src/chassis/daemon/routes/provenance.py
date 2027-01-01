@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -16,7 +17,8 @@ router = APIRouter(prefix="/api/v1/provenance", tags=["provenance"])
 async def get_provenance(target_id: str, request: Request) -> dict[str, Any]:
     state = request.app.state.chassis
     try:
-        return resolve_provenance_snapshot(
+        return await asyncio.to_thread(
+            resolve_provenance_snapshot,
             target_id,
             workspace=state.workspace,
             config_store=state.config_store,

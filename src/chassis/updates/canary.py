@@ -6,10 +6,8 @@ import asyncio
 import contextlib
 import shlex
 import shutil
-import socket
 import subprocess
 import sys
-import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,10 +34,11 @@ from chassis.core.workspace import Workspace
 from chassis.engines.base import EngineAdapter
 from chassis.router.client import RouterClient
 from chassis.router.compiler import compile_llama_swap_config
-from chassis.worker.supervisor import (
-    WorkerSpecFile,
-    run_supervised_worker,
-    spawn_ephemeral_worker,
+from chassis.worker.ephemeral import (
+    ephemeral_worker_session,
+    find_free_loopback_port,
+    router_exclusive_pause,
+    wait_for_http_ready,
 )
 
 
@@ -58,24 +57,11 @@ class CanaryReport:
     metrics: dict[str, Any] = field(default_factory=dict)
 
 
-def _free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return int(s.getsockname()[1])
+_free_port = find_free_loopback_port
 
 
 async def _wait_http_ok(url: str, *, headers: dict[str, str] | None = None, timeout_s: float = 15.0) -> bool:
-    deadline = time.monotonic() + timeout_s
-    async with httpx.AsyncClient(headers=headers or {}, timeout=1.5) as client:
-        while time.monotonic() < deadline:
-            try:
-                r = await client.get(url)
-                if r.status_code == 200:
-                    return True
-            except Exception:
-                pass
-            await asyncio.sleep(0.05)
-    return False
+    return await wait_for_http_ready(url, headers=headers, timeout_s=timeout_s, raise_on_timeout=False)
 
 
 async def run_engine_canary(
@@ -98,88 +84,38 @@ async def run_engine_canary(
     """Boot a pause-isolated ephemeral worker on the staged engine binary and run all canary gates."""
     checks: list[CanaryCheck] = []
     metrics: dict[str, Any] = {}
-    port = _free_port()
-    base_url = f"http://127.0.0.1:{port}"
-    stop_event = asyncio.Event()
-    paused_router = False
-    paused_target_config = False
-    internal_lease_id: str | None = None
-
-    if lease_manager is not None:
-        lease = await lease_manager.acquire(
-            mode="router_exclusive",
-            owner="chassis:update",
+    async with (
+        router_exclusive_pause(
+            router_client,
+            lease_manager,
+            recovery,
             target_config_id=config.config_id,
-            ttl_seconds=600,
-            restrict_router_auth=False,
-        )
-        if isinstance(lease, dict) and lease.get("lease_id"):
-            internal_lease_id = str(lease["lease_id"])
-        if router_client is not None:
-            recovery.record_paused_configs([config.config_id])
-            with contextlib.suppress(Exception):
-                await router_client.pause_config(config.config_id)
-                paused_target_config = True
-            with contextlib.suppress(Exception):
-                await router_client.unload_config(config.config_id)
-    elif router_client is not None:
-        recovery.record_paused_configs(["*"])
-        with contextlib.suppress(Exception):
-            await router_client.pause_all()
-            paused_router = True
-        with contextlib.suppress(Exception):
-            await router_client.unload_all()
-
-    if nvml_backend is None:
-        spec = WorkerSpecFile(
+            owner="chassis:update",
+            pause_all=lease_manager is None,
+            ttl_s=600.0,
+        ),
+        ephemeral_worker_session(
+            workspace=workspace,
             config=config,
             artifact=artifact,
-            binary_path=str(candidate_binary),
-            template_path=str(template_path) if template_path else None,
-            lora_paths={str(k): str(v) for k, v in (lora_paths or {}).items()},
+            adapter=adapter,
+            binary_path=candidate_binary,
+            hw=hw,
+            use_subprocess=nvml_backend is None,
+            nvml_backend=nvml_backend,
+            template_path=template_path,
+            lora_paths=lora_paths,
             prefer_systemd=prefer_systemd,
-        )
-
-        async def _run_subproc_canary() -> None:
-            async with spawn_ephemeral_worker(
-                spec,
-                port=port,
-                chassis_home=workspace.root,
-            ) as proc:
-                stop_wait = asyncio.create_task(stop_event.wait())
-                proc_wait = asyncio.create_task(proc.wait())
-                try:
-                    await asyncio.wait(
-                        {stop_wait, proc_wait},
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                finally:
-                    stop_wait.cancel()
-                    proc_wait.cancel()
-
-        worker_task = asyncio.create_task(_run_subproc_canary())
-    else:
-        worker_task = asyncio.create_task(
-            run_supervised_worker(
-                workspace=workspace,
-                config=config,
-                artifact=artifact,
-                adapter=adapter,
-                binary_path=candidate_binary,
-                port=port,
-                hw=hw,
-                template_path=template_path,
-                lora_paths=lora_paths,
-                prefer_systemd=prefer_systemd,
-                nvml_backend=nvml_backend,
-                external_stop_event=stop_event,
-            )
-        )
-
-    try:
+            recovery=recovery,
+            gpu_uuids=[g.gpu_uuid for g in config.placement.gpus],
+            check_endpoint=adapter.check_endpoint,
+            timeout_s=float(getattr(adapter, "startup_timeout_s", 30.0)),
+            raise_on_timeout=False,
+        ) as handle
+    ):
+        base_url = handle.base_url
         # 1. Health check
-        startup_timeout = float(getattr(adapter, "startup_timeout_s", 30.0))
-        healthy = await _wait_http_ok(f"{base_url}{adapter.check_endpoint}", timeout_s=startup_timeout)
+        healthy = handle.ready
         checks.append(
             CanaryCheck(
                 name="health_endpoint",
@@ -303,22 +239,6 @@ async def run_engine_canary(
             )
         except Exception as exc:
             checks.append(CanaryCheck(name="output_sanity_gate", passed=False, detail=str(exc)))
-    finally:
-        stop_event.set()
-        with contextlib.suppress(Exception):
-            await asyncio.wait_for(worker_task, timeout=20.0)
-        if internal_lease_id is not None and lease_manager is not None:
-            with contextlib.suppress(Exception):
-                await lease_manager.release(internal_lease_id, reason="canary_complete")
-        if paused_target_config and router_client is not None:
-            with contextlib.suppress(Exception):
-                await router_client.resume_config(config.config_id)
-            recovery.clear_paused_configs([config.config_id])
-        if paused_router and router_client is not None:
-            with contextlib.suppress(Exception):
-                await router_client.resume_all()
-            recovery.clear_paused_configs(["*"])
-
     all_passed = all(c.passed for c in checks)
     return CanaryReport(
         target=f"{adapter.family}:{adapter.variant}",
@@ -442,7 +362,8 @@ async def run_router_canary(
     canary_yaml.write_text(yaml.safe_dump(compiled.config, sort_keys=False), encoding="utf-8")
 
     # 1. Pre-flight -validate gate
-    val_proc = subprocess.run(
+    val_proc = await asyncio.to_thread(
+        subprocess.run,
         [str(candidate_router_bin), "-config", str(canary_yaml), "-validate"],
         capture_output=True,
         text=True,
@@ -572,7 +493,7 @@ async def run_router_canary(
     finally:
         proc.terminate()
         with contextlib.suppress(Exception):
-            proc.wait(timeout=3)
+            await asyncio.to_thread(proc.wait, timeout=3)
         if proc.poll() is None:
             proc.kill()
         shutil.rmtree(canary_dir, ignore_errors=True)

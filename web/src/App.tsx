@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, onAuthRequired } from "./api/client";
-import { useTelemetryStream } from "./api/useTelemetryStream";
+import { useTelemetryConnection, useRouterStreamState } from "./api/useTelemetryStream";
+import { Modal } from "./components/Modal";
 import { CommandPalette } from "./components/CommandPalette";
 import { Header } from "./components/Header";
 import { QuickConnectModal } from "./components/QuickConnectModal";
@@ -25,9 +26,10 @@ export function App() {
   const [authTokenInput, setAuthTokenInput] = useState("");
   const [authSubmitting, setAuthSubmitting] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
-  const stream = useTelemetryStream(authRevision);
+  useTelemetryConnection(authRevision);
+  const routerStream = useRouterStreamState();
 
-  const data = useChassisData(stream);
+  const data = useChassisData(routerStream);
   const {
     hardware,
     settings,
@@ -153,9 +155,6 @@ export function App() {
     <div className="h-screen overflow-hidden flex flex-col text-sm">
       <Header
         hardware={hardware}
-        liveGpus={stream.gpus}
-        liveHost={stream.host}
-        telemetryHistory={stream.history}
         settings={settings}
         routerStatus={mergedRouterStatus}
         runningCount={runningCount}
@@ -168,7 +167,7 @@ export function App() {
           showToast("Refreshed state");
         }}
         onToggleServing={() => setServingOpen((o) => !o)}
-        onResumeRouter={actions.handleResumeRouter}
+        onResumeRouter={actions.handleResumeAll}
         onNavigate={(tab) => setActiveTab(tab)}
       />
 
@@ -272,7 +271,6 @@ export function App() {
               settings={settings}
               roles={roles}
               routerStatus={mergedRouterStatus}
-              wsDownloads={stream.downloads}
               selectedFamilyId={selectedFamilyId}
               selectedVariantId={selectedVariantId}
               engineFilter={modelsEngineFilter}
@@ -356,9 +354,6 @@ export function App() {
           {activeTab === "rig" && (
             <RigPage
               hardware={hardware}
-              liveGpus={stream.gpus}
-              liveHost={stream.host}
-              telemetryHistory={stream.history}
               settings={settings}
               systemStatus={systemStatus}
               onRescanHardware={actions.handleRescanHardware}
@@ -402,6 +397,7 @@ export function App() {
           configs={configs}
           settings={settings}
           systemStatus={systemStatus}
+          updates={updates}
           onClose={() => setServingOpen(false)}
           onActivatePowerProfile={actions.handleActivatePowerProfile}
           onLoadConfig={(config) => actions.handleToggleLaunch(config, false)}
@@ -476,12 +472,7 @@ export function App() {
       />
 
       {authModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4">
-          <div
-            className="ch-card rounded-xl p-5 w-full max-w-md space-y-3 text-xs shadow-2xl border ch-divider"
-            style={{ backgroundColor: "var(--ch-card)", color: "var(--ch-fg)" }}
-          >
-            <div className="font-semibold text-sm">Authentication Required</div>
+        <Modal title="Authentication Required" maxWidthClass="max-w-md" onClose={() => setAuthModalOpen(false)} contentClassName="ch-card rounded-xl p-5 w-full space-y-3 text-xs shadow-2xl border ch-divider" contentStyle={{ backgroundColor: "var(--ch-card)", color: "var(--ch-fg)" }}>
             <p className="text-[var(--ch-muted)]">
               Enter your <code>CHASSIS_ADMIN_TOKEN</code> (from <code>config/secrets.env</code>) to
               start an authenticated browser session.
@@ -525,8 +516,7 @@ export function App() {
                 {authSubmitting ? "Signing in..." : "Sign In"}
               </button>
             </div>
-          </div>
-        </div>
+        </Modal>
       )}
 
       {toastMsg && (

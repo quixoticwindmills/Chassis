@@ -164,7 +164,7 @@ def test_model_status_list_event_triggers_apply_config_power(tmp_path: Path, mon
     async def fake_apply(_state, config_id):
         calls.append(config_id)
 
-    monkeypatch.setattr("chassis.daemon.routes.router.apply_config_power", fake_apply)
+    monkeypatch.setattr("chassis.daemon.services.apply_config_power", fake_apply)
 
     client = RouterClient(base_url="http://127.0.0.1:1")
     client._on_event = state._on_router_event

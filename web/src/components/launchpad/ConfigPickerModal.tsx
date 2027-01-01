@@ -2,6 +2,7 @@ import { Plus, Search, Star, X } from "lucide-react";
 import type { ApiRole, ModelArtifact, RunConfig } from "../../types/chassis";
 import { fmtCtx, resolveRoleColor } from "../../utils/format";
 import { TagPill } from "../TagPill";
+import { Modal } from "../Modal";
 
 export interface ConfigPickerModalProps {
   picker: { role: ApiRole; mode: "pin" | "bench" };
@@ -31,26 +32,7 @@ export function ConfigPickerModal({
   doToggleTag,
 }: ConfigPickerModalProps) {
   return (
-  <div
-    role="dialog"
-    aria-modal="true"
-    aria-label={
-      picker.mode === "pin"
-        ? `Select Config for ${picker.role.label}`
-        : `Add Config to ${picker.role.label} Swap Bench`
-    }
-    className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
-    onClick={(e) => {
-      if (e.target === e.currentTarget) onClose();
-    }}
-  >
-    <div
-      className="w-full max-w-lg ch-card rounded-xl overflow-hidden shadow-2xl flex flex-col max-h-[80vh]"
-      style={{
-        backgroundColor: "var(--ch-card)",
-        borderTop: `4px solid ${resolveRoleColor(picker.role.color)}`,
-      }}
-    >
+    <Modal maxWidthClass="max-w-lg" onClose={onClose} ariaLabel={picker.mode === "pin" ? `Select Config for ${picker.role.label}` : `Add Config to ${picker.role.label} Swap Bench`} contentClassName="ch-card rounded-xl overflow-hidden shadow-2xl flex flex-col max-h-[80vh]" contentStyle={{ backgroundColor: "var(--ch-card)", borderTop: `4px solid ${resolveRoleColor(picker.role.color)}` }}>
       <div className="px-5 py-3.5 border-b ch-divider flex items-center justify-between gap-3">
         <div className="min-w-0">
           <h3 className="text-sm font-semibold truncate">
@@ -167,7 +149,6 @@ export function ConfigPickerModal({
           })
         )}
       </div>
-    </div>
-  </div>
+    </Modal>
   );
 }

@@ -32,7 +32,7 @@ from chassis.cli.commands.system import (
     security_app,
 )
 from chassis.cli.commands.tags import tag_app
-from chassis.cli.common import _try_daemon_request  # noqa: F401  # re-exported for monkeypatching
+from chassis.cli.common import DaemonProxySession, _try_daemon_request  # noqa: F401  # re-exported for monkeypatching
 from chassis.cli.worker_cmds import register_worker_commands
 from chassis.daemon.app import create_app  # noqa: F401  # re-exported for monkeypatching
 from chassis.hardware.probe import probe_hardware  # noqa: F401  # re-exported for monkeypatching
@@ -43,6 +43,7 @@ __all__ = [
     "main",
     "power_app",
     "_try_daemon_request",
+    "DaemonProxySession",
     "probe_hardware",
     "run_engine_canary",
     "create_app",

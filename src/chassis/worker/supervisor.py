@@ -525,7 +525,7 @@ async def run_supervised_worker(
         if handle is not None:
             if handle.poll() is None:
                 snap = handle.snapshot_pids()
-                handle.terminate_gracefully(grace_s=grace_s, snapshotted_pids=snap)
+                await asyncio.to_thread(handle.terminate_gracefully, grace_s=grace_s, snapshotted_pids=snap)
             if isinstance(handle, WindowsContainmentHandle):
                 handle.close()
         if bridge is not None:

@@ -1,14 +1,11 @@
-export interface EngineJobItem {
-  job_id?: string;
+import type { EngineInstallJob } from "../../types/chassis";
+
+export type EngineJobItem = EngineInstallJob & {
   id?: string;
-  engine_id?: string;
   component?: string;
-  status: string;
-  stage?: string | null;
   progress?: number | null;
   message?: string | null;
-  error?: string | null;
-}
+};
 
 export interface BenchmarkRunItem {
   run_id: string;

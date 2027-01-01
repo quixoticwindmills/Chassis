@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import sys
 from dataclasses import asdict
@@ -582,11 +583,25 @@ def secrets_mint_router_key(
     as_json: Annotated[bool, typer.Option("--json")] = False,
 ) -> None:
     """Mint a router API key (raw value never echoed)."""
+    import chassis.cli.main as _cli_main
     ws = Workspace(chassis_home)
     ws.ensure_layout()
+    reached, sc, payload = _cli_main._try_daemon_request(ws, "POST", "/api/v1/network/router-keys", json_body={})
+    if reached and 200 <= sc < 300 and isinstance(payload, dict):
+        raw = payload.get("key") or ""
+        hashed = payload.get("hash_prefix", "")
+        if save_as_env and raw:
+            SecretsStore(ws).set_secret("CHASSIS_ROUTER_API_KEY", raw)
+        _emit({"minted": True, "saved_as": "CHASSIS_ROUTER_API_KEY" if save_as_env else None, "hash_prefix": hashed, "auth_yaml": str(ws.auth_yaml)}, as_json, "Minted router API key")
+        return
     raw, hashed = SecretsStore(ws).add_router_api_key()
     if save_as_env:
         SecretsStore(ws).set_secret("CHASSIS_ROUTER_API_KEY", raw)
+    store = ConfigStore(ws)
+    s = store.load_settings()
+    if s.router_auth_enabled is False:
+        s.router_auth_enabled = True
+        store.save_settings(s)
     _emit(
         {
             "minted": True,
@@ -676,6 +691,7 @@ def security_configure(
             s.tailscale_enabled = False
         elif b in {"lan", "0.0.0.0", "non-localhost", "non_localhost"}:
             s.daemon_host = "0.0.0.0"
+            s.router_host = "0.0.0.0"
             s.lan_enabled = True
             s.tailscale_enabled = False
         elif b in {"tailscale", "tailscale-serve"}:
@@ -694,7 +710,10 @@ def security_configure(
         s.require_local_auth = require_local_auth
     if require_remote_auth is not None:
         s.require_remote_auth = require_remote_auth
+    import chassis.cli.main as _cli_main
     store.save_settings(s)
+    with contextlib.suppress(Exception):
+        _cli_main._try_daemon_request(ws, "PUT", "/api/v1/settings", json_body=s.model_dump(mode="json"))
     secrets = SecretsStore(ws)
     if rotate_admin_token:
         secrets.rotate_admin_token()

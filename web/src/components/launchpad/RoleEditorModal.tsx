@@ -1,5 +1,6 @@
 import { Check } from "lucide-react";
 import type { ApiRole, RunConfig } from "../../types/chassis";
+import { Modal } from "../Modal";
 import { ROLE_COLOR_TOKENS, roleColorToHex } from "../../utils/format";
 
 export interface RoleEditorModalProps {
@@ -20,15 +21,9 @@ export function RoleEditorModal({
   onSubmit,
 }: RoleEditorModalProps) {
   return (
-  <div
-    className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
-    onClick={(e) => {
-      if (e.target === e.currentTarget) onClose();
-    }}
-  >
+    <Modal maxWidthClass="max-w-md" onClose={onClose} contentClassName="ch-card rounded-xl p-5 space-y-3 text-xs" contentStyle={{ backgroundColor: "var(--ch-card)" }}>
     <form
-      className="w-full max-w-md ch-card rounded-xl p-5 space-y-3 text-xs"
-      style={{ backgroundColor: "var(--ch-card)" }}
+      className="space-y-3 text-xs"
       onSubmit={(e) => {
         e.preventDefault();
         void onSubmit();
@@ -132,6 +127,6 @@ export function RoleEditorModal({
         </button>
       </div>
     </form>
-  </div>
+    </Modal>
   );
 }

@@ -12,6 +12,7 @@ import type {
 } from "../types/chassis";
 import { EngineCatalogView } from "../components/engines/EngineCatalogView";
 import { EngineDetailView } from "../components/engines/EngineDetailView";
+import { Modal } from "../components/Modal";
 
 interface EnginesPageProps {
   updates: UpdatesPayload | null;
@@ -263,17 +264,7 @@ export function EnginesPage({
 
   const renderForkModal = () =>
     forkTargetId ? (
-      <div
-        className="fixed inset-0 z-50 flex items-center justify-center p-4"
-        style={{ backgroundColor: "rgba(0,0,0,0.52)" }}
-        onClick={(e) => {
-          if (e.target === e.currentTarget) setForkTargetId(null);
-        }}
-      >
-        <div
-          className="w-full max-w-md rounded-xl border ch-divider p-5 space-y-4 text-xs"
-          style={{ backgroundColor: "var(--ch-bg)" }}
-        >
+      <Modal maxWidthClass="max-w-md" onClose={() => setForkTargetId(null)} contentClassName="rounded-xl border ch-divider p-5 space-y-4 text-xs" contentStyle={{ backgroundColor: "var(--ch-bg)" }}>
           <div className="flex items-center justify-between">
             <h2 className="text-base font-semibold flex items-center gap-2">
               <GitFork className="w-4 h-4 text-[var(--ch-accent)]" />
@@ -348,8 +339,7 @@ export function EnginesPage({
               {forking ? "Forking..." : "Create Fork"}
             </button>
           </div>
-        </div>
-      </div>
+      </Modal>
     ) : null;
 
 

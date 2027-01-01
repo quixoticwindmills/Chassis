@@ -9,8 +9,9 @@ import {
   Zap,
 } from "lucide-react";
 import { api } from "../api/client";
+import { useDownloadStream, useRouterStreamState } from "../api/useTelemetryStream";
+import { isActiveStatus } from "../utils/format";
 import type {
-  DownloadJob,
   RolesConfig,
   RouterStatus,
   SettingsConfig,
@@ -44,6 +45,7 @@ interface ServingDrawerProps {
   onInspectConfig: (configId: string) => void;
   onOpenConnect: () => void;
   onActivatePowerProfile?: (profileId: string) => Promise<void>;
+  updates?: UpdatesPayload | null;
 }
 
 export function ServingDrawer({
@@ -61,6 +63,7 @@ export function ServingDrawer({
   onInspectConfig,
   onOpenConnect,
   onActivatePowerProfile,
+  updates: updatesProp,
 }: ServingDrawerProps) {
   const [confirmUnload, setConfirmUnload] = useState(false);
   const [unloadingAll, setUnloadingAll] = useState(false);
@@ -74,10 +77,12 @@ export function ServingDrawer({
   const [switchingPower, setSwitchingPower] = useState<string | null>(null);
   const [controlMsg, setControlMsg] = useState<string | null>(null);
 
-  const [downloads, setDownloads] = useState<DownloadJob[]>([]);
+  const { downloads: wsDownloads } = useDownloadStream();
+  const { authBlocked } = useRouterStreamState();
+  const downloads = Object.values(wsDownloads);
   const [engineJobs, setEngineJobs] = useState<EngineJobItem[]>([]);
   const [benchRuns, setBenchRuns] = useState<BenchmarkRunItem[]>([]);
-  const [updates, setUpdates] = useState<UpdatesPayload | null>(null);
+  const updates = updatesProp ?? null;
   const [loadingJobs, setLoadingJobs] = useState(false);
 
   useEffect(() => {
@@ -90,28 +95,35 @@ export function ServingDrawer({
     setLoadingJobs(true);
     try {
       const results = await Promise.allSettled([
-        api.listDownloads(),
         api.listEngineJobs(),
         api.getBenchmarkRuns(8),
-        api.getUpdates(),
       ]);
-      if (results[0].status === "fulfilled") setDownloads(results[0].value.downloads ?? []);
-      if (results[1].status === "fulfilled") setEngineJobs(results[1].value.jobs ?? []);
-      if (results[2].status === "fulfilled") {
-        setBenchRuns(Array.isArray(results[2].value) ? results[2].value : []);
+      if (results[0].status === "fulfilled") setEngineJobs(results[0].value.jobs ?? []);
+      if (results[1].status === "fulfilled") {
+        setBenchRuns(Array.isArray(results[1].value) ? results[1].value : []);
       }
-      if (results[3].status === "fulfilled") setUpdates(results[3].value);
     } finally {
       setLoadingJobs(false);
     }
   }, []);
 
+  const hasActiveJobs =
+    downloads.some((d) => isActiveStatus(d.status)) ||
+    engineJobs.some((j) => isActiveStatus(j.status)) ||
+    benchRuns.some((r) => isActiveStatus(r.status));
+
+  // Single initial fetch on open (skipped while auth-blocked).
   useEffect(() => {
-    if (!open) return;
-    refreshData();
-    const interval = window.setInterval(refreshData, 6000);
+    if (!open || authBlocked) return;
+    void refreshData();
+  }, [open, authBlocked, refreshData]);
+
+  // Poll only while the jobs section is expanded or jobs are active.
+  useEffect(() => {
+    if (!open || authBlocked || !(jobsOpen || hasActiveJobs)) return;
+    const interval = window.setInterval(() => void refreshData(), 6000);
     return () => window.clearInterval(interval);
-  }, [open, refreshData]);
+  }, [open, authBlocked, jobsOpen, hasActiveJobs, refreshData]);
 
   if (!open) return null;
 

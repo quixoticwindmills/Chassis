@@ -1,11 +1,10 @@
 import { useId, useMemo, useState } from "react";
 import { Globe, PanelRight, Play, RefreshCw, Search } from "lucide-react";
-import type { TelemetrySnapshot } from "../api/useTelemetryStream";
+import { useTelemetryMetrics } from "../api/useTelemetryStream";
 import type {
   CoreTab,
   HardwareProfile,
   LiveGpuTelemetry,
-  LiveHostTelemetry,
   RouterStatus,
   SettingsConfig,
 } from "../types/chassis";
@@ -13,9 +12,6 @@ import { fmtGiB, tempColor, tempLabel } from "../utils/format";
 
 interface HeaderProps {
   hardware: HardwareProfile | null;
-  liveGpus: Record<string, LiveGpuTelemetry>;
-  liveHost: LiveHostTelemetry | null;
-  telemetryHistory: TelemetrySnapshot[];
   settings: SettingsConfig;
   routerStatus: RouterStatus | null;
   runningCount: number;
@@ -46,9 +42,6 @@ function readInitialGraphMetric(): GraphMetric {
 
 export function Header({
   hardware,
-  liveGpus,
-  liveHost,
-  telemetryHistory,
   settings,
   routerStatus,
   runningCount,
@@ -61,6 +54,7 @@ export function Header({
   onResumeRouter,
   onNavigate,
 }: HeaderProps) {
+  const { host: liveHost, gpus: liveGpus, history: telemetryHistory } = useTelemetryMetrics();
   const [graphMetric, setGraphMetric] = useState<GraphMetric>(readInitialGraphMetric);
   const [hoveredItem, setHoveredItem] = useState<string | null>(null);
   const gradientId = useId();

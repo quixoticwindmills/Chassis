@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { ChevronRight, Eye, ExternalLink, Plus, RefreshCw, X } from "lucide-react";
 import { api } from "../api/client";
+import { useDownloadStream } from "../api/useTelemetryStream";
 import type {
   ChatTemplateRecord,
   CompanionKind,
@@ -32,7 +33,6 @@ interface ModelsPageProps {
   settings: SettingsConfig;
   roles: RolesConfig | null;
   routerStatus: RouterStatus | null;
-  wsDownloads?: Record<string, DownloadJob>;
   selectedFamilyId: string | null;
   selectedVariantId: string | null;
   engineFilter: string;
@@ -60,7 +60,6 @@ export function ModelsPage({
   hardware: _hardware,
   roles,
   routerStatus,
-  wsDownloads,
   selectedFamilyId,
   selectedVariantId,
   engineFilter,
@@ -91,6 +90,7 @@ export function ModelsPage({
   const [newFamilyName, setNewFamilyName] = useState("");
   const [scanning, setScanning] = useState(false);
   const [busyHf, setBusyHf] = useState(false);
+  const { downloads: wsDownloads, dismissDownload } = useDownloadStream();
   const [downloadJobs, setDownloadJobs] = useState<Record<string, DownloadJob>>({});
   const completedJobIdsRef = useRef<Set<string>>(new Set());
   const [companionModalFamily, setCompanionModalFamily] = useState<ModelFamily | null>(null);
@@ -435,6 +435,7 @@ export function ModelsPage({
           next[jobId] = { ...prev[jobId], status: "cancelled" };
         } else {
           delete next[jobId];
+          dismissDownload(jobId);
         }
         return next;
       });

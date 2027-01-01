@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from chassis.core.models import HardwareProfile
+from chassis.hardware.cuda_discovery import discover_cuda_lib_dirs, discover_nvcc_paths
 from chassis.updates.fetcher import sanitize_pkg_segment
 
 __all__ = [
@@ -198,19 +199,12 @@ def _derive_cuda_architectures(hw: HardwareProfile | None, override: str | None 
 
 def _discover_cuda_toolchain(env: dict[str, str]) -> tuple[str | None, Path | None]:
     """Locate nvcc (PATH, standard dirs, or ~/cuda*/bin/nvcc) and its sibling lib64 directory."""
-    nvcc_candidate = env.get("NVCC") or shutil.which("nvcc")
-    if not nvcc_candidate:
-        for probe in [
-            Path("/usr/local/cuda/bin/nvcc"),
-            Path("/opt/cuda/bin/nvcc"),
-            *sorted(Path.home().glob("cuda*/bin/nvcc"), reverse=True),
-        ]:
-            if probe.is_file() and os.access(probe, os.X_OK):
-                nvcc_candidate = str(probe)
-                break
+    nvcc_candidate = env.get("NVCC") or next((str(p) for p in discover_nvcc_paths(env) if os.access(p, os.X_OK)), None)
     if not nvcc_candidate:
         return None, None
     cuda_lib64 = Path(nvcc_candidate).resolve().parent.parent / "lib64"
+    if not cuda_lib64.is_dir():
+        cuda_lib64 = next(iter(discover_cuda_lib_dirs(env)), cuda_lib64)
     return nvcc_candidate, (cuda_lib64 if cuda_lib64.is_dir() else None)
 
 

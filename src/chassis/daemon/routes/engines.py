@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 from chassis.core.models import utc_now_iso
 from chassis.core.paths import safe_resolve_under, validate_safe_segment
 from chassis.daemon.security import require_admin
+from chassis.daemon.services import EngineInstallJobRegistry, _repo_meta, run_component_doctor
 from chassis.engines.declarative import (
     check_runtime_prereqs,
     evaluate_compatibility,
@@ -37,24 +38,6 @@ router = APIRouter(
 )
 
 _VARIANT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$")
-
-
-def _reject_plugin_token(request: Request, action: str) -> None:
-    if request.scope.get("chassis_auth_scopes") is not None:
-        raise HTTPException(
-            status_code=403,
-            detail=f"Plugin tokens are not permitted to {action}; local admin access required.",
-        )
-
-
-def _repo_meta(repo: str | None) -> dict[str, str]:
-    if not repo:
-        return {}
-    return {
-        "repo": repo,
-        "github_url": f"https://github.com/{repo}",
-        "releases_url": f"https://github.com/{repo}/releases",
-    }
 
 
 def serialize_engine_summary(state: Any, engine_id: str) -> dict[str, Any]:
@@ -100,33 +83,6 @@ def serialize_engine_summary(state: Any, engine_id: str) -> dict[str, Any]:
     }
 
 
-async def run_component_doctor(state: Any, component: str) -> dict[str, Any]:
-    """Shared doctor service used by both `/api/v1/engines/{id}/doctor` and `/api/v1/updates/{id}/doctor`."""
-    lock = state.config_store.load_upstream_lock()
-    try:
-        adapter = state.registry.get(component)
-        binary_path = state.workspace.resolve_component_binary(lock, component)
-    except Exception as exc:
-        return {
-            "component": component,
-            "ok": False,
-            "healthy": False,
-            "summary": f"Binary not installed: {exc}",
-            "checks": [],
-            "remediation": f"Install or pin {component} via chassis engine install or chassis update assess.",
-        }
-    res = await adapter.doctor(binary_path, state.hardware)
-    remediations = [c.remediation for c in res.checks if not c.passed and c.remediation]
-    return {
-        "component": component,
-        "ok": res.healthy,
-        "healthy": res.healthy,
-        "summary": res.summary,
-        "checks": [c.model_dump(mode="json") for c in res.checks],
-        "remediation": "; ".join(remediations) if remediations else None,
-    }
-
-
 class CompatibilityRequest(BaseModel):
     artifact_id: str
     engine_ids: list[str] | None = None
@@ -154,20 +110,12 @@ class CustomEngineManifestRequest(BaseModel):
     manifest: dict[str, Any] | None = None
 
 
-def _get_install_jobs(state: Any) -> dict[str, dict[str, Any]]:
-    jobs = getattr(state, "_engine_install_jobs", None)
-    if jobs is None:
-        jobs = {}
-        state._engine_install_jobs = jobs
-    return jobs
-
-
-def _get_install_tasks(state: Any) -> dict[str, asyncio.Task[None]]:
-    tasks = getattr(state, "_engine_install_tasks", None)
-    if tasks is None:
-        tasks = {}
-        state._engine_install_tasks = tasks
-    return tasks
+def _install_registry(state: Any) -> EngineInstallJobRegistry:
+    registry = getattr(state, "engine_install_jobs", None)
+    if registry is None:
+        registry = EngineInstallJobRegistry()
+        state.engine_install_jobs = registry
+    return registry
 
 
 def _resolve_custom_manifest_path(state: Any, engine_id: str) -> tuple[str, str, Any]:
@@ -239,7 +187,6 @@ async def check_engine_compatibility(body: CompatibilityRequest, request: Reques
 
 @router.post("/validate")
 async def validate_engine_manifest(body: ManifestValidateRequest, request: Request) -> dict[str, Any]:
-    _reject_plugin_token(request, "validate engine manifests")
     state = request.app.state.chassis
     try:
         parsed = yaml.safe_load(body.yaml_content)
@@ -277,7 +224,6 @@ async def validate_engine_manifest(body: ManifestValidateRequest, request: Reque
 
 @router.post("/reload")
 async def reload_engines(request: Request) -> dict[str, Any]:
-    _reject_plugin_token(request, "reload engine manifests")
     state = request.app.state.chassis
     try:
         state.registry.reload()
@@ -295,16 +241,13 @@ async def reload_engines(request: Request) -> dict[str, Any]:
 @router.get("/jobs")
 async def list_engine_install_jobs(request: Request) -> dict[str, Any]:
     state = request.app.state.chassis
-    jobs = _get_install_jobs(state)
-    items = sorted(jobs.values(), key=lambda j: j["created_at"], reverse=True)
-    return {"jobs": items}
+    return {"jobs": _install_registry(state).list_jobs()}
 
 
 @router.get("/jobs/{job_id}")
 async def get_engine_install_job(job_id: str, request: Request) -> dict[str, Any]:
     state = request.app.state.chassis
-    jobs = _get_install_jobs(state)
-    job = jobs.get(job_id)
+    job = _install_registry(state).get(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail=f"Install job {job_id!r} not found")
     return job
@@ -316,7 +259,6 @@ async def upsert_custom_engine(
     body: CustomEngineManifestRequest,
     request: Request,
 ) -> dict[str, Any]:
-    _reject_plugin_token(request, "create or update custom engine manifests")
     state = request.app.state.chassis
     _, _, target_file = _resolve_custom_manifest_path(state, engine_id)
 
@@ -387,7 +329,6 @@ async def upsert_custom_engine(
 
 @router.delete("/custom/{engine_id:path}")
 async def delete_custom_engine(engine_id: str, request: Request) -> dict[str, Any]:
-    _reject_plugin_token(request, "delete custom engine manifests")
     state = request.app.state.chassis
     _, _, target_file = _resolve_custom_manifest_path(state, engine_id)
     if not target_file.is_file():
@@ -411,17 +352,15 @@ async def delete_custom_engine(engine_id: str, request: Request) -> dict[str, An
 
 @router.post("/{engine_id:path}/doctor")
 async def engine_doctor(engine_id: str, request: Request) -> dict[str, Any]:
-    _reject_plugin_token(request, "run engine doctor")
     state = request.app.state.chassis
     return await run_component_doctor(state, engine_id)
 
 
 @router.post("/{engine_id:path}/install", status_code=202)
 async def install_engine(engine_id: str, body: EngineInstallRequest, request: Request) -> dict[str, Any]:
-    _reject_plugin_token(request, "install or provision engines")
     state = request.app.state.chassis
-    jobs = _get_install_jobs(state)
-    tasks = _get_install_tasks(state)
+    registry = _install_registry(state)
+    jobs = registry.jobs
 
     job_id = uuid.uuid4().hex[:12]
     now = utc_now_iso()
@@ -489,10 +428,10 @@ async def install_engine(engine_id: str, body: EngineInstallRequest, request: Re
             job["stage"] = f"failed: {exc}"
         finally:
             job["updated_at"] = utc_now_iso()
-            tasks.pop(job_id, None)
+            registry.pop_task(job_id)
 
     task = asyncio.create_task(_run_install_job(), name=f"chassis-engine-install-{job_id}")
-    tasks[job_id] = task
+    registry.register_task(job_id, task)
     state.background_tasks.add(task)
     task.add_done_callback(state.background_tasks.discard)
     return {
@@ -505,7 +444,6 @@ async def install_engine(engine_id: str, body: EngineInstallRequest, request: Re
 
 @router.post("/{engine_id:path}/fork", status_code=201)
 async def fork_engine(engine_id: str, body: EngineForkRequest, request: Request) -> dict[str, Any]:
-    _reject_plugin_token(request, "fork engine manifests")
     state = request.app.state.chassis
     if not _VARIANT_RE.match(body.new_variant):
         raise HTTPException(status_code=400, detail=f"Invalid variant name: {body.new_variant!r}")

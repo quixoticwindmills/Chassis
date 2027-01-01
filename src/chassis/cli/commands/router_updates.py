@@ -248,15 +248,15 @@ def router_stop(chassis_home: Annotated[Path | None, typer.Option("--chassis-hom
     stopped = RouterLifecycleManager(ws, ConfigStore(ws).load_settings()).stop()
     _emit({"stopped": stopped, "running": False}, as_json, "Router stopped" if stopped else "Router not running")
 
-@router_app.command("start")
-def router_start(chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, allow_system_llama_swap: Annotated[bool, typer.Option("--allow-system-llama-swap")] = False, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+
+def _prepare_router_launch(ws, store, settings, *, allow_system_llama_swap=False):
+    """Resolve llama-swap binary (with system fallback) and compile YAML if missing.
+
+    Returns `(binary, warnings)`; `binary` is None when unprovisioned.
+    """
     import shutil as _sh
 
     import chassis.cli.main as _cli_main
-    ws = Workspace(chassis_home)
-    ws.ensure_layout()
-    store = ConfigStore(ws)
-    settings = store.load_settings()
     warnings: list[str] = []
     binary = None
     with contextlib.suppress(Exception):
@@ -266,13 +266,7 @@ def router_start(chassis_home: Annotated[Path | None, typer.Option("--chassis-ho
         if w:
             binary = Path(w)
             warnings.append(f"Using external system llama-swap on PATH: {binary} (--allow-system-llama-swap)")
-    if binary is None or not binary.is_file():
-        payload: dict[str, Any] = {"running": False, "error": "llama-swap not provisioned in upstream.lock.json; run 'chassis engine install llama-swap' (or pass --allow-system-llama-swap)"}
-        if warnings:
-            payload["warnings"] = warnings
-        _emit(payload, as_json, payload["error"])
-        raise typer.Exit(code=1)
-    if not ws.llama_swap_yaml.exists():
+    if binary is not None and binary.is_file() and not ws.llama_swap_yaml.exists():
         try:
             from chassis.core.config_store import atomic_write_text
             from chassis.router.compiler import compile_llama_swap_config
@@ -281,19 +275,50 @@ def router_start(chassis_home: Annotated[Path | None, typer.Option("--chassis-ho
             atomic_write_text(ws.llama_swap_yaml, compiled.yaml_text)
         except Exception:
             pass
+    return binary, warnings
+
+def _launch_router(ws, settings, *, allow_system_llama_swap, as_json, success_msg, stop_first=False):
+    store = ConfigStore(ws)
+    if stop_first:
+        RouterLifecycleManager(ws, settings).stop()
+    binary, warnings = _prepare_router_launch(ws, store, settings, allow_system_llama_swap=allow_system_llama_swap)
+    if binary is None or not binary.is_file():
+        payload: dict[str, Any] = {"running": False, "error": "llama-swap not provisioned in upstream.lock.json; run 'chassis engine install llama-swap' (or pass --allow-system-llama-swap)"}
+        if warnings:
+            payload["warnings"] = warnings
+        _emit(payload, as_json, payload["error"])
+        raise typer.Exit(code=1)
     info = RouterLifecycleManager(ws, settings).ensure_running(binary)
     payload = {"running": info.running, "pid": info.pid, "mode": info.mode, "listen_addr": info.listen_addr, "config_path": info.config_path, "binary_path": info.binary_path}
     if warnings:
         payload["warnings"] = warnings
-    _emit(payload, as_json, "Router started")
+    _emit(payload, as_json, success_msg)
     if not info.running:
         raise typer.Exit(code=1)
 
+@router_app.command("start")
+def router_start(chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, allow_system_llama_swap: Annotated[bool, typer.Option("--allow-system-llama-swap")] = False, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    ws = Workspace(chassis_home)
+    ws.ensure_layout()
+    _launch_router(ws, ConfigStore(ws).load_settings(), allow_system_llama_swap=allow_system_llama_swap, as_json=as_json, success_msg="Router started")
+
 @router_app.command("apply")
 def router_apply(allow_system_llama_swap: Annotated[bool, typer.Option("--allow-system-llama-swap")] = False, chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
+    import chassis.cli.main as _cli_main
     ws = Workspace(chassis_home)
     ws.ensure_layout()
     store = ConfigStore(ws)
+    reached, sc, payload = _cli_main._try_daemon_request(ws, "POST", "/api/v1/router/apply", json_body={"force": False})
+    if reached:
+        if 200 <= sc < 300 and isinstance(payload, dict):
+            validated = bool(payload.get("validated"))
+            _emit({"applied": validated, "validated": validated, "error": payload.get("reason"), "warnings": payload.get("warnings", []), "llama_swap_yaml": str(ws.llama_swap_yaml), "pending_staged": payload.get("pending_staged", False)}, as_json, "Router config applied" if validated else f"Router config apply failed: {payload.get('reason')}")
+            if not validated:
+                raise typer.Exit(code=1)
+            return
+        detail = payload.get("detail", payload) if isinstance(payload, dict) else payload
+        _emit({"applied": False, "validated": False, "error": f"Daemon error ({sc}): {detail}", "warnings": [], "llama_swap_yaml": str(ws.llama_swap_yaml)}, as_json, f"Daemon error ({sc}): {detail}")
+        raise typer.Exit(code=1)
     validated = False
     err = None
     warnings: list[str] = []
@@ -307,43 +332,6 @@ def router_apply(allow_system_llama_swap: Annotated[bool, typer.Option("--allow-
 
 @router_app.command("restart")
 def router_restart(allow_system_llama_swap: Annotated[bool, typer.Option("--allow-system-llama-swap")] = False, chassis_home: Annotated[Path | None, typer.Option("--chassis-home")] = None, as_json: Annotated[bool, typer.Option("--json")] = False) -> None:
-    import shutil as _sh
-
-    import chassis.cli.main as _cli_main
     ws = Workspace(chassis_home)
     ws.ensure_layout()
-    store = ConfigStore(ws)
-    settings = store.load_settings()
-    RouterLifecycleManager(ws, settings).stop()
-    warnings: list[str] = []
-    binary = None
-    with contextlib.suppress(Exception):
-        binary = ws.resolve_component_binary(store.load_upstream_lock(), "llama-swap")
-    if (binary is None or not binary.is_file()) and allow_system_llama_swap:
-        w = _sh.which("llama-swap")
-        if w:
-            binary = Path(w)
-            warnings.append(f"Using external system llama-swap on PATH: {binary} (--allow-system-llama-swap)")
-    if binary is None or not binary.is_file():
-        payload: dict[str, Any] = {"running": False, "error": "llama-swap not provisioned in upstream.lock.json; run 'chassis engine install llama-swap' (or pass --allow-system-llama-swap)"}
-        if warnings:
-            payload["warnings"] = warnings
-        _emit(payload, as_json, payload["error"])
-        raise typer.Exit(code=1)
-    if not ws.llama_swap_yaml.exists():
-        try:
-            from chassis.core.config_store import atomic_write_text
-            from chassis.router.compiler import compile_llama_swap_config
-            hw = store.load_hardware() or _cli_main.probe_hardware(settings)
-            compiled = compile_llama_swap_config(workspace=ws, hw=hw, configs=store.list_configs(), roles=store.load_roles(), settings=settings)
-            atomic_write_text(ws.llama_swap_yaml, compiled.yaml_text)
-        except Exception:
-            pass
-    info = RouterLifecycleManager(ws, settings).ensure_running(binary)
-    payload = {"running": info.running, "pid": info.pid, "mode": info.mode, "listen_addr": info.listen_addr, "config_path": info.config_path, "binary_path": info.binary_path}
-    if warnings:
-        payload["warnings"] = warnings
-    _emit(payload, as_json, "Router restarted")
-    if not info.running:
-        raise typer.Exit(code=1)
-
+    _launch_router(ws, ConfigStore(ws).load_settings(), allow_system_llama_swap=allow_system_llama_swap, as_json=as_json, success_msg="Router restarted", stop_first=True)

@@ -11,7 +11,6 @@ import os
 import shutil
 import signal
 import subprocess
-import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,7 +18,12 @@ from typing import Any
 
 from chassis.core.config_store import atomic_write_json, read_json
 from chassis.core.models import SettingsConfig, utc_now_iso
-from chassis.core.proc import capture_process_identity, is_pid_alive, read_process_cmdline
+from chassis.core.proc import (
+    capture_process_identity,
+    is_pid_alive,
+    read_process_cmdline,
+    terminate_process,
+)
 from chassis.core.workspace import Workspace
 
 _ROUTER_LOG_MAX_BYTES = 25 * 1024 * 1024  # 25 MiB
@@ -286,22 +290,16 @@ class RouterLifecycleManager:
             return False
 
         pid = info.pid
-        if os.name == "posix":
-            with contextlib.suppress(ProcessLookupError, PermissionError):
-                os.kill(pid, signal.SIGTERM)
-        else:
-            with contextlib.suppress(Exception):
-                import psutil
-
-                psutil.Process(pid).terminate()
-
-        deadline = time.monotonic() + max(0.2, grace_s)
-        while time.monotonic() < deadline:
-            if not _is_pid_alive(pid):
-                break
-            time.sleep(0.05)
-
-        if _is_pid_alive(pid):
+        record = self._read_pid_record() or {}
+        expected_st = float(record["start_time"]) if isinstance(record.get("start_time"), (int, float)) else None
+        if not _is_pid_alive(pid, expected_start_time=expected_st):
+            self.pid_file.unlink(missing_ok=True)
+            return False
+        # Start-time-verified terminate (SIGTERM -> SIGKILL escalation inside).
+        terminate_process(pid, expected_start_time=expected_st, grace_s=grace_s)
+        if _is_pid_alive(pid, expected_start_time=expected_st):
+            # Identity still matches after grace: final SIGKILL via terminate with 0 grace
+            # (terminate_process would re-terminate; do raw kill guarded by identity).
             if os.name == "posix":
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.kill(pid, signal.SIGKILL)

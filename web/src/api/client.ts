@@ -352,52 +352,24 @@ export const api = {
     }),
   getEngineJob: (jobId: string) =>
     req<EngineInstallJob>(`/api/v1/engines/jobs/${encodeURIComponent(jobId)}`),
-  listEngineJobs: async (): Promise<{
-    jobs: {
-      job_id?: string;
-      id?: string;
-      engine_id?: string;
-      component?: string;
-      status: string;
-      progress?: number | null;
-      message?: string | null;
-      error?: string | null;
-      created_at?: string;
-      updated_at?: string;
-      finished_at?: string | null;
-    }[];
-  }> => {
+  listEngineJobs: async (): Promise<{ jobs: EngineInstallJob[] }> => {
     const data = await req<
-      | {
-          job_id?: string;
-          id?: string;
-          engine_id?: string;
-          component?: string;
-          status: string;
-          progress?: number | null;
-          message?: string | null;
-          error?: string | null;
-          created_at?: string;
-          updated_at?: string;
-          finished_at?: string | null;
-        }[]
-      | {
-          jobs?: {
-            job_id?: string;
-            id?: string;
-            engine_id?: string;
-            component?: string;
-            status: string;
-            progress?: number | null;
-            message?: string | null;
-            error?: string | null;
-            created_at?: string;
-            updated_at?: string;
-            finished_at?: string | null;
-          }[];
-        }
+      | Record<string, unknown>[]
+      | { jobs?: Record<string, unknown>[] }
     >("/api/v1/engines/jobs");
-    return Array.isArray(data) ? { jobs: data } : { jobs: data.jobs ?? [] };
+    const raw = Array.isArray(data) ? data : (data.jobs ?? []);
+    const jobs: EngineInstallJob[] = raw.map((j) => ({
+      job_id: String(j.job_id ?? j.id ?? ""),
+      engine_id: String(j.engine_id ?? j.component ?? ""),
+      status: String(j.status ?? ""),
+      stage: typeof j.stage === "string" ? j.stage : null,
+      logs: Array.isArray(j.logs) ? (j.logs as string[]) : undefined,
+      result: (j.result as Record<string, unknown> | null) ?? null,
+      error: typeof j.error === "string" ? j.error : null,
+      created_at: typeof j.created_at === "string" ? j.created_at : undefined,
+      updated_at: typeof j.updated_at === "string" ? j.updated_at : undefined,
+    }));
+    return { jobs };
   },
   checkEngineCompatibility: (payload: {
     artifact_id: string;

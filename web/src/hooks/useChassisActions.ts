@@ -71,7 +71,6 @@ export function useChassisActions({
     setHardware,
     settings,
     setSettings,
-    configs,
     setConfigs,
     roles,
     setRoles,
@@ -126,7 +125,6 @@ export function useChassisActions({
           );
         }
       }
-      await api.applyRouterConfig(false).catch(() => {});
       const rs = await api.getRouterStatus().catch(() => null);
       if (rs) setRouterStatus(rs);
     },
@@ -420,7 +418,6 @@ export function useChassisActions({
         prev ? { ...prev, roles: prev.roles.map((r) => (r.id === saved.id ? saved : r)) } : prev,
       );
       applyAutoRoleTagLocally(saved.id, saved.config_id);
-      await api.applyRouterConfig(false).catch(() => {});
       await refreshRouterStatus();
       showToast(`Pinned ${configId} as ${roleId}`);
     },
@@ -435,7 +432,6 @@ export function useChassisActions({
       setRoles((prev) =>
         prev ? { ...prev, roles: prev.roles.map((r) => (r.id === saved.id ? saved : r)) } : prev,
       );
-      await api.applyRouterConfig(false).catch(() => {});
       await refreshRouterStatus();
       showToast(`Unpinned ${roleId}`);
     },
@@ -450,8 +446,7 @@ export function useChassisActions({
           prev ? { ...prev, roles: [...prev.roles, saved] } : { schema_version: 2, roles: [saved] },
         );
         applyAutoRoleTagLocally(saved.id, saved.config_id);
-        await api.applyRouterConfig(false).catch(() => {});
-        showToast(`Created API Role ${saved.id}`);
+          showToast(`Created API Role ${saved.id}`);
       } catch (err) {
         showToast(`Create role failed: ${err instanceof Error ? err.message : String(err)}`);
         throw err;
@@ -468,8 +463,7 @@ export function useChassisActions({
           prev ? { ...prev, roles: prev.roles.map((r) => (r.id === saved.id ? saved : r)) } : prev,
         );
         applyAutoRoleTagLocally(saved.id, saved.config_id);
-        await api.applyRouterConfig(false).catch(() => {});
-        showToast(`Updated API Role ${saved.id}`);
+          showToast(`Updated API Role ${saved.id}`);
       } catch (err) {
         showToast(`Update role failed: ${err instanceof Error ? err.message : String(err)}`);
         throw err;
@@ -485,8 +479,7 @@ export function useChassisActions({
         setRoles((prev) =>
           prev ? { ...prev, roles: prev.roles.filter((r) => r.id !== roleId) } : prev,
         );
-        await api.applyRouterConfig(false).catch(() => {});
-        showToast(`Deleted API Role ${roleId}`);
+          showToast(`Deleted API Role ${roleId}`);
       } catch (err) {
         showToast(`Delete role failed: ${err instanceof Error ? err.message : String(err)}`);
         throw err;
@@ -647,7 +640,12 @@ export function useChassisActions({
     if (submitted > 0) {
       showToast(`Queued ${submitted} download job(s). Track progress on Models page.`);
     }
-  }, [engines, settings, showToast]);
+    if (queued.length > 0) {
+      const cleared = { ...settings, pending_downloads: [] };
+      setSettings(cleared);
+      await api.saveSettings(cleared).catch(() => {});
+    }
+  }, [engines, settings, setSettings, showToast]);
 
   const handleApplyRouterConfig = useCallback(
     async (force: boolean) => {
@@ -682,15 +680,7 @@ export function useChassisActions({
     await refreshRouterStatus();
   }, [refreshRouterStatus, showToast]);
 
-  const handleResumeRouter = useCallback(async () => {
-    try {
-      await api.resumeRouter();
-      showToast("Router resumed");
-    } catch (err) {
-      showToast(`Resume failed: ${err instanceof Error ? err.message : String(err)}`);
-    }
-    await refreshRouterStatus();
-  }, [refreshRouterStatus, showToast]);
+  const handleResumeRouter = handleResumeAll;
 
   const handleStopConfig = useCallback(
     async (configId: string) => {
@@ -704,10 +694,6 @@ export function useChassisActions({
     },
     [refreshRouterStatus, showToast],
   );
-
-  // Referenced for parity with App's previous destructure surface; configs
-  // kept in deps via handleSaveConfig etc. (no-op guard against unused lint).
-  void configs;
 
   return {
     handleSaveSettings,

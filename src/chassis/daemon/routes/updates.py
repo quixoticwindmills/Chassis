@@ -8,24 +8,14 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
-from chassis.daemon.routes.engines import run_component_doctor
 from chassis.daemon.security import require_admin
+from chassis.daemon.services import _repo_meta, run_component_doctor
 
 router = APIRouter(
     prefix="/api/v1/updates",
     tags=["updates"],
     dependencies=[Depends(require_admin)],
 )
-
-
-def _repo_meta(repo: str | None) -> dict[str, str]:
-    if not repo:
-        return {}
-    return {
-        "repo": repo,
-        "github_url": f"https://github.com/{repo}",
-        "releases_url": f"https://github.com/{repo}/releases",
-    }
 
 
 class UpdateAssessRequest(BaseModel):

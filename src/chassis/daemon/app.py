@@ -7,7 +7,6 @@ import contextlib
 import hmac
 import logging
 import os
-import signal
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import asdict
@@ -25,7 +24,7 @@ from chassis.core.config_store import ConfigStore
 from chassis.core.migration import migrate_workspace_v2
 from chassis.core.models import EphemeralWorkerRecord, HardwareProfile, LeaseRecord, SettingsConfig
 from chassis.core.network import format_http_url
-from chassis.core.proc import is_pid_alive, read_process_cmdline
+from chassis.core.proc import read_process_cmdline, terminate_process
 from chassis.core.recovery import (
     AUTH_NOT_EXISTED_SENTINEL,
     RecoveryJournalManager,
@@ -33,6 +32,7 @@ from chassis.core.recovery import (
 )
 from chassis.core.secrets import SecretsStore
 from chassis.core.workspace import Workspace
+from chassis.daemon import services as daemon_services
 from chassis.daemon.routes import bench as bench_routes
 from chassis.daemon.routes import configs as configs_routes
 from chassis.daemon.routes import engines as engines_routes
@@ -47,6 +47,7 @@ from chassis.daemon.routes import system as system_routes
 from chassis.daemon.routes import updates as updates_routes
 from chassis.daemon.routes import ws as ws_routes
 from chassis.daemon.security import ControlPlaneSecurityMiddleware, allow_authenticated
+from chassis.daemon.services import EngineInstallJobRegistry
 from chassis.db.engine import Database
 from chassis.db.repos.audit_repo import AuditRepository
 from chassis.db.repos.benchmark_repo import BenchmarkRepository
@@ -86,21 +87,17 @@ def _terminate_orphaned_pid(
     *,
     expected_start_time: float | None = None,
 ) -> bool:
-    """Terminate an orphaned ephemeral_worker PID recorded in recovery_journal.json after verifying identity."""
+    """Terminate an orphaned ephemeral_worker PID, verifying identity first."""
     if pid <= 0 or pid == os.getpid():
         return False
-    if not is_pid_alive(pid, expected_start_time=expected_start_time):
-        return False
-    cmdline = read_process_cmdline(pid)
-    if cmdline:
-        joined = " ".join(cmdline).lower()
-        # Only signal if cmdline looks like a chassis worker / python / engine process when start_time is absent
-        if expected_start_time is None and not any(
-            tok in joined for tok in ("_worker", "chassis", "llama", "basalt", "strata", "ninfer", "vllm", "tabby", "python")
+    if expected_start_time is None:
+        cmdline = read_process_cmdline(pid)
+        if cmdline and not any(
+            tok in " ".join(cmdline).lower()
+            for tok in ("_worker", "chassis", "llama", "basalt", "strata", "ninfer", "vllm", "tabby", "python")
         ):
             return False
     if os.name == "posix":
-        # Verify process ownership on Linux before signalling to avoid cross-UID PID reuse hazards.
         proc_dir = Path(f"/proc/{pid}")
         if proc_dir.exists():
             try:
@@ -108,21 +105,7 @@ def _terminate_orphaned_pid(
                     return False
             except OSError:
                 return False
-        try:
-            os.kill(pid, signal.SIGTERM)
-            return True
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return False
-    try:
-        import psutil
-
-        proc = psutil.Process(pid)
-        proc.terminate()
-        return True
-    except Exception:
-        return False
+    return terminate_process(pid, expected_start_time=expected_start_time, grace_s=3.0)
 
 
 class StreamHub:
@@ -178,6 +161,7 @@ class DaemonState:
             workspace, allow_python_hooks=settings.allow_engine_python_hooks
         )
         self.nvml_backend = nvml_backend
+        self.engine_install_jobs = EngineInstallJobRegistry()
         self.stream_hub = StreamHub()
         self._config_validator_override = config_validator
         self._prev_router_model_states: dict[str, str] = {}
@@ -294,6 +278,22 @@ class DaemonState:
             on_tick=self._on_telemetry_tick,
         )
 
+    @property
+    def _engine_install_jobs(self) -> dict[str, Any]:  # type: ignore[override]
+        return self.engine_install_jobs.jobs
+
+    @_engine_install_jobs.setter
+    def _engine_install_jobs(self, value: dict[str, Any]) -> None:
+        self.engine_install_jobs._jobs = dict(value)
+
+    @property
+    def _engine_install_tasks(self) -> dict[str, Any]:  # type: ignore[override]
+        return self.engine_install_jobs.tasks
+
+    @_engine_install_tasks.setter
+    def _engine_install_tasks(self, value: dict[str, Any]) -> None:
+        self.engine_install_jobs._tasks = dict(value)
+
     async def _on_download_complete(self, job: DownloadJob) -> None:
         from chassis.core.models import ModelFamilyRecord
 
@@ -393,7 +393,6 @@ class DaemonState:
                 if not self.recovery.load().paused_configs:
                     self._pending_boot_pause_replay = False
         if event.event_type in ("ProcessStateChange", "modelStatus"):
-            from chassis.daemon.routes.router import apply_config_power
 
             pairs: list[tuple[str, str]] = []
             data = event.data if isinstance(event.data, dict) else {}
@@ -416,7 +415,7 @@ class DaemonState:
                 self._prev_router_model_states[config_id] = new_state
                 if new_state in {"starting", "ready"} and prev_state != new_state and prev_state != "starting":
                     with contextlib.suppress(Exception):
-                        await apply_config_power(self, config_id)
+                        await daemon_services.apply_config_power(self, config_id)
         await self.stream_hub.broadcast(
             {
                 "type": "router_event",
@@ -688,6 +687,6 @@ def create_app(
             index_file = web_dist / "index.html"
             if not index_file.is_file():
                 raise HTTPException(status_code=404, detail="Web UI bundle not built")
-            return FileResponse(index_file)
+            return FileResponse(index_file, headers={"Cache-Control": "no-cache"})
 
     return app

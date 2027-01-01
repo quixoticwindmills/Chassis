@@ -184,6 +184,11 @@ def engine_fork(
         typer.echo(f"Scaffold validation failed: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
+    try:
+        import chassis.cli.main as _cli_main
+        _cli_main._try_daemon_request(ws, "POST", "/api/v1/engines/reload")
+    except Exception:
+        pass
     typer.echo(
         json.dumps(
             {"id": new_id, "extends": parent_manifest.id, "path": str(target_path)},
@@ -390,23 +395,22 @@ def engine_catalog(match_hardware: Annotated[bool, typer.Option("--match-hardwar
     store = ConfigStore(ws)
     hw = store.load_hardware() or _cli_main.probe_hardware(store.load_settings())
     reg = build_registry(ws)
-    from chassis.engines.manifest import parse_version_tuple
-
     rows = []
     for m in sorted(reg.list_manifests(), key=lambda x: (-x.priority, x.id)):
         matches = reg.get(m.id).matches_hardware(hw)
         if match_hardware and not matches:
             continue
+        from chassis.engines.compatibility import check_runtime_prereqs
         runtime_blockers: list[str] = []
         catalog_warnings: list[str] = []
-        readiness = hw.runtime_readiness
-        if any("cublas" in str(lib).lower() and "13" in str(lib) for lib in m.runtime_prereqs.required_libs) and readiness and not readiness.cublas_13_available:
-            runtime_blockers.append("Missing CUDA 13 cuBLAS (libcublas.so.13)")
-        if m.runtime_prereqs.cuda_min and hw.cuda_version:
-            host_cuda = parse_version_tuple(hw.cuda_version)
-            if host_cuda and tuple(host_cuda) < tuple(m.runtime_prereqs.cuda_min):
-                runtime_blockers.append(f"Host CUDA {hw.cuda_version} below required CUDA {m.runtime_prereqs.cuda_min[0]}.{m.runtime_prereqs.cuda_min[1]}")
+        for w in check_runtime_prereqs(m, hw):
+            # Hard blockers: CUDA/cuBLAS version gaps; others are warnings.
+            if w.startswith("Requires CUDA") or w.startswith("Requires x86_64"):
+                runtime_blockers.append(w)
+            else:
+                catalog_warnings.append(w)
         strategy = m.provisioning.strategies[0].method if m.provisioning.strategies else None
+        readiness = hw.runtime_readiness
         if strategy == "uv_venv" and readiness and not readiness.uv_available:
             runtime_blockers.append("uv not installed")
         if strategy == "git_cmake" and readiness and (not readiness.git_available or not readiness.cmake_available):

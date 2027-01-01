@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
-import type { TelemetryStreamState } from "../api/useTelemetryStream";
+import type { RouterStreamState } from "../api/useTelemetryStream";
 import type {
   AuditEvent,
   EngineSummary,
@@ -96,7 +96,7 @@ export interface ChassisData {
   runningCount: number;
 }
 
-export function useChassisData(stream: TelemetryStreamState): ChassisData {
+export function useChassisData(stream: RouterStreamState): ChassisData {
   const [theme, setTheme] = useState<ThemeId>("dark");
   const [hardware, setHardware] = useState<HardwareProfile | null>(null);
   const [settings, setSettings] = useState<SettingsConfig>(DEFAULT_SETTINGS);

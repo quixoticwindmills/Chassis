@@ -7,7 +7,7 @@ import {
   type SortingState,
   useReactTable,
 } from "@tanstack/react-table";
-import { Copy, Play, Upload, X } from "lucide-react";
+import { Copy, Play, Upload } from "lucide-react";
 import { api } from "../api/client";
 import type {
   ChassisRecipe,
@@ -19,6 +19,9 @@ import type {
   RunConfig,
 } from "../types/chassis";
 import { dedupeTags, fmtCtx, fmtGiB, normalizeArtifactHash, resolveArtifactForMatrixRow } from "../utils/format";
+import { BenchmarkDetailModal } from "../components/benchmarks/BenchmarkDetailModal";
+import { SweepLauncherModal } from "../components/benchmarks/SweepLauncherModal";
+import { MatrixImportModal } from "../components/benchmarks/MatrixImportModal";
 
 interface BenchmarksPageProps {
   rows: MatrixRow[];
@@ -206,7 +209,6 @@ export function BenchmarksPage({
   const [search, setSearch] = useState<string>("");
   const [sorting, setSorting] = useState<SortingState>([{ id: "decode_tps", desc: true }]);
   const [detailRow, setDetailRow] = useState<MatrixRow | null>(null);
-  const [applyingRecipe, setApplyingRecipe] = useState(false);
   const [sweepModalOpen, setSweepModalOpen] = useState(false);
   const [sweepConfigId, setSweepConfigId] = useState<string>(configs[0]?.config_id ?? "");
   const [sweepMode, setSweepMode] = useState<"target_ctx" | "speed_floor" | "probe">("target_ctx");
@@ -1047,303 +1049,44 @@ export function BenchmarksPage({
         </div>
       )}
 
-      {/* Detail Modal */}
       {detailRow && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
-          style={{ backgroundColor: "rgba(0,0,0,0.5)" }}
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setDetailRow(null);
-          }}
-        >
-          <div
-            className="w-full max-w-xl rounded-xl border ch-divider p-5 space-y-4 text-xs"
-            style={{ backgroundColor: "var(--ch-bg)" }}
-          >
-            <div className="flex items-start justify-between gap-2">
-              <div>
-                <h2 className="text-base font-semibold">
-                  {String(detailRow.model ?? "—")} · {String(detailRow.quant ?? "")}
-                </h2>
-                <div className="text-[var(--ch-muted)] mt-0.5">
-                  {String(detailRow.engine ?? "")} · {String(detailRow.gpu ?? "")}
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setDetailRow(null)}
-                className="p-1.5 rounded-lg ch-btn"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 tnum font-mono">
-              <div className="ch-surface rounded-lg p-3">
-                <div className="font-sans text-[var(--ch-muted)]">Decode</div>
-                <div className="text-sm font-semibold mt-0.5">
-                  {detailRow.decode_tps ? `${Number(detailRow.decode_tps).toFixed(1)} tok/s` : "—"}
-                </div>
-              </div>
-              <div className="ch-surface rounded-lg p-3">
-                <div className="font-sans text-[var(--ch-muted)]">Prefill</div>
-                <div className="text-sm font-semibold mt-0.5">
-                  {detailRow.prefill_tps ? `${Math.round(Number(detailRow.prefill_tps))} tok/s` : "—"}
-                </div>
-              </div>
-              <div className="ch-surface rounded-lg p-3">
-                <div className="font-sans text-[var(--ch-muted)]">Peak VRAM</div>
-                <div className="text-sm font-semibold mt-0.5">
-                  {detailRow.peak_vram_mib ? `${fmtGiB(Number(detailRow.peak_vram_mib))} GB` : "—"}
-                </div>
-              </div>
-              <div className="ch-surface rounded-lg p-3">
-                <div className="font-sans text-[var(--ch-muted)]">Efficiency</div>
-                <div className="text-sm font-semibold mt-0.5">
-                  {detailRow.toks_per_watt ? `${Number(detailRow.toks_per_watt).toFixed(2)} tok/s/W` : "—"}
-                </div>
-              </div>
-            </div>
-            <div className="text-[var(--ch-muted)] space-y-1">
-              <div>
-                Context: <code>{String(detailRow.n_ctx ?? "—")}</code> · KV:{" "}
-                <code>{String(detailRow.kv_quant ?? "—")}</code> · Offload:{" "}
-                <code>{String(detailRow.offload_mode ?? "—")}</code>
-              </div>
-              <div>
-                Quality shortcuts: <code>{String(detailRow.quality_shortcuts || "none")}</code>
-              </div>
-            </div>
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t ch-divider">
-              {(() => {
-                const resolved = resolveRowVariant(detailRow);
-                const fam = resolved
-                  ? families.find((f) => f.family_id === resolved.family_id)
-                  : families.find((f) => f.name.toLowerCase() === String(detailRow.model ?? "").toLowerCase());
-                const matchedVariant =
-                  resolved?.variant ??
-                  fam?.variants.find(
-                    (v) =>
-                      detailRow.quant &&
-                      (v.quant ?? "").toLowerCase() === String(detailRow.quant).toLowerCase(),
-                  ) ?? fam?.variants[0];
-                return (
-                  <>
-                    {fam ? (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setDetailRow(null);
-                          onOpenFamily(fam.family_id);
-                        }}
-                        className="underline"
-                        style={{ color: "var(--ch-accent)" }}
-                      >
-                        Open Model Page →
-                      </button>
-                    ) : (
-                      <span />
-                    )}
-                    <div className="flex items-center gap-2">
-                      {matchedVariant && (
-                        <button
-                          type="button"
-                          disabled={applyingRecipe}
-                          onClick={async () => {
-                            setApplyingRecipe(true);
-                            try {
-                              const recipe = await api.buildRecipeFromRow(detailRow);
-                              await onApplyRecipeAsConfig(recipe, matchedVariant, fam);
-                              setDetailRow(null);
-                            } catch (err) {
-                              onToast(
-                                `Apply recipe failed: ${err instanceof Error ? err.message : String(err)}`,
-                              );
-                            } finally {
-                              setApplyingRecipe(false);
-                            }
-                          }}
-                          className="px-3 py-1.5 rounded-lg ch-btn-primary font-medium"
-                        >
-                          {applyingRecipe ? "Applying..." : "Apply as Config"}
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          handleCopyTsv();
-                          setDetailRow(null);
-                        }}
-                        className="px-3 py-1.5 rounded-lg ch-btn"
-                      >
-                        Copy TSV
-                      </button>
-                    </div>
-                  </>
-                );
-              })()}
-            </div>
-          </div>
-        </div>
+        <BenchmarkDetailModal
+          row={detailRow}
+          families={families}
+          resolveRowVariant={resolveRowVariant}
+          onClose={() => setDetailRow(null)}
+          onOpenFamily={onOpenFamily}
+          onApplyRecipeAsConfig={onApplyRecipeAsConfig}
+          onCopyTsv={handleCopyTsv}
+          onToast={onToast}
+        />
       )}
 
-      {/* New Sweep Modal */}
       {sweepModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
-          style={{ backgroundColor: "rgba(0,0,0,0.5)" }}
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setSweepModalOpen(false);
-          }}
-        >
-          <div
-            className="w-full max-w-md rounded-xl border ch-divider p-5 space-y-4 text-xs"
-            style={{ backgroundColor: "var(--ch-bg)" }}
-          >
-            <div className="flex items-center justify-between">
-              <h2 className="text-base font-semibold">Launch Pause-Isolated Sweep</h2>
-              <button
-                type="button"
-                onClick={() => setSweepModalOpen(false)}
-                className="p-1.5 rounded-lg ch-btn"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <label className="block space-y-1">
-              <span className="text-[var(--ch-muted)]">Config</span>
-              <select
-                value={sweepConfigId}
-                onChange={(e) => setSweepConfigId(e.target.value)}
-                className="w-full px-2.5 py-1.5 rounded-lg ch-btn"
-              >
-                {configs.map((s) => (
-                  <option key={s.config_id} value={s.config_id}>
-                    {s.display_name || s.config_id}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="block space-y-1">
-              <span className="text-[var(--ch-muted)]">Mode</span>
-              <select
-                value={sweepMode}
-                onChange={(e) =>
-                  setSweepMode(e.target.value as "target_ctx" | "speed_floor" | "probe")
-                }
-                className="w-full px-2.5 py-1.5 rounded-lg ch-btn"
-              >
-                <option value="target_ctx">target_ctx (optimize speed at fixed context)</option>
-                <option value="speed_floor">speed_floor (max context above tok/s floor)</option>
-                <option value="probe">probe (binary-search max usable context &amp; calibrate)</option>
-              </select>
-            </label>
-            {sweepMode === "speed_floor" && (
-              <label className="block space-y-1">
-                <span className="text-[var(--ch-muted)]">Speed Floor (decode tok/s)</span>
-                <input
-                  type="number"
-                  min={1}
-                  step={1}
-                  value={sweepSpeedFloorTps}
-                  onChange={(e) => setSweepSpeedFloorTps(e.target.value)}
-                  className="w-full px-2.5 py-1.5 rounded-lg ch-btn font-mono"
-                />
-              </label>
-            )}
-            <label className="block space-y-1">
-              <span className="text-[var(--ch-muted)]">Profile</span>
-              <select
-                value={sweepProfile}
-                onChange={(e) => setSweepProfile(e.target.value)}
-                className="w-full px-2.5 py-1.5 rounded-lg ch-btn"
-              >
-                <option value="quick">quick (1–3 min · smoke &amp; calibration)</option>
-                <option value="reasonable">reasonable (8–15 min · standard tuning)</option>
-                <option value="exhaustive">exhaustive (30–90+ min · full matrix)</option>
-              </select>
-            </label>
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setSweepModalOpen(false)}
-                className="px-3 py-1.5 rounded-lg ch-btn"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={handleStartSweep}
-                className="px-3.5 py-1.5 rounded-lg font-medium ch-btn-primary"
-              >
-                Start Sweep
-              </button>
-            </div>
-          </div>
-        </div>
+        <SweepLauncherModal
+          configs={configs}
+          sweepConfigId={sweepConfigId}
+          sweepMode={sweepMode}
+          sweepSpeedFloorTps={sweepSpeedFloorTps}
+          sweepProfile={sweepProfile}
+          onSweepConfigIdChange={setSweepConfigId}
+          onSweepModeChange={setSweepMode}
+          onSweepSpeedFloorChange={setSweepSpeedFloorTps}
+          onSweepProfileChange={setSweepProfile}
+          onClose={() => setSweepModalOpen(false)}
+          onStartSweep={handleStartSweep}
+        />
       )}
 
-      {/* Import Community Sheet Modal */}
       {importModalOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center p-4"
-          style={{ backgroundColor: "rgba(0,0,0,0.5)" }}
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setImportModalOpen(false);
-          }}
-        >
-          <div
-            className="w-full max-w-lg rounded-xl border ch-divider p-5 space-y-4 text-xs"
-            style={{ backgroundColor: "var(--ch-bg)" }}
-          >
-            <div className="flex items-center justify-between">
-              <h2 className="text-base font-semibold">Import External Matrix Sheet</h2>
-              <button
-                type="button"
-                onClick={() => setImportModalOpen(false)}
-                className="p-1.5 rounded-lg ch-btn"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <div className="flex gap-2">
-              {(["csv", "tsv", "jsonl"] as const).map((fmt) => (
-                <button
-                  key={fmt}
-                  type="button"
-                  onClick={() => setImportFmt(fmt)}
-                  className={`px-2.5 py-1 rounded-lg uppercase font-mono ${
-                    importFmt === fmt ? "ch-btn-primary" : "ch-btn"
-                  }`}
-                >
-                  {fmt}
-                </button>
-              ))}
-            </div>
-            <textarea
-              rows={6}
-              value={importText}
-              onChange={(e) => setImportText(e.target.value)}
-              placeholder="Paste CSV, TSV, or JSONL rows exported from Chassis..."
-              className="w-full p-2.5 rounded-lg ch-btn font-mono"
-            />
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setImportModalOpen(false)}
-                className="px-3 py-1.5 rounded-lg ch-btn"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={handleImportSheet}
-                className="px-3.5 py-1.5 rounded-lg font-medium ch-btn-primary"
-              >
-                Import Rows
-              </button>
-            </div>
-          </div>
-        </div>
+        <MatrixImportModal
+          importText={importText}
+          importFmt={importFmt}
+          onImportTextChange={setImportText}
+          onImportFmtChange={setImportFmt}
+          onClose={() => setImportModalOpen(false)}
+          onImport={handleImportSheet}
+        />
       )}
     </div>
   );

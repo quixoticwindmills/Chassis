@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from chassis.daemon.security import require_admin
+from chassis.daemon.services import apply_config_power
 from chassis.router.compiler import RouterCompileError, RouterValidationError
 
 logger = logging.getLogger(__name__)
@@ -124,40 +125,6 @@ async def router_chat_test(body: RouterChatTestRequest, request: Request) -> dic
     if resp.status_code >= 400:
         raise HTTPException(status_code=resp.status_code, detail=resp.text[:500])
     return resp.json()
-
-
-async def apply_config_power(state: Any, config_id: str) -> None:
-    try:
-        config = state.config_store.load_config(config_id)
-    except Exception:
-        return
-    if config is None:
-        return
-    try:
-        settings = state.config_store.load_settings()
-    except Exception:
-        return
-    if not settings.power_enabled or not state.power_controller.enabled:
-        return
-    try:
-        limits: dict[str, int] | None = None
-        if config.power_limits_w:
-            limits = dict(config.power_limits_w)
-        elif config.power_profile:
-            profile = next(
-                (p for p in settings.power_profiles if p.id == config.power_profile), None
-            )
-            if profile is not None and profile.limits_w:
-                limits = dict(profile.limits_w)
-        if limits:
-            await state.power_controller.apply_power_limits(
-                state.hardware,
-                limits,
-                psu_cap_w=settings.power_psu_cap_w,
-                record_recovery=False,
-            )
-    except Exception:
-        logger.warning("Failed to apply power limits for config %s", config_id, exc_info=True)
 
 
 async def _warm_config(state: Any, config_id: str) -> dict[str, Any]:

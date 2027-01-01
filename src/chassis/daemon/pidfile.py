@@ -16,7 +16,8 @@ from typing import Any
 
 from chassis.core.config_store import atomic_write_json
 from chassis.core.models import utc_now_iso
-from chassis.core.proc import get_process_start_time, is_pid_alive
+from chassis.core.network import format_http_url
+from chassis.core.proc import get_process_start_time, is_pid_alive, terminate_process
 from chassis.core.secrets import SecretsStore
 from chassis.core.workspace import Workspace
 
@@ -82,14 +83,14 @@ def health_check(
     port: int,
     *,
     timeout: float = 2.0,
-    path: str = "/api/v1/system/health",
+    path: str = "/api/v1/health",
     token: str | None = None,
 ) -> bool:
     connect_host = "127.0.0.1" if host in {"0.0.0.0", "::", "[::]", ""} else host
     headers = {"Authorization": f"Bearer {token}"} if token else {}
-    for p in (path, "/api/v1/health"):
+    for p in dict.fromkeys((path, "/api/v1/health")):
         try:
-            req = urllib.request.Request(f"http://{connect_host}:{port}{p}", headers=headers, method="GET")
+            req = urllib.request.Request(format_http_url(connect_host, port) + p, headers=headers, method="GET")
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return 200 <= resp.status < 300
         except Exception:
@@ -147,24 +148,17 @@ def stop_record(workspace: Workspace, *, grace_s: float = 10.0) -> dict[str, Any
     record = read_pidfile(workspace)
     if record is None:
         return {"running": False, "stopped": False, "pid": None}
-    token = SecretsStore(workspace).get_admin_token() if is_record_alive(record) else None
-    healthy = health_check(record.host, record.port, timeout=0.75, token=token) if is_record_alive(record) else False
-    if not is_record_alive(record):
+    alive = is_record_alive(record)
+    token = SecretsStore(workspace).get_admin_token() if alive else None
+    healthy = health_check(record.host, record.port, timeout=0.75, token=token) if alive else False
+    if not alive:
         clear_pidfile(workspace)
         return {"running": False, "stopped": False, "pid": record.pid, "healthy": healthy, "stale": True}
     pid = record.pid
-    _terminate(pid, signal.SIGTERM)
-    deadline = time.monotonic() + max(0.2, grace_s)
-    while time.monotonic() < deadline:
-        if not is_pid_alive(pid, expected_start_time=record.process_start_time):
-            break
-        time.sleep(0.05)
-    forced = False
-    if is_pid_alive(pid, expected_start_time=record.process_start_time):
-        forced = True
-        _terminate(pid, signal.SIGKILL)
+    stopped = terminate_process(pid, expected_start_time=record.process_start_time, grace_s=grace_s)
+    forced = False  # terminate_process escalates SIGTERM->SIGKILL internally
     clear_pidfile(workspace)
-    return {"running": False, "stopped": True, "pid": pid, "healthy": healthy, "forced": forced}
+    return {"running": False, "stopped": bool(stopped), "pid": pid, "healthy": healthy, "forced": forced}
 
 
 def spawn_daemon(workspace: Workspace, host: str, port: int) -> int:

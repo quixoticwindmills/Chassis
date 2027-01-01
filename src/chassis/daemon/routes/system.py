@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import hashlib
 import hmac as _hmac
@@ -124,8 +125,6 @@ async def get_settings(request: Request) -> dict[str, Any]:
 
 @router.put("/settings", dependencies=[Depends(require_admin)])
 async def update_settings(body: SettingsConfig, request: Request) -> Any:
-    if request.scope.get("chassis_auth_scopes") is not None:
-        raise HTTPException(status_code=403, detail="Plugins cannot modify global settings")
     state = request.app.state.chassis
     existing = state.config_store.load_settings()
     updates: dict[str, Any] = {
@@ -257,8 +256,6 @@ async def get_network_auth_status(request: Request) -> dict[str, Any]:
 
 @router.get("/network/admin-token", dependencies=[Depends(require_admin)])
 async def get_network_admin_token(request: Request) -> dict[str, Any]:
-    if request.scope.get("chassis_auth_scopes") is not None:
-        raise HTTPException(status_code=403, detail="Plugins cannot read admin tokens")
     if request.scope.get("chassis_auth_actor") == "lan_open":
         raise HTTPException(
             status_code=403,
@@ -273,8 +270,6 @@ async def get_network_admin_token(request: Request) -> dict[str, Any]:
 async def update_network_admin_token(body: AdminTokenUpdateRequest, request: Request) -> JSONResponse:
     from chassis.core.secrets import derive_session_cookie
 
-    if request.scope.get("chassis_auth_scopes") is not None:
-        raise HTTPException(status_code=403, detail="Plugins cannot modify admin tokens")
     if request.scope.get("chassis_auth_actor") == "lan_open":
         raise HTTPException(
             status_code=403,
@@ -309,8 +304,6 @@ async def update_network_admin_token(body: AdminTokenUpdateRequest, request: Req
 
 @router.post("/network/router-keys", dependencies=[Depends(require_admin)])
 async def create_router_api_key(body: RouterKeyCreateRequest, request: Request) -> dict[str, Any]:
-    if request.scope.get("chassis_auth_scopes") is not None:
-        raise HTTPException(status_code=403, detail="Plugins cannot modify router API keys")
     state = request.app.state.chassis
     custom = (body.key or "").strip() or None
     plaintext, hashed = state.secrets.add_router_api_key(custom)
@@ -327,8 +320,6 @@ async def create_router_api_key(body: RouterKeyCreateRequest, request: Request) 
 async def delete_router_api_key(hash_prefix: str, request: Request) -> dict[str, Any]:
     from chassis.core.secrets import hash_api_key
 
-    if request.scope.get("chassis_auth_scopes") is not None:
-        raise HTTPException(status_code=403, detail="Plugins cannot modify router API keys")
     state = request.app.state.chassis
     router_admin = state.secrets.get_router_admin_token()
     router_admin_hash = hash_api_key(router_admin) if router_admin else None
@@ -613,7 +604,12 @@ async def stream_router_logs(request: Request) -> StreamingResponse:
         # Fallback: emit tail of local llama-swap.log if router isn't live yet
         log_file = state.router_lifecycle.log_file
         if log_file.exists():
-            lines = log_file.read_text(encoding="utf-8", errors="replace").splitlines()[-80:]
+            def _tail() -> str:
+                with log_file.open("rb") as fh:
+                    fh.seek(0, 2)
+                    fh.seek(max(0, fh.tell() - 256 * 1024), 0)
+                    return fh.read().decode("utf-8", errors="replace")
+            lines = (await asyncio.to_thread(_tail)).splitlines()[-80:]
             yield "\n".join(lines) + "\n"
         else:
             yield "[chassis] Router log stream idle (llama-swap not currently connected).\n"

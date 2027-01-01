@@ -165,7 +165,7 @@ async def recalibrate_config(config_id: str, request: Request) -> dict[str, Any]
     state.config_store.save_config(config)
     state.invalidate_configs_cache()
 
-    from chassis.daemon.routes.bench import schedule_benchmark_run
+    from chassis.daemon.services import schedule_benchmark_run
 
     run_id = await schedule_benchmark_run(
         state,

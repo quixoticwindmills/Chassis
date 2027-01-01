@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 from fastapi import APIRouter, Depends, Request
 
 from chassis.daemon.security import require_admin
@@ -25,7 +27,7 @@ async def get_hardware(request: Request) -> dict:
 async def rescan_hardware(request: Request) -> dict:
     state = request.app.state.chassis
     settings = state.config_store.load_settings()
-    live_hw = probe_hardware(settings, nvml_backend=state.nvml_backend)
+    live_hw = await asyncio.to_thread(probe_hardware, settings, nvml_backend=state.nvml_backend)
     drift_report = reconcile_hardware_drift(state.config_store, live_hw)
     state.hardware = live_hw
     if drift_report.drifted:
